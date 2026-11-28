@@ -2950,7 +2950,7 @@ pub(crate) mod tests {
 
     /// [`ledger_with`]'s chain with validators `stakes` (key `n` at `stakes[n - 1]`) under a
     /// `staking` section capping any one weight at a third, at height 1 of epoch 0.
-    fn capped_ledger(stakes: &[u64]) -> Ledger {
+    fn weight_capped_ledger(stakes: &[u64]) -> Ledger {
         let mut l = ledger_with(true);
         l.validators = stakes
             .iter()
@@ -2988,7 +2988,7 @@ pub(crate) mod tests {
     #[test]
     fn from_the_hardening_height_a_whale_capped_at_a_third_cannot_carry_the_median_alone() {
         let whale = kp(5);
-        let mut l = capped_ledger(&[MIN_STAKE, MIN_STAKE, MIN_STAKE, MIN_STAKE, 100 * MIN_STAKE]);
+        let mut l = weight_capped_ledger(&[MIN_STAKE, MIN_STAKE, MIN_STAKE, MIN_STAKE, 100 * MIN_STAKE]);
         // The consensus set's own weights: the whale is levelled to a third of the capped total.
         let set = l.derive_next_set(l.epoch());
         let capped = set.get(&whale.address()).unwrap().stake;
@@ -3022,7 +3022,7 @@ pub(crate) mod tests {
     fn from_the_hardening_height_queued_and_not_yet_active_stake_counts_for_nothing() {
         let topped = kp(4);
         let newcomer = kp(6);
-        let mut l = capped_ledger(&[MIN_STAKE, MIN_STAKE, MIN_STAKE, MIN_STAKE]);
+        let mut l = weight_capped_ledger(&[MIN_STAKE, MIN_STAKE, MIN_STAKE, MIN_STAKE]);
         // Key 4 topped up 100 × its stake this epoch: in `stake` at once, in the queue until its
         // epoch. And a new key bonded 1 000 × the minimum, active three epochs from now.
         l.validators.get_mut(&topped.address()).unwrap().stake += 100 * MIN_STAKE;
@@ -3042,7 +3042,7 @@ pub(crate) mod tests {
         apply(&mut on, &oracle(&kp(1), &[(0, 100)], 1)).unwrap();
         assert_eq!(median_now(&on), 100);
         // The newcomer alone, with every active validator silent, is nobody.
-        let mut silent = capped_ledger(&[MIN_STAKE, MIN_STAKE, MIN_STAKE, MIN_STAKE]);
+        let mut silent = weight_capped_ledger(&[MIN_STAKE, MIN_STAKE, MIN_STAKE, MIN_STAKE]);
         let mut e = silent.validators[&kp(1).address()].clone();
         e.public_key = newcomer.public_key().clone();
         e.stake = 1_000 * MIN_STAKE;
@@ -3060,7 +3060,7 @@ pub(crate) mod tests {
     #[test]
     fn from_the_hardening_height_stake_bonded_to_a_silent_validator_cannot_silence_the_oracle() {
         let silent = kp(4);
-        let mut l = capped_ledger(&[MIN_STAKE, MIN_STAKE, MIN_STAKE, MIN_STAKE]);
+        let mut l = weight_capped_ledger(&[MIN_STAKE, MIN_STAKE, MIN_STAKE, MIN_STAKE]);
         l.validators.get_mut(&silent.address()).unwrap().stake += 100 * MIN_STAKE;
         l.set_bond_queue(vec![QueuedStake { validator: silent.address(), amount: 100 * MIN_STAKE, epoch: 2 }]);
         for n in 1..=3 {
