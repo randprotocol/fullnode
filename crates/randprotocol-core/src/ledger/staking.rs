@@ -2649,8 +2649,9 @@ mod tests {
         // already past the smaller share is refused, with nothing to underflow.
         let mut l = on(vec![entry(&a, MIN_STAKE, payout(1)), entry(&b, MIN_STAKE, payout(2))], 100);
         assert_eq!(l.faucet_minter_share(), Some(50));
-        l.apply_tx(&mint(&l, &a, 50, 40), &p, &StubExecutor).unwrap();
+        // (The bond's bundle is built first: its anchor is the root before the mint's leaf.)
         let join = bond_tx(&l, 60, &d, MIN_STAKE, Some(registration(&d, payout(4))));
+        l.apply_tx(&mint(&l, &a, 50, 40), &p, &StubExecutor).unwrap();
         l.apply_tx(&join, &p, &StubExecutor).unwrap();
         assert_eq!((l.faucet_eligible_minters(), l.faucet_minter_share()), (3, Some(33)));
         assert_eq!(l.validate(&mint(&l, &a, 51, 1), &StubExecutor), over(&a, 33, 40));
