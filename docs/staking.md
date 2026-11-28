@@ -265,13 +265,16 @@ From the height on (the block at it included):
    whose `max_tokens` is under 512) are taken only by `RegisterBridgedToken`; an ordinary
    `RegisterToken` is refused `RegistryFull` once only those are left. On chain 22 (`max_tokens`
    4 096) ordinary registrations stop at 3 840 tokens.
-7. **Bridge rotations.** The pause key cannot cancel a pending rotation of the pause key itself
-   (`CancelOwnRotation`); it still cancels a pending PQ-set rotation. And a rotation is checked
-   against the *pending* rotation of the other kind as well as the current keys: a new PQ set may
-   not contain the pending pause key, a new pause key may not be in the pending PQ set. Nothing
-   else can cancel a pending pause-key rotation: it takes effect when its delay ends.
+7. **Bridge rotations.** A rotation is checked against the *pending* rotation of the other kind
+   as well as the current keys: a new PQ set may not contain the pending pause key, a new pause
+   key may not be in the pending PQ set.
 
-The four new refusals are never cached as permanent admission verdicts: each depends on the height.
+The three new refusals are never cached as permanent admission verdicts: each depends on the height.
+
+**Left open (monorepo #100 item 6).** The pause key can still cancel a pending rotation of the
+pause key itself. Nothing but the pause key signs a `CancelRotation`, so taking that away would
+leave a pending pause-key rotation that nobody could stop. It stays as it is until there is a
+cancel a PQ guardian quorum can sign.
 
 ### Admission by vote (audit v6, STAKE-2: `staking.admission_by_vote`)
 

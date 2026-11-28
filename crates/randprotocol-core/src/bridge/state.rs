@@ -663,11 +663,6 @@ pub enum BridgeError {
     /// cancel message at the current rotation nonce.
     #[error("bad cancel signature: not the pause key's over M_cancel at this chain's rotation nonce")]
     BadCancelSignature,
-    /// The hardening fork (monorepo #100): a `CancelRotation` of a pending *pause-key* rotation.
-    /// From the fork's height the pause key cannot cancel the rotation that replaces it; a
-    /// pending PQ-set rotation is still its to cancel. Height-gated, so not a permanent verdict.
-    #[error("the pause key cannot cancel a pending rotation of the pause key itself")]
-    CancelOwnRotation,
 }
 
 /// A transfer attestation as the pool needs it: which asset, under which note

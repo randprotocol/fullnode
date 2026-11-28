@@ -14,6 +14,8 @@ mod shared_set;
 pub use shared_set::SharedSet;
 #[cfg(test)]
 mod bind_tests;
+#[cfg(test)]
+pub(crate) mod hardening_tests;
 pub mod bridge_gov;
 pub mod bridge_notes;
 pub mod call_envelope;
@@ -3040,7 +3042,9 @@ impl Ledger {
                 // own epoch, like the epoch counter: a row left from an earlier epoch reads zero.
                 if let Some(share) = self.faucet_minter_share() {
                     let minted = if self.faucet_epoch == self.epoch() { self.faucet_minted_by.get(&addr).copied().unwrap_or(0) } else { 0 };
-                    if minted.saturating_add(*amount) > share {
+                    // `checked_add`, not saturating: a sum past `u64::MAX` is past any share, and
+                    // must be refused here rather than reach the counter's own overflow at apply.
+                    if minted.checked_add(*amount).is_none_or(|total| total > share) {
                         return Err(TxError::FaucetMinterShareExhausted { minter: addr, share, minted });
                     }
                 }
@@ -8066,6 +8070,33 @@ pub(crate) mod tests {
         assert_eq!(on.validate(&msig_tx_with(&on, C, panic_c, HCM), &StubExecutor), Err(TxError::AuthMismatch));
         // The rule is the multisig guest's: a single-key proof is not read for it.
         assert_eq!(on.validate(&v3_tx_with(&on, panic_c, panic_c, HCA), &StubExecutor), Ok(()));
+    }
+
+    /// The fork boundary, through block application (monorepo #98): the same transaction, whose
+    /// multisig auth proof publishes the panic sentinel, is a valid block at height H − 1 and is
+    /// refused `AuthPanicked`, by index, in the block at H.
+    #[test]
+    fn across_the_hardening_height_the_same_panicked_auth_proof_applies_in_block_h_minus_1_and_is_refused_in_block_h() {
+        use crate::ledger::hardening_tests::apply_as_block;
+        use crate::ledger::program_state::{PANIC_SENTINEL, PANIC_SLOT};
+        let (a, _) = keys();
+        let mut l = msig_ledger();
+        let h = l.height() + 2;
+        l.set_hardening_from(Some(h));
+        let mut panic_c: Word8 = [0; 8];
+        panic_c[PANIC_SLOT] = PANIC_SENTINEL;
+        let t = msig_tx_with(&l, panic_c, panic_c, HCM);
+        let mut below = l.clone();
+        assert_eq!(apply_as_block(&mut below, vec![t.clone()], &a, h - 1), Ok(()));
+        assert!(below.nullifiers.contains(&[1; 8]), "the bundle spent at H − 1");
+        let mut at = l.clone();
+        assert_eq!(apply_as_block(&mut at, vec![t], &a, h), Err(BlockError::InvalidTx { index: 0, error: TxError::AuthPanicked }));
+        assert_eq!(at, l, "a refused block leaves the ledger untouched");
+        // An honest multisig spend is a valid block on both sides.
+        let honest = msig_tx_with(&l, C, C, HCM);
+        for height in [h - 1, h, h + 1] {
+            assert_eq!(apply_as_block(&mut l.clone(), vec![honest.clone()], &a, height), Ok(()), "{height}");
+        }
     }
 
     /// R-gas: under the section a multisig proof must declare its header's ceiling, the msauth pin —

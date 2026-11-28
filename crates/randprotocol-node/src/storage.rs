@@ -9973,6 +9973,117 @@ mod tests {
         assert_eq!(s.verify_chain(&gs, VerifyMode::Quick, &StubExecutor).unwrap().problem, None);
     }
 
+    /// The hardening fork above the height, by a fixed-seed random walk (monorepo #94): eighteen
+    /// blocks of random mints by three minters over four-block epochs, committed one by one. After
+    /// every block the stored per-minter counters are the ledger's, they sum to the epoch counter
+    /// and none passes its share, and a ledger reloaded from the store compares equal and hashes
+    /// the same root. Every third block the store is closed and reopened and the chain continues
+    /// from what the disk holds — a crash in the middle of an epoch, and one on the block that
+    /// reset the counters. The whole chain then replays clean.
+    #[test]
+    fn above_the_hardening_height_a_random_walk_of_mints_survives_every_commit_reload_and_reopen() {
+        const EPOCH: u64 = 4;
+        let rand = randprotocol_core::UNITS_PER_RAND;
+        let keys = [key(1), key(2), key(3)];
+        let refs: Vec<_> = keys.iter().collect();
+        let mut g = genesis_file_of(7, &refs, vec![], EPOCH);
+        g.staking = Some(randprotocol_core::genesis::StakingConfig { faucet_budget_per_epoch: 300 * rand, bond_activation_epochs: 1, ..Default::default() });
+        let mut gs = g.build(&StubExecutor).unwrap();
+        gs.ledger.set_hardening_from(Some(1));
+        let share = 100 * rand;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Storage::open(dir.path()).unwrap();
+        s.init_genesis(&gs).unwrap();
+        let mut ledger = gs.ledger.clone();
+        let mut set = gs.validators.clone();
+        let mut parent: Option<CommittedBlock> = None;
+        // xorshift64, fixed seed: the same walk on every machine.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut tag = 100u32;
+        let (mut resets, mut reopens, mut mints, mut probed) = (0u32, 0u32, 0u32, 0u32);
+        for h in 1..=18u64 {
+            // An epoch's first block: its set is derived from the ledger the block before left.
+            let mut sets = Vec::new();
+            if h % EPOCH == 0 {
+                set = ledger.derive_next_set(h / EPOCH);
+                sets.push((h / EPOCH, set.clone()));
+            }
+            let proposer = leader_among(&set, h, &refs);
+            // Random mints, kept when they apply in order; an epoch's first block always has one,
+            // so every epoch resets the counters.
+            let mut scratch = ledger.clone();
+            scratch.set_height(h);
+            let mut txs = Vec::new();
+            let wanted = next() % 4 + u64::from(h % EPOCH == 0);
+            for _ in 0..wanted {
+                tag += 1;
+                let tx = mint_tx(7, [tag; 8], (1 + next() % 60) * rand, &keys[(next() % 3) as usize]);
+                if scratch.apply_tx(&tx, &proposer.address(), &StubExecutor).is_ok() {
+                    mints += 1;
+                    txs.push(tx);
+                }
+            }
+            let epoch_before = ledger.faucet_epoch_counters().0;
+            let b = match &parent {
+                None => make_block(&gs.block, &mut ledger, txs, proposer),
+                Some(p) => make_block(p, &mut ledger, txs, proposer),
+            };
+            s.commit(std::slice::from_ref(&b), &ledger, &sets, &StubExecutor).unwrap();
+            parent = Some(b);
+            if ledger.faucet_epoch_counters().0 != epoch_before {
+                resets += 1;
+            }
+            let by = ledger.faucet_minted_by().clone();
+            assert_eq!(by.values().sum::<u64>(), ledger.faucet_epoch_counters().1, "block {h}: the rows sum to the epoch counter");
+            assert!(by.values().all(|m| *m <= share), "block {h}: {by:?}");
+            assert_eq!(s.faucet_minted_by().unwrap(), by, "block {h}: committed with the state");
+            assert_eq!(s.get_meta_raw(META_FAUCET_MINTERS).unwrap().is_some(), !by.is_empty(), "block {h}");
+            let reloaded = crate::node::reload_ledger(&s, &gs, &StubExecutor).unwrap();
+            assert_eq!(reloaded.faucet_minted_by(), &by, "block {h}");
+            assert_eq!(reloaded.state_root(), ledger.state_root(), "block {h}");
+            assert_eq!(reloaded, ledger, "block {h}");
+            // What the counters are for: on the reloaded ledger, inside the same epoch, one unit
+            // past a minter's share is still refused (by the share, or by the epoch budget where
+            // that runs out first).
+            if (h + 1) % EPOCH != 0 {
+                let mut tip = reloaded.clone();
+                tip.set_height(h + 1);
+                for (i, k) in keys.iter().enumerate() {
+                    let Some(minted) = by.get(&k.address()).copied() else { continue };
+                    let probe = mint_tx(7, [9_000 + 10 * h as u32 + i as u32; 8], share - minted + 1, k);
+                    let verdict = tip.validate(&probe, &StubExecutor);
+                    assert!(
+                        matches!(
+                            verdict,
+                            Err(randprotocol_core::TxError::FaucetMinterShareExhausted { .. } | randprotocol_core::TxError::FaucetBudgetExhausted { .. })
+                        ),
+                        "block {h}, minter {i}: {verdict:?}"
+                    );
+                    probed += 1;
+                }
+            }
+            // The crash: the handle is dropped, the database reopened, and the chain goes on from
+            // the ledger the disk gives back.
+            if h % 3 == 0 {
+                drop(s);
+                s = Storage::open(dir.path()).unwrap();
+                ledger = crate::node::reload_ledger(&s, &gs, &StubExecutor).unwrap();
+                assert_eq!(ledger.faucet_minted_by(), &by, "block {h}: after the reopen");
+                assert_eq!(ledger.hardening_from(), Some(1));
+                reopens += 1;
+            }
+        }
+        assert_eq!((resets, reopens), (4, 6), "four epochs opened with a mint, six reopens (three of them mid-epoch, one on a reset block)");
+        assert!(mints >= 12 && probed >= 6, "the walk minted {mints} times and probed {probed} shares");
+        assert_eq!(s.verify_chain(&gs, VerifyMode::Quick, &StubExecutor).unwrap().problem, None);
+    }
+
     /// A genesis with one vesting entry for `holder`: 10 RAND from t = 0, no cliff, 2 ms linear
     /// — half vested at block 1 (`make_block` stamps each block with its height in ms).
     fn vesting_genesis(holder: &randprotocol_core::crypto::Keypair) -> GenesisState {

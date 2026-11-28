@@ -1629,7 +1629,6 @@ mod tests {
             TxError::FaucetMinterShareExhausted { minter: Address([3; 32]), share: 100, minted: 100 },
             TxError::MinterNotBonded(Address([3; 32])),
             TxError::AuthPanicked,
-            TxError::Bridge(randprotocol_core::bridge::BridgeError::CancelOwnRotation),
         ] {
             assert!(!is_permanent(&e), "{e} depends on state and must not be cached");
         }

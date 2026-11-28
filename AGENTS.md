@@ -24,10 +24,25 @@ that one constant at the release, then it is a flag-day roll. The rules are list
 - The oracle's weights come from `derive_next_set(epoch())` on the ledger at block close, not from
   a stored copy of the consensus set: a mid-epoch unbond or slash lowers a weight at once, and on
   an epoch's last block the queue rows just admitted count one block early.
-- Nothing but the pause key signs a `CancelRotation`, so from the height a pending pause-key
-  rotation cannot be cancelled by anyone; it activates when its delay ends.
+- **Not in the fork: monorepo #100 item 6** (the pause key cancelling its own replacement). It
+  was built and removed on review (2026-11-29): nothing but the pause key signs a
+  `CancelRotation`, so the rule would have let a PQ quorum replace the pause key with nobody able
+  to stop it. It needs a quorum-signed cancel action first.
 - Every `from_the_hardening_height_*` test sets the height with `set_hardening_from`, and checks
   the same bytes below the height and with no activation.
+- The fork's tests (2026-11-29): `ledger/hardening_tests.rs` holds `apply_as_block` (one block
+  through `Ledger::apply_block`) and the fixed-seed `Rng`; every rule has an
+  `across_the_hardening_height_*` test that applies the same transaction in block H − 1 and has
+  it refused in block H; `consensus/tests.rs` crosses the height with four replicas
+  (`with_ledger_patch` installs the height and the sections on the fixture ledger); the node's
+  `storage.rs` walks random mints through commit, reload and reopen.
+- The pool validates on the tip, so a transaction pooled at tip H − 1 is judged by the old rules
+  and offered to block H; the proposer's trial apply leaves it out. It is **not** evicted from
+  the pool (`Mempool::applies` has no fork rule): a share refusal is the epoch's state, and the
+  next epoch admits the same bytes.
+- The per-minter share is `budget / rows that may mint now`, floor: the divisor moves inside an
+  epoch (a full unbond, a new registration), a budget smaller than the row count is a share of
+  zero, and the sum is taken with `checked_add` (a sum past `u64::MAX` is refused at validation).
 
 ### Constraint set 11 re-vendored (issue #166 step 7; 2026-11-20, #194 merged as `94b2c15c`; v0.8.7)
 

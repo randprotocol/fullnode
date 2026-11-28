@@ -27,8 +27,12 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
   4. a multisig auth proof publishing the guest panic sentinel is refused (`AuthPanicked`);
   5. a `RegisterToken` with a program authority needs the program deployed;
   6. the token registry's last 256 indexes are kept for `RegisterBridgedToken`;
-  7. the pause key cannot cancel a pending rotation of the pause key itself, and a bridge
-     rotation is checked against the pending rotation of the other kind.
+  7. a bridge rotation is checked against the pending rotation of the other kind as well as
+     the current keys.
+
+  Left open: the pause key can still cancel a pending rotation of the pause key itself
+  (monorepo #100 item 6). No other key can cancel one, so the rule waits for a quorum-signed
+  cancel action.
 
 ## v0.8.8 — 2026-11-22 (chain 22, **fork at block 140 000**: open validator mint; same genesis, rolled host by host before the height)
 

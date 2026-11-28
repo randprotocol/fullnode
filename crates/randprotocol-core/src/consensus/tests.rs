@@ -137,6 +137,20 @@ fn with_staking<R>(cfg: crate::genesis::StakingConfig, f: impl FnOnce() -> R) ->
     r
 }
 
+thread_local! {
+    /// Applied to the fixture genesis's ledger once it is built, before any replica starts from
+    /// it: what a build-level rule (the hardening fork's height) or a section the fixture genesis
+    /// does not carry is installed with. `None`, the default, leaves the ledger as built.
+    static LEDGER_PATCH: std::cell::Cell<Option<fn(&mut crate::ledger::Ledger)>> = const { std::cell::Cell::new(None) };
+}
+
+fn with_ledger_patch<R>(patch: fn(&mut crate::ledger::Ledger), f: impl FnOnce() -> R) -> R {
+    LEDGER_PATCH.with(|p| p.set(Some(patch)));
+    let r = f();
+    LEDGER_PATCH.with(|p| p.set(None));
+    r
+}
+
 fn with_domain<R>(version: u32, f: impl FnOnce() -> R) -> R {
     DOMAIN_VERSION.with(|d| d.set(version));
     let r = f();
@@ -247,7 +261,10 @@ fn build_with(n: u8, validators: u8, epoch_blocks: u64, all_signers: bool, bridg
             Some(std::sync::Arc::new(TestSeeds(std::sync::Mutex::new(if held { vec![beacon_seed(&keys[i], i, b.links[i])] } else { Vec::new() }))))
         })
         .collect();
-    let gs = genesis.build(&StubExecutor).unwrap();
+    let mut gs = genesis.build(&StubExecutor).unwrap();
+    if let Some(patch) = LEDGER_PATCH.with(|p| p.get()) {
+        patch(&mut gs.ledger);
+    }
     let mut cfg = ConsensusConfig::new(1, gs.validators.clone(), gs.hash());
     cfg.epoch_blocks = gs.epoch_blocks;
     cfg.domain = gs.signing_domain();
@@ -4295,5 +4312,148 @@ fn an_exhausted_seed_chain_is_replaced_by_a_recommit_after_the_delay() {
         assert_eq!(crate::ledger::beacon::link(1, &spent, &reveal_of(&first)), tip, "its first block opens the new commitment");
         let entry = sim.nodes[1].committed_ledger().beacon().unwrap().entries[&spent].clone();
         assert_eq!((entry.nonce, entry.pending), (1, None));
+    });
+}
+
+// ── The hardening fork (monorepo #93, #94, #98, #100): four replicas across the height ────────
+
+/// The height the fork activates at in the simulation below.
+const HARDENING_H: u64 = 5;
+/// The mint one validator offers in every block: 60 RAND, more than half its 100-RAND share.
+const GREEDY_MINT: u64 = 60 * crate::types::UNITS_PER_RAND;
+
+/// The fixture ledger with the fork scheduled at [`HARDENING_H`], and the two sections the
+/// blocks below need: a token registry and a perps market.
+fn hardening_fixture(l: &mut crate::ledger::Ledger) {
+    l.set_hardening_from(Some(HARDENING_H));
+    l.set_tokens(Some(crate::ledger::tokens::TokenRegistry::new(crate::genesis::MIN_REGISTRATION_FEE)));
+    l.set_perps(Some(crate::ledger::perps::Perps::from_config(&crate::ledger::perps::tests::sample_config())));
+}
+
+/// What is offered to the block on top of `tip`: a one-unit mint by the validator whose turn it
+/// is, validator 0's 60-RAND mint, two oracle submissions and a token registration.
+fn hardening_candidates(keys: &[Keypair], tip: &crate::ledger::Ledger) -> Vec<Transaction> {
+    use crate::types::Action as TxAction;
+    let h = tip.height() + 1;
+    let n = h as u32;
+    let turn = |i: u64| &keys[(i % keys.len() as u64) as usize];
+    let mint = |key: &Keypair, tag: u32, amount: u64| Transaction::mint(1, [tag; 8], tip.height() as u32, [tag; 8], env(), amount, key, &StubExecutor);
+    let oracle = |key: &Keypair, price: u64| {
+        let prices = vec![crate::ledger::perps::PerpPrice { market: 0, price }];
+        let unsigned = TxAction::PerpOracle { validator: key.public_key().clone(), prices: prices.clone(), nonce: h, signature: crate::crypto::Signature::empty() };
+        let message = Transaction::perp_sign_message(tip.binding_domain(), 1, &unsigned).expect("an oracle submission is a signed perp action");
+        let action = TxAction::PerpOracle { validator: key.public_key().clone(), prices, nonce: h, signature: key.sign(message.as_bytes()) };
+        Transaction { chain_id: 1, bundle: None, action }
+    };
+    let register = {
+        let action = TxAction::RegisterToken {
+            name: "Test Coin".into(),
+            symbol: "TST".into(),
+            decimals: 6,
+            authority: crate::ledger::tokens::MintAuthority::Key(keys[0].public_key().clone()),
+            initial: None,
+            salt: [n as u8; 32],
+            index: tip.tokens().expect("the fixture has a registry").next_index(),
+        };
+        let seed = 50_000 + 10 * n;
+        let mut b = crate::Bundle {
+            anchor: tip.root(),
+            nullifiers: crate::notes::pad4([[seed; 8], [seed + 1; 8]]),
+            commitments: crate::notes::pad4([[seed + 2; 8], [seed + 3; 8]]),
+            fee: crate::gas::BUNDLE_BASE + crate::genesis::MIN_REGISTRATION_FEE,
+            burn_a: 0,
+            burn_r: 0,
+            burn_asset: 0,
+            time: tip.height() as u32,
+            envelopes: [env(), env(), env(), env()],
+            proof: vec![],
+            auth_commit: [0; 8],
+            auth_proof: Vec::new(),
+        };
+        let d = StubExecutor.bundle_digest(&b.digest_input());
+        b.proof = StubExecutor::make_bundle_proof(&tip.hc_bundle(), &d, &[0; 8]);
+        StubExecutor::bound(Transaction::shielded(1, b, action))
+    };
+    vec![mint(turn(h), 1_000 + n, 1), mint(&keys[0], 2_000 + n, GREEDY_MINT), oracle(turn(h), 100 + h), oracle(turn(h + 1), 200 + h), register]
+}
+
+/// Four validators cross the hardening height, every block offered a faucet mint, validator 0's
+/// 60-RAND mint, two oracle submissions and a token registration. Every replica commits the same
+/// chain; each replica's committed blocks replay from genesis to the header's state root, and
+/// the roots at H − 1, H and H + 1 are the same on all four. The fork is visible in the chain:
+/// below H validator 0's mint is in every block and no per-minter counter exists; at H the
+/// counters appear; from H + 1 its second 60 RAND would pass its 100-RAND share and every
+/// proposer leaves it out. A replica without the fork follows the chain to H − 1 and refuses
+/// block H on the state root.
+#[test]
+fn four_validators_cross_the_hardening_height_and_agree_on_every_state_root() {
+    let cfg = crate::genesis::StakingConfig {
+        faucet_budget_per_epoch: 400 * crate::types::UNITS_PER_RAND,
+        bond_activation_epochs: 1,
+        max_weight_bps: Some(3333),
+        ..Default::default()
+    };
+    with_staking(cfg, || {
+        with_ledger_patch(hardening_fixture, || {
+            let mut sim = setup(4, 4);
+            let want = HARDENING_H + 3;
+            for _ in 0..120 {
+                if sim.committed.iter().all(|c| c.len() as u64 >= want) {
+                    break;
+                }
+                let txs = match (0..sim.nodes.len()).find(|i| sim.pending_propose[*i].is_some()) {
+                    Some(i) => {
+                        let tip = sim.nodes[i].tip_ledger().clone();
+                        hardening_candidates(&sim.keys, &tip)
+                    }
+                    None => Vec::new(),
+                };
+                sim.step(txs);
+            }
+            sim.assert_consistent();
+            assert!(sim.committed.iter().all(|c| c.len() as u64 >= want), "every replica committed past the height");
+
+            let greedy = |b: &Block| b.transactions.iter().any(|t| matches!(&t.action, crate::types::Action::Mint { amount, .. } if *amount == GREEDY_MINT));
+            let mut roots: Vec<BTreeMap<u64, Hash>> = Vec::new();
+            for (i, chain) in sim.committed.iter().enumerate() {
+                let mut l = sim.gs.ledger.clone();
+                let mut by_height = BTreeMap::new();
+                for cb in chain {
+                    let h = cb.block.height();
+                    l.apply_block(&cb.block, &StubExecutor).unwrap_or_else(|e| panic!("replica {i}: block {h} does not replay: {e}"));
+                    assert_eq!(l.state_root(), cb.block.header.state_root, "replica {i}, block {h}");
+                    by_height.insert(h, l.state_root());
+                    assert_eq!(l.hardening(), h >= HARDENING_H, "block {h}");
+                    assert_eq!(l.faucet_minted_by().is_empty(), h < HARDENING_H, "block {h}: per-minter counters exist from the height on");
+                    assert_eq!(greedy(&cb.block), h <= HARDENING_H, "block {h}: validator 0's mint fits its share once from the height on");
+                    assert_eq!(l.tokens().unwrap().len() as u64, h, "block {h}: one registration in every block");
+                    assert_ne!(l.perps().unwrap().median(0), 0, "block {h}: the oracle has a price on both sides");
+                }
+                assert_eq!(sim.nodes[i].committed_ledger().state_root(), l.state_root(), "replica {i}'s own committed state is the replay's");
+                roots.push(by_height);
+            }
+            for h in [HARDENING_H - 1, HARDENING_H, HARDENING_H + 1] {
+                for (i, r) in roots.iter().enumerate() {
+                    assert_eq!(r[&h], roots[0][&h], "replica {i} at height {h}");
+                }
+            }
+            let at_h = sim.committed[0][HARDENING_H as usize - 1].block.clone();
+            let minted = at_h.transactions.iter().filter(|t| matches!(t.action, crate::types::Action::Mint { .. })).count();
+            assert_eq!(minted, 2, "block H carries both mints");
+
+            // A replica on a build without the fork: the same chain, up to and not including H.
+            let mut old = sim.gs.ledger.clone();
+            old.set_hardening_from(None);
+            for cb in &sim.committed[0] {
+                let h = cb.block.height();
+                let applied = old.apply_block(&cb.block, &StubExecutor);
+                if h < HARDENING_H {
+                    applied.unwrap_or_else(|e| panic!("below the height the old rules agree: block {h}: {e}"));
+                } else {
+                    assert!(matches!(applied, Err(crate::ledger::BlockError::StateRootMismatch { .. })), "block {h}: {applied:?}");
+                    break;
+                }
+            }
+        })
     });
 }

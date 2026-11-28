@@ -3771,6 +3771,40 @@ mod action_tests {
         assert_eq!(on, before, "and nothing was registered");
     }
 
+    /// The fork boundary, through block application (monorepo #100 item 1): with only the
+    /// reserved indexes left, the same `RegisterToken` is a valid block at height H − 1 and is
+    /// refused `RegistryFull`, by index, in the block at H.
+    #[test]
+    fn across_the_hardening_height_the_same_registration_takes_a_reserved_index_in_block_h_minus_1_and_is_refused_in_block_h() {
+        use crate::ledger::hardening_tests::apply_as_block;
+        use crate::ledger::BlockError;
+        let mut l = ledger();
+        l.set_tokens(Some(TokenRegistry::new(REG_FEE).with_max_tokens(4)));
+        let h = l.height() + 2;
+        l.set_hardening_from(Some(h));
+        let reg = |l: &Ledger, seed: u32| {
+            let mut tx = register_tx(l, MintAuthority::Key(issuer().public_key().clone()), None, seed);
+            let Action::RegisterToken { salt, .. } = &mut tx.action else { panic!() };
+            *salt = [seed as u8; 32];
+            StubExecutor::bound(tx)
+        };
+        for seed in [10, 20] {
+            let tx = reg(&l, seed);
+            l.apply_tx(&tx, &proposer().address(), &StubExecutor).unwrap();
+        }
+        assert!(l.tokens().unwrap().is_full_for_native() && !l.tokens().unwrap().is_full());
+        let third = reg(&l, 30);
+        let mut below = l.clone();
+        assert_eq!(apply_as_block(&mut below, vec![third.clone()], &proposer(), h - 1), Ok(()));
+        assert_eq!(below.tokens().unwrap().len(), 3, "registered at H − 1, into what the fork reserves");
+        let mut at = l.clone();
+        assert_eq!(
+            apply_as_block(&mut at, vec![third], &proposer(), h),
+            Err(BlockError::InvalidTx { index: 0, error: tok(TokenError::RegistryFull) })
+        );
+        assert_eq!(at, l, "a refused block leaves the ledger untouched");
+    }
+
     /// The registry's last index, through the action: `RegistryFull` before the index compare,
     /// so a chain that has handed out four billion indices says what is actually wrong.
     #[test]
