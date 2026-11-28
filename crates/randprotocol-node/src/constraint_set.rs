@@ -486,4 +486,29 @@ mod tests {
             }
         }
     }
+    /// The hardening fork (`staking::HARDENING_ACTIVATIONS`; monorepo #93, #94, #98, #100) is
+    /// keyed by chain 22's listed genesis hash like the open-mint fork, and its height is **not
+    /// set**: the ledger the committed `deploy/genesis-chain22.json` builds carries no hardening
+    /// height, so this build validates chain 22 exactly as v0.8.8 does. When the owner sets
+    /// `CHAIN_22_HARDENING_HEIGHT`, the ledger carries that height and nothing else here moves.
+    #[test]
+    fn the_hardening_fork_is_listed_for_chain_22_and_not_activated() {
+        use randprotocol_core::ledger::staking::{hardening_activation, CHAIN_22_HARDENING_HEIGHT, HARDENING_ACTIVATIONS};
+        for (chain, hash, _) in HARDENING_ACTIVATIONS {
+            assert_eq!(listed(hash).map(|(c, _)| c), Some(chain), "the activation names chain {chain}'s listed genesis");
+        }
+        let deploy = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy");
+        let file = randprotocol_core::genesis::Genesis::from_json(&std::fs::read_to_string(format!("{deploy}/genesis-chain22.json")).unwrap()).unwrap();
+        let executor = crate::node::executor_for_profile(&file.fri_profile).unwrap();
+        let gs = file.build(executor.as_ref()).unwrap();
+        assert_eq!(gs.hash().to_hex(), "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0", "chain 22's genesis is unchanged");
+        assert_eq!(gs.ledger.hardening_from(), CHAIN_22_HARDENING_HEIGHT);
+        assert_eq!(CHAIN_22_HARDENING_HEIGHT, None, "not chosen yet: the fork is off on chain 22");
+        assert!(!gs.ledger.hardening());
+        for (chain, hash) in committed_genesis_files() {
+            if chain != 22 {
+                assert_eq!(hardening_activation(&hash), None, "chain {chain}");
+            }
+        }
+    }
 }

@@ -1624,6 +1624,12 @@ mod tests {
             // Chain 22's open mint: the recipient list binds only below the activation height,
             // so a refusal cached there would censor the same bytes once it has passed.
             TxError::FaucetRecipientNotAllowed,
+            // The hardening fork's refusals (monorepo #94, #98, #100): each binds only from the
+            // chain's hardening height, and the two faucet ones are per-epoch and per-stake state.
+            TxError::FaucetMinterShareExhausted { minter: Address([3; 32]), share: 100, minted: 100 },
+            TxError::MinterNotBonded(Address([3; 32])),
+            TxError::AuthPanicked,
+            TxError::Bridge(randprotocol_core::bridge::BridgeError::CancelOwnRotation),
         ] {
             assert!(!is_permanent(&e), "{e} depends on state and must not be cached");
         }

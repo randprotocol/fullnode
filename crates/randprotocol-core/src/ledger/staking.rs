@@ -125,6 +125,43 @@ pub fn open_mint_activation(genesis_hex: &str) -> Option<u64> {
     OPEN_MINT_ACTIVATIONS.iter().find(|(_, h, _)| *h == genesis_hex).map(|(_, _, height)| *height)
 }
 
+/// Chain 22's **hardening** activation height (monorepo #93, #94, #98, #100): **not set**. The
+/// owner picks it at the release that carries the rules; until then the fork is off on chain 22
+/// and this build validates every block exactly as v0.8.8 does.
+///
+/// **This is the one place to set it**: `Some(height)` here, and every host must run a build with
+/// the same value before the chain reaches it (a flag-day roll, like the open-mint fork's).
+pub const CHAIN_22_HARDENING_HEIGHT: Option<u64> = None;
+
+/// The hardening fork, by genesis hash (hex): `(chain id, genesis hash, height)` — the open-mint
+/// table's twin ([`OPEN_MINT_ACTIVATIONS`]), with an optional height so a chain can be listed
+/// before its height is chosen. From the height on — the block at it included —
+/// [`Ledger::hardening`] is true and these rules bind (`docs/staking.md`, "Hardening fork"):
+///
+/// 1. the perps oracle median and its quorum weigh each validator by the capped weight
+///    [`Ledger::derive_next_set`] gives it for the block's epoch, not by raw register stake;
+/// 2. each faucet minter is held to its share of the epoch budget
+///    ([`Ledger::faucet_minter_share`]), on top of the per-mint cap and the epoch budget;
+/// 3. a faucet minter must have bonded stake;
+/// 4. a multisig auth proof publishing the guest panic sentinel is refused;
+/// 5. a `RegisterToken` naming a program as mint authority needs that program deployed;
+/// 6. the registry's last [`super::tokens::BRIDGED_TOKEN_RESERVE`] indexes are kept for
+///    `RegisterBridgedToken`;
+/// 7. the pause key cannot cancel a pending rotation of the pause key itself, and a rotation is
+///    checked for pause-key / PQ-set disjointness against the pending rotation of the other kind.
+///
+/// Like the open-mint height: not consensus state, outside the state root and the ledger's
+/// equality, set by `Genesis::build` and restored by the node's `reload_ledger`. Below the
+/// height — and on every chain without a row or with an unset one — nothing here is read.
+pub const HARDENING_ACTIVATIONS: [(u64, &str, Option<u64>); 1] =
+    [(22, "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0", CHAIN_22_HARDENING_HEIGHT)];
+
+/// The hardening activation height of the chain whose genesis hash is `genesis_hex`, if it has a
+/// row and the row's height is set ([`HARDENING_ACTIVATIONS`]).
+pub fn hardening_activation(genesis_hex: &str) -> Option<u64> {
+    HARDENING_ACTIVATIONS.iter().find(|(_, h, _)| *h == genesis_hex).and_then(|(_, _, height)| *height)
+}
+
 /// The `staking` genesis section (audit v4, STAKE-2): a per-epoch budget for the testnet faucet
 /// and an activation delay for bonds. Present only on a chain whose genesis carries it — the
 /// three rules it switches on are gated on `Ledger::staking()` being `Some`, so chain 14, which
@@ -2369,6 +2406,150 @@ mod tests {
         assert_eq!(open_mint_activation("ca76c2766ed6090ac6ba5dad86b724dd5d2b80c0edfaed287cd8b129e663ca9a"), None, "chain 21");
         assert_eq!(open_mint_activation(&crate::Hash::ZERO.to_hex()), None);
         assert_eq!(OPEN_MINT_ACTIVATIONS.len(), 1);
+    }
+
+    /// The hardening table: chain 22 is listed under its genesis hash and its height is not set,
+    /// so this build activates the fork nowhere — the owner sets `CHAIN_22_HARDENING_HEIGHT` at
+    /// the release. (When it is set, this test's first assertion is the one to update.)
+    #[test]
+    fn the_hardening_table_lists_chain_22_with_no_height_yet() {
+        const CHAIN_22: &str = "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0";
+        assert_eq!(CHAIN_22_HARDENING_HEIGHT, None, "not chosen: the fork is off on chain 22");
+        assert_eq!(hardening_activation(CHAIN_22), CHAIN_22_HARDENING_HEIGHT);
+        assert_eq!(HARDENING_ACTIVATIONS, [(22, CHAIN_22, CHAIN_22_HARDENING_HEIGHT)]);
+        assert_eq!(OPEN_MINT_ACTIVATIONS[0].1, CHAIN_22, "the same genesis as the open-mint row");
+        assert_eq!(hardening_activation("ca76c2766ed6090ac6ba5dad86b724dd5d2b80c0edfaed287cd8b129e663ca9a"), None, "chain 21");
+        assert_eq!(hardening_activation(&crate::Hash::ZERO.to_hex()), None);
+        // A fresh ledger has no activation, and one that has is active from its height on.
+        let mut l = sectioned(vec![entry(&key(1), MIN_STAKE, payout(1))], StakingConfig::default());
+        assert_eq!(l.hardening_from(), None);
+        l.set_height(u64::MAX);
+        assert!(!l.hardening());
+        l.set_hardening_from(Some(50));
+        for (height, on) in [(0, false), (49, false), (50, true), (51, true)] {
+            l.set_height(height);
+            assert_eq!(l.hardening(), on, "{height}");
+        }
+    }
+
+    /// The hardening fork, monorepo #94 and #100 item 5. From the height on each minter is held
+    /// to `faucet_budget_per_epoch / (rows that may mint)` per epoch on top of the per-mint cap
+    /// and the epoch budget, the per-minter counters reset with the epoch, and a row with no
+    /// bonded stake neither mints nor counts in the divisor. Below the height — and on a ledger
+    /// with no activation at any height — one minter takes the whole budget, an unbonded row
+    /// mints, no per-minter row is written and the state root carries no wrapper.
+    #[test]
+    fn from_the_hardening_height_each_minter_has_a_share_of_the_faucet_budget_and_must_be_bonded() {
+        use crate::ledger::FAUCET_MAX_UNITS;
+        const H: u64 = 50;
+        let (a, b, gone) = (key(1), key(2), key(3));
+        let budget = 4 * FAUCET_MAX_UNITS;
+        let share = 2 * FAUCET_MAX_UNITS;
+        let cfg = StakingConfig { faucet_budget_per_epoch: budget, bond_activation_epochs: 2, ..Default::default() };
+        // Two bonded rows and one that has unbonded everything (a row is never removed).
+        let mut base = sectioned(vec![entry(&a, MIN_STAKE, payout(1)), entry(&b, MIN_STAKE, payout(2)), entry(&gone, 0, payout(3))], cfg);
+        base.set_faucet(true);
+        let mint = |l: &Ledger, k: &Keypair, r: u32, amount: u64| {
+            Transaction::mint(CHAIN, [5; 8], l.height() as u32, [r; 8], env(), amount, k, &StubExecutor)
+        };
+        let p = a.address();
+        let mut scheduled = base.clone();
+        scheduled.set_hardening_from(Some(H));
+        assert_eq!(base, scheduled, "the height is a rule of the build, not state");
+        assert_eq!(base.state_root(), scheduled.state_root());
+
+        // Before the height, and with no activation at any height: today's rules, exactly.
+        for (mut l, height) in [(scheduled.clone(), H - 1), (base.clone(), H - 1), (base.clone(), H), (base.clone(), H + 1_000)] {
+            l.set_height(height);
+            assert!(!l.hardening());
+            assert_eq!(l.faucet_minter_share(), None);
+            let mut twin = l.clone();
+            // The unbonded row mints, and one minter takes all that is left of the budget.
+            l.apply_tx(&mint(&l, &gone, 100, FAUCET_MAX_UNITS), &p, &StubExecutor).unwrap();
+            for r in 101..104 {
+                l.apply_tx(&mint(&l, &a, r, FAUCET_MAX_UNITS), &p, &StubExecutor).unwrap();
+            }
+            assert_eq!(l.faucet_epoch_counters(), (height / 10, budget));
+            assert!(matches!(l.validate(&mint(&l, &b, 104, 1), &StubExecutor), Err(TxError::FaucetBudgetExhausted { .. })));
+            assert!(l.faucet_minted_by().is_empty(), "no per-minter row before the fork");
+            // The root is what it is without the per-minter map: a ledger that was handed rows
+            // hashes differently, one with none hashes the same.
+            twin.apply_tx(&mint(&twin, &gone, 100, FAUCET_MAX_UNITS), &p, &StubExecutor).unwrap();
+            for r in 101..104 {
+                twin.apply_tx(&mint(&twin, &a, r, FAUCET_MAX_UNITS), &p, &StubExecutor).unwrap();
+            }
+            assert_eq!(l.state_root(), twin.state_root());
+            twin.set_faucet_minted_by([(a.address(), 1)].into_iter().collect());
+            assert_ne!(l.state_root(), twin.state_root(), "the wrapper is there only with a row");
+            assert_ne!(l, twin);
+        }
+
+        // At the height: two rows may mint, so each has half the budget.
+        let mut l = scheduled.clone();
+        l.set_height(H);
+        assert!(l.hardening());
+        assert_eq!(l.faucet_eligible_minters(), 2, "the unbonded row is not counted");
+        assert_eq!(l.faucet_minter_share(), Some(share));
+        let unbonded = TxError::MinterNotBonded(gone.address());
+        assert_eq!(l.validate(&mint(&l, &gone, 200, 1), &StubExecutor), Err(unbonded.clone()));
+        let before = l.clone();
+        assert_eq!(l.apply_tx(&mint(&l, &gone, 200, 1), &p, &StubExecutor), Err(unbonded));
+        assert_eq!(l, before, "a refused mint leaves the ledger untouched");
+        let root_before = l.state_root();
+        l.apply_tx(&mint(&l, &a, 201, FAUCET_MAX_UNITS), &p, &StubExecutor).unwrap();
+        assert_ne!(l.state_root(), root_before);
+        l.apply_tx(&mint(&l, &a, 202, FAUCET_MAX_UNITS), &p, &StubExecutor).unwrap();
+        // One minter cannot exceed its share, at admission or at apply, by a single unit.
+        let over = TxError::FaucetMinterShareExhausted { minter: a.address(), share, minted: share };
+        assert_eq!(l.validate(&mint(&l, &a, 203, 1), &StubExecutor), Err(over.clone()));
+        let before = l.clone();
+        assert_eq!(l.apply_tx(&mint(&l, &a, 203, 1), &p, &StubExecutor), Err(over));
+        assert_eq!(l, before);
+        // The other minter still has its own, in the next block of the same epoch too.
+        l.set_height(H + 1);
+        l.apply_tx(&mint(&l, &b, 204, FAUCET_MAX_UNITS), &p, &StubExecutor).unwrap();
+        // A mint that would pass the share by one unit is refused whole.
+        assert_eq!(
+            l.validate(&mint(&l, &b, 205, FAUCET_MAX_UNITS + 1), &StubExecutor).map_err(|e| matches!(e, TxError::MintTooLarge { .. })),
+            Err(true),
+            "the per-mint cap still comes first"
+        );
+        l.apply_tx(&mint(&l, &b, 206, FAUCET_MAX_UNITS), &p, &StubExecutor).unwrap();
+        assert_eq!(l.faucet_epoch_counters(), (H / 10, budget));
+        assert_eq!(l.faucet_minted_by(), &[(a.address(), share), (b.address(), share)].into_iter().collect::<BTreeMap<_, _>>());
+        // The epoch budget still binds, and is the first of the two to answer.
+        assert!(matches!(l.validate(&mint(&l, &b, 207, 1), &StubExecutor), Err(TxError::FaucetBudgetExhausted { .. })));
+        // The counters are state: restored they compare and hash the same, lost they do not.
+        let mut restored = scheduled.clone();
+        restored.set_height(H + 1);
+        assert_ne!(restored.state_root(), l.state_root());
+        let mut lost = l.clone();
+        lost.set_faucet_minted_by(BTreeMap::new());
+        assert_ne!(lost, l);
+        assert_ne!(lost.state_root(), l.state_root());
+        lost.set_faucet_minted_by(l.faucet_minted_by().clone());
+        assert_eq!(lost, l);
+        assert_eq!(lost.state_root(), l.state_root());
+
+        // The next epoch: both counters start over, and the old epoch's rows go at its first mint.
+        l.set_height(H + 10);
+        assert_eq!(l.validate(&mint(&l, &a, 208, FAUCET_MAX_UNITS), &StubExecutor), Ok(()), "a stale row reads as zero");
+        l.apply_tx(&mint(&l, &a, 208, FAUCET_MAX_UNITS), &p, &StubExecutor).unwrap();
+        assert_eq!(l.faucet_epoch_counters(), (H / 10 + 1, FAUCET_MAX_UNITS));
+        assert_eq!(l.faucet_minted_by(), &[(a.address(), FAUCET_MAX_UNITS)].into_iter().collect::<BTreeMap<_, _>>());
+        l.apply_tx(&mint(&l, &a, 209, FAUCET_MAX_UNITS), &p, &StubExecutor).unwrap();
+        assert!(matches!(l.validate(&mint(&l, &a, 210, 1), &StubExecutor), Err(TxError::FaucetMinterShareExhausted { .. })));
+        assert_eq!(l.validate(&mint(&l, &b, 211, FAUCET_MAX_UNITS), &StubExecutor), Ok(()));
+
+        // While `staking.faucet_minters` still binds (no open mint), only listed rows share.
+        let mut listed = scheduled.clone();
+        let mut cfg = listed.staking().unwrap().clone();
+        cfg.faucet_minters = Some(vec![FaucetMinter(a.address())]);
+        listed.set_staking(Some(cfg));
+        listed.set_height(H);
+        assert_eq!((listed.faucet_eligible_minters(), listed.faucet_minter_share()), (1, Some(budget)));
+        listed.set_open_mint_from(Some(H));
+        assert_eq!((listed.faucet_eligible_minters(), listed.faucet_minter_share()), (2, Some(share)));
     }
 
     /// A ledger at height 1 of ten-block epochs under a `staking` section, holding `entries`.

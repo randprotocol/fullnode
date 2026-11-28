@@ -12,7 +12,23 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
 
 ## Unreleased
 
-Nothing yet.
+- **Hardening fork, height-activated, not scheduled** (monorepo #93, #94, #98, #100;
+  [`docs/staking.md`](docs/staking.md#hardening-fork)). Seven consensus rule changes behind one
+  activation height per chain (`staking::HARDENING_ACTIVATIONS`, read through
+  `Ledger::hardening()`), built like the open-mint fork. **Chain 22's height is not set**
+  (`CHAIN_22_HARDENING_HEIGHT = None` in `crates/randprotocol-core/src/ledger/staking.rs`), so this
+  build validates chain 22 exactly as v0.8.8 does. Setting it is a flag-day roll. From the height:
+  1. the perps oracle median and its quorum weigh each validator by its capped consensus weight
+     for the epoch, not by raw register stake;
+  2. each faucet minter is held to its share of the epoch budget (budget ÷ rows that may mint),
+     with per-minter counters in consensus state (`rand-state-faucet-minters-1`, only while
+     non-empty, so earlier state roots are unchanged; new meta key `faucet_minters`);
+  3. a faucet minter must have bonded stake;
+  4. a multisig auth proof publishing the guest panic sentinel is refused (`AuthPanicked`);
+  5. a `RegisterToken` with a program authority needs the program deployed;
+  6. the token registry's last 256 indexes are kept for `RegisterBridgedToken`;
+  7. the pause key cannot cancel a pending rotation of the pause key itself, and a bridge
+     rotation is checked against the pending rotation of the other kind.
 
 ## v0.8.8 — 2026-11-22 (chain 22, **fork at block 140 000**: open validator mint; same genesis, rolled host by host before the height)
 

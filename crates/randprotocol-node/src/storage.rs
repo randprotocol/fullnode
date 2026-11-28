@@ -241,6 +241,14 @@ const META_ADMITTED: &str = "admitted";
 /// `META_ADMITTED`'s twin in every respect: the same three sites, written only while non-empty,
 /// absent reads as empty, restored by `load_ledger`, audited by replay.
 const META_JAILED: &str = "jailed";
+/// `bincode(BTreeMap<Address, u64>)`: what each faucet minter has minted in the epoch
+/// `META_FAUCET_EPOCH` names (the hardening fork, monorepo #94, `Ledger::faucet_minted_by`).
+/// Consensus state from the fork's height (the `rand-state-faucet-minters-1` wrapper, inside
+/// `Ledger`'s equality): a restarted node that lost it would let a minter past its share and
+/// compute another root. `META_JAILED`'s twin in every respect: the same three sites, written
+/// only while non-empty, absent reads as empty — which is every database before the fork —
+/// restored by `load_ledger`, audited by replay.
+const META_FAUCET_MINTERS: &str = "faucet_minters";
 /// `bincode(u64)`: Σ of the registration fees burned under `tokens.burn_registration_fee` as of
 /// the head (audit v5, TOK-2, `Ledger::registration_fees_burned`). `META_SUPPLY`'s twin in every
 /// respect — derived, outside the root and `Ledger`'s equality, written at the same three sites,
@@ -1384,6 +1392,7 @@ impl Storage {
         batch.put_cf(self.cf(CF_META), META_BOND_QUEUE, bincode::serialize(gs.ledger.bond_queue())?);
         self.put_admitted(&mut batch, gs.ledger.admitted())?;
         self.put_jailed(&mut batch, gs.ledger.jailed())?;
+        self.put_faucet_minted_by(&mut batch, gs.ledger.faucet_minted_by())?;
         batch.put_cf(self.cf(CF_META), META_REGISTRATION_FEES_BURNED, bincode::serialize(&gs.ledger.registration_fees_burned())?);
         batch.put_cf(self.cf(CF_META), META_BASE_FEES_BURNED, bincode::serialize(&gs.ledger.base_fees_burned())?);
         // Only under a `gas` section: a ledger without one (or one `load_ledger` built before
@@ -1943,6 +1952,22 @@ impl Storage {
             batch.delete_cf(self.cf(CF_META), META_JAILED);
         } else {
             batch.put_cf(self.cf(CF_META), META_JAILED, bincode::serialize(jailed)?);
+        }
+        Ok(())
+    }
+
+    /// The per-minter faucet counters as of the head (the hardening fork, monorepo #94) —
+    /// `jailed()`'s twin: empty on a database without the key, which is every chain and every
+    /// height before the fork.
+    pub fn faucet_minted_by(&self) -> Result<BTreeMap<Address, u64>> {
+        Ok(self.get_meta_raw(META_FAUCET_MINTERS)?.map(|b| bincode::deserialize(&b)).transpose()?.unwrap_or_default())
+    }
+
+    fn put_faucet_minted_by(&self, batch: &mut WriteBatch, minted: &BTreeMap<Address, u64>) -> Result<()> {
+        if minted.is_empty() {
+            batch.delete_cf(self.cf(CF_META), META_FAUCET_MINTERS);
+        } else {
+            batch.put_cf(self.cf(CF_META), META_FAUCET_MINTERS, bincode::serialize(minted)?);
         }
         Ok(())
     }
@@ -3550,6 +3575,7 @@ impl Storage {
         ledger.set_bond_queue(self.bond_queue()?);
         ledger.set_admitted(self.admitted()?);
         ledger.set_jailed(self.jailed()?);
+        ledger.set_faucet_minted_by(self.faucet_minted_by()?);
         ledger.set_registration_fees_burned(self.registration_fees_burned()?);
         ledger.set_base_fees_burned(self.base_fees_burned()?);
         if let Some(p) = self.gas_prices()? {
@@ -3955,6 +3981,7 @@ impl Storage {
         batch.put_cf(self.cf(CF_META), META_BOND_QUEUE, bincode::serialize(ledger_after.bond_queue())?);
         self.put_admitted(&mut batch, ledger_after.admitted())?;
         self.put_jailed(&mut batch, ledger_after.jailed())?;
+        self.put_faucet_minted_by(&mut batch, ledger_after.faucet_minted_by())?;
         batch.put_cf(self.cf(CF_META), META_REGISTRATION_FEES_BURNED, bincode::serialize(&ledger_after.registration_fees_burned())?);
         batch.put_cf(self.cf(CF_META), META_BASE_FEES_BURNED, bincode::serialize(&ledger_after.base_fees_burned())?);
         // Only under a `gas` section: a ledger without one (or one `load_ledger` built before
@@ -4598,6 +4625,15 @@ impl Storage {
                     ledger.admitted()
                 ))
             }
+            // The per-minter faucet counters likewise (the hardening fork, monorepo #94): inside
+            // the equality, hashed while non-empty, named so the repair knows the key.
+            Ok(stored) if stored.faucet_minted_by() != ledger.faucet_minted_by() => {
+                check.problem = Some(format!(
+                    "stored per-minter faucet counters {:?} do not match the replayed chain's {:?}",
+                    stored.faucet_minted_by(),
+                    ledger.faucet_minted_by()
+                ))
+            }
             // The jail likewise (audit v6, STAKE-1): inside the equality, hashed under
             // `staking.slashing`, named so the repair knows the key.
             Ok(stored) if stored.jailed() != ledger.jailed() => {
@@ -4925,6 +4961,7 @@ impl Storage {
         batch.put_cf(self.cf(CF_META), META_BOND_QUEUE, bincode::serialize(ledger.bond_queue())?);
         self.put_admitted(&mut batch, ledger.admitted())?;
         self.put_jailed(&mut batch, ledger.jailed())?;
+        self.put_faucet_minted_by(&mut batch, ledger.faucet_minted_by())?;
         batch.put_cf(self.cf(CF_META), META_REGISTRATION_FEES_BURNED, bincode::serialize(&ledger.registration_fees_burned())?);
         batch.put_cf(self.cf(CF_META), META_BASE_FEES_BURNED, bincode::serialize(&ledger.base_fees_burned())?);
         // Only under a `gas` section: a ledger without one (or one `load_ledger` built before
@@ -9879,6 +9916,61 @@ mod tests {
         // A database written before the key existed reads as `(0, 0)`, like the supply.
         s.db.delete_cf(s.cf(CF_META), META_FAUCET_EPOCH).unwrap();
         assert_eq!(s.faucet_epoch_counters().unwrap(), (0, 0));
+    }
+
+    /// The hardening fork (monorepo #94): the per-minter faucet counters are consensus state
+    /// from the fork's height — in the root while they hold a row — so they are committed with
+    /// the state, restored by `load_ledger`, audited by `verify_chain`'s replay and rewritten by
+    /// the repair, like the epoch counters beside them. Before the height no row is written: the
+    /// database, the ledger and the root are exactly what they are without the fork.
+    #[test]
+    fn the_per_minter_faucet_counters_are_persisted_restored_and_audited() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::open(dir.path()).unwrap();
+        let rand = randprotocol_core::UNITS_PER_RAND;
+        // The same chain twice: `plain` has no activation, `gs` activates the fork at block 2.
+        let plain = staking_genesis(100 * rand);
+        let mut gs = staking_genesis(100 * rand);
+        gs.ledger.set_hardening_from(Some(2));
+        s.init_genesis(&gs).unwrap();
+        assert!(s.faucet_minted_by().unwrap().is_empty());
+        assert!(s.get_meta_raw(META_FAUCET_MINTERS).unwrap().is_none(), "an empty map writes no row");
+
+        // Block 1, below the height: the mint is counted per epoch only, and the root is the
+        // one the chain without the fork computes.
+        let mut ledger = gs.ledger.clone();
+        let mut unforked = plain.ledger.clone();
+        let b1 = make_block(&gs.block, &mut ledger, vec![mint_tx(7, [21; 8], 60 * rand, &key(1))], &key(1));
+        let _ = make_block(&plain.block, &mut unforked, vec![mint_tx(7, [21; 8], 60 * rand, &key(1))], &key(1));
+        s.commit(std::slice::from_ref(&b1), &ledger, &[], &StubExecutor).unwrap();
+        assert!(ledger.faucet_minted_by().is_empty());
+        assert_eq!(ledger.state_root(), unforked.state_root(), "below the height the root is unchanged");
+        assert!(s.get_meta_raw(META_FAUCET_MINTERS).unwrap().is_none());
+
+        // Block 2, at the height (and the first of epoch 1): the minter's own row.
+        let epoch1 = ledger.derive_next_set(1);
+        let b2 = make_block(&b1, &mut ledger, vec![mint_tx(7, [22; 8], 70 * rand, &key(1))], &key(1));
+        s.commit(std::slice::from_ref(&b2), &ledger, &[(1, epoch1)], &StubExecutor).unwrap();
+        let want: BTreeMap<Address, u64> = [(key(1).address(), 70 * rand)].into_iter().collect();
+        assert_eq!(ledger.faucet_minted_by(), &want);
+        assert_eq!(s.faucet_minted_by().unwrap(), want, "committed with the state");
+
+        // Restored, and the reloaded ledger (the height re-set from genesis) hashes the same root.
+        assert_eq!(s.load_ledger(&StubExecutor).unwrap().faucet_minted_by(), &want);
+        let reloaded = crate::node::reload_ledger(&s, &gs, &StubExecutor).unwrap();
+        assert_eq!(reloaded.hardening_from(), Some(2));
+        assert_eq!(reloaded.state_root(), ledger.state_root());
+        assert_eq!(reloaded, ledger);
+        assert_eq!(s.verify_chain(&gs, VerifyMode::Quick, &StubExecutor).unwrap().problem, None);
+
+        // A lost row is named by the audit and rewritten from the replay.
+        s.db.delete_cf(s.cf(CF_META), META_FAUCET_MINTERS).unwrap();
+        let check = s.verify_chain(&gs, VerifyMode::Quick, &StubExecutor).unwrap();
+        let problem = check.problem.expect("a lost row is a problem");
+        assert!(problem.contains("per-minter faucet counters"), "{problem}");
+        s.truncate_to(&gs, 2, &check.ledger).unwrap();
+        assert_eq!(s.faucet_minted_by().unwrap(), want);
+        assert_eq!(s.verify_chain(&gs, VerifyMode::Quick, &StubExecutor).unwrap().problem, None);
     }
 
     /// A genesis with one vesting entry for `holder`: 10 RAND from t = 0, no cliff, 2 ms linear

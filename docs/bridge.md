@@ -1122,6 +1122,11 @@ genesis `bridge` section, beside `rules_v2` (which it requires), switches the fi
   (permanent), `BadCancelSignature`, `RotationRulesDisabled` (permanent: a chain without the group).
   The incoming pause key cannot cancel its own arrival; a captured quorum cannot cancel the pause
   holder's cancel.
+  From a chain's hardening height (`docs/staking.md`, "Hardening fork"; not set on chain 22 yet)
+  the pause key can no longer cancel a pending rotation of the pause key itself
+  (`CancelOwnRotation`), only a pending PQ-set rotation; and a rotation is refused when it
+  overlaps the *pending* rotation of the other kind (a new PQ set holding the pending pause key:
+  `GuardianIsPauseKey`; a new pause key inside the pending PQ set: `PauseKeyIsGuardian`).
 
 The group is committed to the genesis hash as `b"bridge_rotation"` ‖ (presence byte ‖ `delay_secs`
 u32 BE) ‖ (presence byte ‖ `needs_possession` u8), appended after every other tag; the rules and

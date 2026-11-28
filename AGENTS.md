@@ -6,6 +6,29 @@ invariants, and known traps.
 
 ## Project memory (state as of 2026-11-08)
 
+### The hardening fork (monorepo #93, #94, #98, #100; 2026-11-28, branch `fix/atk-consensus-hardening`; height-gated, active on no chain)
+
+Seven rule changes behind ONE activation height, the open-mint fork's twin:
+`staking::HARDENING_ACTIVATIONS` (by genesis hash) → `Ledger::hardening_from` (set by
+`Genesis::build`, restored by `reload_ledger`, outside the root and equality) →
+`Ledger::hardening()`. **Chain 22's height is `CHAIN_22_HARDENING_HEIGHT = None`**: the owner sets
+that one constant at the release, then it is a flag-day roll. The rules are listed in
+`docs/staking.md` ("Hardening fork") and on the table's doc comment.
+
+- The only new consensus state is `Ledger::faucet_minted_by` (per-minter faucet counters for
+  `faucet_epoch`). It is written only when `hardening()` is true, cleared with the epoch counter,
+  inside the equality, persisted as `META_FAUCET_MINTERS` (absent = empty, `META_JAILED`'s
+  pattern) and wrapped into the root as `rand-state-faucet-minters-1` **only while non-empty** —
+  that, not the height, is what keeps every pre-fork root byte-identical. Do not make the wrapper
+  unconditional.
+- The oracle's weights come from `derive_next_set(epoch())` on the ledger at block close, not from
+  a stored copy of the consensus set: a mid-epoch unbond or slash lowers a weight at once, and on
+  an epoch's last block the queue rows just admitted count one block early.
+- Nothing but the pause key signs a `CancelRotation`, so from the height a pending pause-key
+  rotation cannot be cancelled by anyone; it activates when its delay ends.
+- Every `from_the_hardening_height_*` test sets the height with `set_hardening_from`, and checks
+  the same bytes below the height and with no activation.
+
 ### Constraint set 11 re-vendored (issue #166 step 7; 2026-11-20, #194 merged as `94b2c15c`; v0.8.7)
 
 **v0.8.7** is this build: version bump on `release/v0.8.7` (from main `e79070a7`, after #197's

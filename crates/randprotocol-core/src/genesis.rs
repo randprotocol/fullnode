@@ -1953,6 +1953,9 @@ impl Genesis {
         // genesis hash, so it too can only be set once the block exists. Not state, not in the
         // file and not in the hash: the root and the hash above are unaffected.
         ledger.set_open_mint_from(crate::ledger::staking::open_mint_activation(&block.hash().to_hex()));
+        // And the hardening fork's height (monorepo #93, #94, #98, #100), the same way: this
+        // build's table by genesis hash, `None` while the chain's height is not chosen.
+        ledger.set_hardening_from(crate::ledger::staking::hardening_activation(&block.hash().to_hex()));
         Ok(GenesisState {
             chain_id: self.chain_id,
             faucet: self.faucet,

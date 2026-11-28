@@ -2097,14 +2097,31 @@ pub(super) fn close_block(ledger: &mut Ledger, height: u64, executor: &dyn Confi
             o.submissions.retain(|a, _| departed.binary_search(a).is_err());
         }
     }
+    // The hardening fork (monorepo #93): from its height on a submission weighs what its
+    // validator weighs in consensus — the weight `derive_next_set` gives the key for this block's
+    // epoch, from this ledger: stake still in the bond queue is not weight, a key before its
+    // activation epoch, below the minimum stake, past the set's size or jailed has none, and the
+    // survivors are capped at `staking.max_weight_bps`. A key outside that set weighs 0. (On an
+    // epoch's last block the queue's due rows have just been admitted, so they count one block
+    // before the next set does — after their delay and inside the entry budget either way.)
+    let weights: Option<BTreeMap<Address, u64>> = ledger.hardening().then(|| {
+        ledger.derive_next_set(ledger.epoch()).iter().map(|v| (v.address(), u64::try_from(v.stake).unwrap_or(u64::MAX))).collect()
+    });
     let stake = |a: &Address| -> u64 {
+        if let Some(w) = &weights {
+            return w.get(a).copied().unwrap_or(0);
+        }
         if ledger.jailed_until(a).is_some() {
             return 0;
         }
         ledger.validators().get(a).map_or(0, |v| v.stake)
     };
-    // The quorum's denominator: every registered validator's stake, the jailed ones' excepted.
-    let active: u128 = ledger.validators().keys().map(|a| stake(a) as u128).sum();
+    // The quorum's denominator: every registered validator's stake, the jailed ones' excepted —
+    // from the hardening height, the capped set's total weight.
+    let active: u128 = match &weights {
+        Some(w) => w.values().map(|s| *s as u128).sum(),
+        None => ledger.validators().keys().map(|a| stake(a) as u128).sum(),
+    };
     let Some(p) = ledger.perps() else { return };
     let medians: Vec<PerpPrice> = p
         .config
@@ -2925,6 +2942,143 @@ pub(crate) mod tests {
         let stake = |a: &Address| vals.get(a).map_or(0, |v| v.stake);
         assert_eq!(stake_median(&o, &stake, 4, 10), Some(100));
         assert_eq!(stake_median(&o, &stake, 5, 10), None, "2 of 5 is under half");
+    }
+
+    // ---- The hardening fork (monorepo #93): the oracle weighs consensus weight ----
+
+    use crate::ledger::staking::{QueuedStake, StakingConfig, MIN_STAKE};
+
+    /// [`ledger_with`]'s chain with validators `stakes` (key `n` at `stakes[n - 1]`) under a
+    /// `staking` section capping any one weight at a third, at height 1 of epoch 0.
+    fn capped_ledger(stakes: &[u64]) -> Ledger {
+        let mut l = ledger_with(true);
+        l.validators = stakes
+            .iter()
+            .enumerate()
+            .map(|(i, stake)| {
+                let k = kp(i as u8 + 1);
+                let e = ValidatorEntry {
+                    public_key: k.public_key().clone(),
+                    stake: *stake,
+                    pending: Vec::new(),
+                    rewards: 0,
+                    payout: ShieldedAddress { pk: [1; 8], kem_ek: vec![2; 32] },
+                    nonce: 0,
+                    activation_epoch: 0,
+                };
+                (k.address(), e)
+            })
+            .collect();
+        l.set_staking(Some(StakingConfig { bond_activation_epochs: 1, max_weight_bps: Some(3333), ..Default::default() }));
+        l
+    }
+
+    /// The median one close publishes for `l` as it stands, on a copy.
+    fn median_now(l: &Ledger) -> u64 {
+        let mut l = l.clone();
+        let height = l.height();
+        close(&mut l, height);
+        l.perps().unwrap().median(0)
+    }
+
+    /// A validator whose register stake is more than everyone else's together. Before the fork
+    /// its one submission is the quorum and the median; from the height on it weighs what it
+    /// weighs in consensus — a third at most — so alone it is no quorum, and with others its
+    /// price is the median only if theirs agree.
+    #[test]
+    fn from_the_hardening_height_a_whale_capped_at_a_third_cannot_carry_the_median_alone() {
+        let whale = kp(5);
+        let mut l = capped_ledger(&[MIN_STAKE, MIN_STAKE, MIN_STAKE, MIN_STAKE, 100 * MIN_STAKE]);
+        // The consensus set's own weights: the whale is levelled to a third of the capped total.
+        let set = l.derive_next_set(l.epoch());
+        let capped = set.get(&whale.address()).unwrap().stake;
+        assert!(capped < 2 * MIN_STAKE as u128 && capped * 3 <= set.total_stake(), "{capped} of {}", set.total_stake());
+        apply(&mut l, &oracle(&whale, &[(0, 999)], 1)).unwrap();
+        assert_eq!(median_now(&l), 999, "today: raw stake, 100 of 104, carries it alone");
+        let mut on = l.clone();
+        on.set_hardening_from(Some(l.height() + 1));
+        assert_eq!(median_now(&on), 999, "below the height: unchanged");
+        on.set_hardening_from(Some(l.height()));
+        assert_eq!(median_now(&on), 0, "a third of the weight is no quorum: no price");
+        // One honest validator beside it: a hair under half the capped weight — still no price.
+        apply(&mut on, &oracle(&kp(1), &[(0, 100)], 1)).unwrap();
+        assert_eq!(median_now(&on), 0, "the whale and one other are just under half");
+        // Two honest validators: a quorum, and their price — not the whale's — is the median.
+        apply(&mut on, &oracle(&kp(2), &[(0, 100)], 1)).unwrap();
+        assert_eq!(median_now(&on), 100);
+        // The same three submissions before the fork: the whale's price.
+        apply(&mut l, &oracle(&kp(1), &[(0, 100)], 1)).unwrap();
+        apply(&mut l, &oracle(&kp(2), &[(0, 100)], 1)).unwrap();
+        assert_eq!(median_now(&l), 999);
+        // A jailed key weighs nothing either way.
+        on.set_jailed([(kp(1).address(), u64::MAX), (kp(2).address(), u64::MAX)].into_iter().collect());
+        assert_eq!(median_now(&on), 0, "the whale beside two jailed keys: one weight of three, no quorum");
+    }
+
+    /// Stake that is bonded but not yet weight — a top-up still in the bond queue, a new key
+    /// before its activation epoch — counts for nothing from the height on, in the median and in
+    /// the quorum's denominator alike; before it, it is raw stake like any other.
+    #[test]
+    fn from_the_hardening_height_queued_and_not_yet_active_stake_counts_for_nothing() {
+        let topped = kp(4);
+        let newcomer = kp(6);
+        let mut l = capped_ledger(&[MIN_STAKE, MIN_STAKE, MIN_STAKE, MIN_STAKE]);
+        // Key 4 topped up 100 × its stake this epoch: in `stake` at once, in the queue until its
+        // epoch. And a new key bonded 1 000 × the minimum, active three epochs from now.
+        l.validators.get_mut(&topped.address()).unwrap().stake += 100 * MIN_STAKE;
+        l.set_bond_queue(vec![QueuedStake { validator: topped.address(), amount: 100 * MIN_STAKE, epoch: 2 }]);
+        let mut entry = l.validators[&topped.address()].clone();
+        entry.public_key = newcomer.public_key().clone();
+        entry.stake = 1_000 * MIN_STAKE;
+        entry.activation_epoch = 3;
+        l.validators.insert(newcomer.address(), entry);
+        apply(&mut l, &oracle(&topped, &[(0, 999)], 1)).unwrap();
+        apply(&mut l, &oracle(&newcomer, &[(0, 999)], 1)).unwrap();
+        assert_eq!(median_now(&l), 999, "today: 1 101 of 1 104 thousand RAND of raw stake");
+        let mut on = l.clone();
+        on.set_hardening_from(Some(l.height()));
+        assert_eq!(median_now(&on), 0, "one active weight of four, and a key outside the set: no quorum");
+        // Half the active weight fresh is a quorum, and the lower price reaches half first.
+        apply(&mut on, &oracle(&kp(1), &[(0, 100)], 1)).unwrap();
+        assert_eq!(median_now(&on), 100);
+        // The newcomer alone, with every active validator silent, is nobody.
+        let mut silent = capped_ledger(&[MIN_STAKE, MIN_STAKE, MIN_STAKE, MIN_STAKE]);
+        let mut e = silent.validators[&kp(1).address()].clone();
+        e.public_key = newcomer.public_key().clone();
+        e.stake = 1_000 * MIN_STAKE;
+        e.activation_epoch = 3;
+        silent.validators.insert(newcomer.address(), e);
+        silent.set_hardening_from(Some(0));
+        apply(&mut silent, &oracle(&newcomer, &[(0, 999)], 1)).unwrap();
+        assert_eq!(median_now(&silent), 0);
+    }
+
+    /// The variant: stake bonded to a validator that submits no price. Before the fork it swells
+    /// the quorum's denominator at once and the three honest submissions are "no price"; from the
+    /// height on it is nothing while queued, and once it is weight the cap bounds it — the silent
+    /// validator holds a third at most, and the other three still make a quorum.
+    #[test]
+    fn from_the_hardening_height_stake_bonded_to_a_silent_validator_cannot_silence_the_oracle() {
+        let silent = kp(4);
+        let mut l = capped_ledger(&[MIN_STAKE, MIN_STAKE, MIN_STAKE, MIN_STAKE]);
+        l.validators.get_mut(&silent.address()).unwrap().stake += 100 * MIN_STAKE;
+        l.set_bond_queue(vec![QueuedStake { validator: silent.address(), amount: 100 * MIN_STAKE, epoch: 2 }]);
+        for n in 1..=3 {
+            apply(&mut l, &oracle(&kp(n), &[(0, 100 * n as u64)], 1)).unwrap();
+        }
+        assert_eq!(median_now(&l), 0, "today: 3 of 104 fresh is no quorum");
+        let mut on = l.clone();
+        on.set_hardening_from(Some(l.height()));
+        assert_eq!(median_now(&on), 200, "queued stake is not in the denominator: 3 of 4, the middle price");
+        // The queue admitted (the stake is weight now): capped, the silent key holds a third.
+        on.set_bond_queue(Vec::new());
+        let set = on.derive_next_set(on.epoch());
+        assert!(set.get(&silent.address()).unwrap().stake * 3 <= set.total_stake());
+        assert_eq!(median_now(&on), 200, "three of four and a half weights fresh: still a price");
+        // Without a cap the same stake would silence it — the cap is what bounds the variant.
+        let mut uncapped = on.clone();
+        uncapped.set_staking(Some(StakingConfig { bond_activation_epochs: 1, ..Default::default() }));
+        assert_eq!(median_now(&uncapped), 0);
     }
 
     fn add(

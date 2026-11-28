@@ -176,6 +176,12 @@ fn validate_pq_rotation(
     if bridge.pause_key.as_ref().is_some_and(|p| new_pq_guardians.contains(p)) {
         return Err(TxError::Bridge(BridgeError::GuardianIsPauseKey));
     }
+    // The hardening fork (monorepo #100): and held apart from the pause key that is *pending* —
+    // each rotation alone passes the check against today's state, and the two together would
+    // otherwise seat the pause key inside the PQ set once both take effect.
+    if ledger.hardening() && bridge.pending_pause.as_ref().is_some_and(|p| new_pq_guardians.contains(&p.key)) {
+        return Err(TxError::Bridge(BridgeError::GuardianIsPauseKey));
+    }
     // The current set's quorum over the fixed-layout message, then each new holder's own
     // signature over the very same message.
     let message = rotate_pq_message_in(ledger.binding_domain(), tx.chain_id, nonce, new_pq_guardians);
@@ -214,6 +220,11 @@ fn validate_pause_rotation(
         return Err(TxError::Bridge(BridgeError::BadPauseKeyLength { len }));
     }
     if bridge.pq_guardians.contains(new_pause_key) {
+        return Err(TxError::Bridge(BridgeError::PauseKeyIsGuardian));
+    }
+    // The hardening fork (monorepo #100): nor a key of the PQ set that is *pending*
+    // (`validate_pq_rotation`'s twin).
+    if ledger.hardening() && bridge.pending_pq.as_ref().is_some_and(|p| p.keys.contains(new_pause_key)) {
         return Err(TxError::Bridge(BridgeError::PauseKeyIsGuardian));
     }
     let message = rotate_pause_message_in(ledger.binding_domain(), tx.chain_id, nonce, new_pause_key);
@@ -379,6 +390,12 @@ pub(super) fn validate(ledger: &Ledger, tx: &Transaction, action: &Action) -> Re
             }
             if check_nothing_pending(bridge, kind).is_ok() {
                 return Err(TxError::Bridge(BridgeError::NoPendingRotation));
+            }
+            // The hardening fork (monorepo #100): the pause key does not decide its own
+            // replacement — a pending pause-key rotation, which a PQ quorum signed, is not the
+            // outgoing key's to cancel. A pending PQ-set rotation still is.
+            if ledger.hardening() && kind == RotationKind::PauseKey {
+                return Err(TxError::Bridge(BridgeError::CancelOwnRotation));
             }
             let key = bridge.pause_key.as_ref().ok_or(TxError::Bridge(BridgeError::NoPauseKey))?;
             if !key.verify(&cancel_rotation_message_in(ledger.binding_domain(), tx.chain_id, *nonce, kind), signature) {
@@ -1340,5 +1357,110 @@ mod tests {
         assert_eq!(l.validate(&cancel_tx(&l, 1, 3, &new_pause), &StubExecutor), bridge_err(BridgeError::BadCancelSignature), "the incoming key cannot cancel its own arrival");
         l.apply_tx(&cancel_tx(&l, 1, 3, &pause), &p, &StubExecutor).unwrap();
         assert_eq!((l.bridge().unwrap().pending_pause.clone(), l.bridge().unwrap().rotation_nonce), (None, 4));
+    }
+    // ── The hardening fork (monorepo #100, items 1, 6 and 7) ─────────────────────────────────
+
+    /// Item 1, the bridge's side: with only the reserved indexes left — where an ordinary
+    /// `RegisterToken` is refused from the height on — a `RegisterBridgedToken` is admitted and
+    /// applied, up to the registry's own bound.
+    #[test]
+    fn from_the_hardening_height_a_bridged_registration_still_takes_a_reserved_index() {
+        let mut l = ledger();
+        l.set_tokens(Some(l.tokens().unwrap().clone().with_max_tokens(2)));
+        l.set_hardening_from(Some(0));
+        assert!(l.hardening());
+        let p = proposer().address();
+        let coins = coins();
+        let full = gas::BUNDLE_BASE + FEE;
+        l.apply_tx(&paid(&l, 10, full, register(0, coins[0], salt())), &p, &StubExecutor).unwrap();
+        let registry = l.tokens().unwrap();
+        assert!(registry.is_full_for_native() && !registry.is_full(), "one index left, and it is reserved");
+        let second = paid(&l, 20, full, register(1, coins[1], [2; 32]));
+        assert_eq!(l.validate(&second, &StubExecutor), Ok(()));
+        l.apply_tx(&second, &p, &StubExecutor).unwrap();
+        assert!(l.tokens().unwrap().is_full());
+    }
+
+    /// Item 6. From the height on the pause key cannot cancel a pending rotation of the pause
+    /// key itself (`CancelOwnRotation`), so the rotation a PQ quorum signed takes effect at its
+    /// time; a pending PQ-set rotation is still the pause key's to cancel. Below the height, and
+    /// with no activation, it cancels either kind as before.
+    #[test]
+    fn from_the_hardening_height_the_pause_key_cannot_cancel_its_own_replacement() {
+        let mut l = ledger_rot(Some(3_600), false);
+        l.set_timestamp_ms(1_000_000);
+        let p = proposer().address();
+        let (old, new) = (pq_keys(), fresh_pq_set(6));
+        let pause = Keypair::from_seed([0x7f; 32]).unwrap();
+        let new_pause = Keypair::from_seed([0x99; 32]).unwrap();
+        assert_eq!(rotate_pause(&mut l, new_pause.public_key().clone(), &old), Ok(()));
+        assert_eq!(rotate_pq(&mut l, pks(&new), &old), Ok(()));
+        assert_eq!(l.bridge().unwrap().rotation_nonce, 2);
+        let cancel_pause = cancel_tx(&l, 1, 2, &pause);
+        let cancel_pq = cancel_tx(&l, 0, 2, &pause);
+        assert_eq!(l.validate(&cancel_pause, &StubExecutor), Ok(()), "no activation: as before");
+        let mut on = l.clone();
+        on.set_hardening_from(Some(l.height() + 1));
+        assert_eq!(on.validate(&cancel_pause, &StubExecutor), Ok(()), "below the height: as before");
+        on.set_hardening_from(Some(l.height()));
+        assert_eq!(on.validate(&cancel_pause, &StubExecutor), bridge_err(BridgeError::CancelOwnRotation));
+        let before = on.clone();
+        assert_eq!(on.apply_tx(&cancel_pause, &p, &StubExecutor).map(|_| ()), bridge_err(BridgeError::CancelOwnRotation));
+        assert_eq!(on, before, "a refused cancel leaves the ledger untouched");
+        // The PQ-set rotation is still the pause key's to cancel.
+        assert_eq!(on.validate(&cancel_pq, &StubExecutor), Ok(()));
+        on.apply_tx(&cancel_pq, &p, &StubExecutor).unwrap();
+        assert_eq!((on.bridge().unwrap().pending_pq.clone(), on.bridge().unwrap().rotation_nonce), (None, 3));
+        assert!(on.bridge().unwrap().pending_pause.is_some());
+        // And the pause-key rotation takes effect at its time.
+        on.set_timestamp_ms(4_600_000);
+        on.close_block(2, &p, 0, 0, &StubExecutor);
+        assert_eq!(on.bridge().unwrap().pause_key.as_ref(), Some(new_pause.public_key()));
+        assert_eq!(on.bridge().unwrap().pending_pause, None);
+        // With nothing pending the refusal is the one it always was.
+        let nonce = on.bridge().unwrap().rotation_nonce;
+        assert_eq!(on.validate(&cancel_tx(&on, 1, nonce, &new_pause), &StubExecutor), bridge_err(BridgeError::NoPendingRotation));
+    }
+
+    /// Item 7. Each rotation used to be checked against the current keys only, so a pause-key
+    /// rotation and a PQ-set rotation pending together could seat one key in both roles. From
+    /// the height on a new PQ set must not contain the *pending* pause key, and a new pause key
+    /// must not be in the *pending* PQ set — refused by the names the current-state rules use.
+    #[test]
+    fn from_the_hardening_height_a_rotation_is_held_apart_from_the_pending_one_of_the_other_kind() {
+        let mut base = ledger_rot(Some(3_600), false);
+        base.set_timestamp_ms(1_000_000);
+        let (old, new) = (pq_keys(), fresh_pq_set(6));
+
+        // A pause-key rotation to K pends; then a PQ set that contains K.
+        let mut l = base.clone();
+        assert_eq!(rotate_pause(&mut l, new[2].public_key().clone(), &old), Ok(()));
+        let (nonce, _, quorum) = pq_rotation_parts(&l, &pks(&new));
+        let overlapping = rotate_pq_tx(&l, pks(&new), nonce, quorum);
+        assert_eq!(l.validate(&overlapping, &StubExecutor), Ok(()), "no activation: as before");
+        let mut on = l.clone();
+        on.set_hardening_from(Some(l.height() + 1));
+        assert_eq!(on.validate(&overlapping, &StubExecutor), Ok(()), "below the height: as before");
+        on.set_hardening_from(Some(l.height()));
+        assert_eq!(on.validate(&overlapping, &StubExecutor), bridge_err(BridgeError::GuardianIsPauseKey));
+        // A set without K is admitted beside the pending pause-key rotation.
+        let apart: Vec<Keypair> = (0..6u8).map(|i| Keypair::from_seed([0xb0 + i; 32]).unwrap()).collect();
+        let (nonce, _, quorum) = pq_rotation_parts(&on, &pks(&apart));
+        assert_eq!(on.validate(&rotate_pq_tx(&on, pks(&apart), nonce, quorum), &StubExecutor), Ok(()));
+
+        // A PQ-set rotation pends; then a pause key that is one of its keys.
+        let mut l = base.clone();
+        assert_eq!(rotate_pq(&mut l, pks(&new), &old), Ok(()));
+        let nonce = l.bridge().unwrap().rotation_nonce;
+        let pause_tx = |l: &Ledger, key: &PublicKey| {
+            let m = rotate_pause_message(l.chain_id(), nonce, key);
+            rotate_pause_tx(l, key.clone(), nonce, quorum_of(&old, &[1, 2, 3, 4, 5], &m))
+        };
+        let overlapping = pause_tx(&l, new[4].public_key());
+        assert_eq!(l.validate(&overlapping, &StubExecutor), Ok(()), "no activation: as before");
+        let mut on = l.clone();
+        on.set_hardening_from(Some(l.height()));
+        assert_eq!(on.validate(&overlapping, &StubExecutor), bridge_err(BridgeError::PauseKeyIsGuardian));
+        assert_eq!(on.validate(&pause_tx(&on, apart[0].public_key()), &StubExecutor), Ok(()));
     }
 }
