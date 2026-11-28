@@ -1,0 +1,88 @@
+# The pinned verifier keys, rebuilt from source and compared with their pins (monorepo #101).
+#
+# A node installs the msauth verifier key and the four perps state-proof keys from files and
+# accepts each by its SHA-256 alone: it can re-derive a key's shape and lookups, not the
+# preprocessed commitment inside it. The pins are therefore a trust root. `ci` checks that the
+# committed files hash to the pins on every push (tests/guest_provenance.rs, tests/perp_vk.rs);
+# nothing there builds a key. This workflow does: `deploy/rebuild-pinned-keys.sh` runs
+# `rand-node keygen-msauth-vk` and `rand-node keygen-perp-vk` and holds each rebuilt file to the
+# pin compiled into the build, to chain 22's genesis (`perps.state_proof_keys`) and to the file
+# committed in the tree. A difference fails the run.
+#
+# When it runs:
+#   - every Monday 03:00 UTC, on the default branch;
+#   - by hand (workflow_dispatch), on any ref;
+#   - on a pull request that touches the key files, the script or this file — not on every pull
+#     request: a pin that moves is a re-vendor, and that pull request changes the key files.
+#
+# Why a hosted runner is enough: a key BUILD is far smaller than a proof. Measured (docs/deploy.md):
+# the msauth key about 80 s and 4 GB, a tier-18 state-proof key 3.3 to 4 GB without the `parallel`
+# feature, one at a time. A hosted runner has 16 GB. Proving at these shapes needs tens of GB and
+# is not attempted here.
+#
+# No build cache: the point is a key built from this tree and nothing else, with the compiler
+# rust-toolchain.toml pins, installed by rustup itself (as release.yml builds a tag).
+# This is the same check a second person runs on their own machine; see docs/deploy.md,
+# "Independent rebuild of the pinned keys", where each rebuild is recorded.
+name: key-rebuild
+
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/randprotocol-zkvm/keys/**"
+      - "deploy/rebuild-pinned-keys.sh"
+      - ".github/workflows/key-rebuild.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # As ci.yml: librocksdb-sys 0.16's headers need <cstdint> named on a current libstdc++.
+  CXXFLAGS: -include cstdint
+
+jobs:
+  rebuild-pinned-keys:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: fullnode
+          persist-credentials: false
+      - name: System dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev cmake
+      - name: The pinned toolchain
+        working-directory: fullnode
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+      - name: The script's own self-test
+        working-directory: fullnode
+        run: SELFTEST=1 bash deploy/rebuild-pinned-keys.sh
+      - name: Build rand-node, locked
+        working-directory: fullnode
+        run: cargo build --release --locked -p randprotocol-node
+      - name: Rebuild every pinned key and compare
+        working-directory: fullnode
+        run: |
+          set +e
+          free -g
+          timer=(); [ ! -x /usr/bin/time ] || timer=(/usr/bin/time -v)
+          "${timer[@]}" bash deploy/rebuild-pinned-keys.sh --node target/release/rand-node --genesis deploy/genesis-chain22.json > rebuild.log 2> stderr.log
+          status=$?
+          cat rebuild.log
+          cat stderr.log
+          {
+            echo '### Pinned verifier keys, rebuilt'
+            echo '```'
+            cat rebuild.log
+            grep -E 'Maximum resident set size|Elapsed' stderr.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $status

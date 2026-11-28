@@ -1346,7 +1346,17 @@ struct Caller {
     public: bool,
     /// It presented the node's viewing token (`Authorization: Bearer …`).
     viewing_token: bool,
+    /// The request carried a header a proxy adds when it relays someone else's request
+    /// ([`RELAY_HEADERS`]): the address above is then the proxy's, not the asker's.
+    relayed: bool,
 }
+
+/// The headers a reverse proxy, a CDN or a tunnel daemon adds to a request it relays. A request
+/// carrying one did not start at the address it arrived from, so the arms that answer the node's
+/// own host only ([`require_direct_loopback`]) refuse it even from loopback. A direct client —
+/// `rand`, `curl`, the deploy scripts, through an SSH forward or not — sends none of them.
+pub const RELAY_HEADERS: &[&str] =
+    &["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "via", "cf-connecting-ip", "true-client-ip"];
 
 tokio::task_local! {
     /// The caller whose request this task is serving. Set by the HTTP handler and by the
@@ -1363,7 +1373,37 @@ fn caller() -> Option<Caller> {
 /// [`RpcState::peer_is_loopback`] can see who is asking without threading an address through
 /// every arm of `dispatch`.
 pub async fn with_peer<F: std::future::Future>(peer: SocketAddr, f: F) -> F::Output {
-    CALLER.scope(Caller { addr: peer, public: false, viewing_token: false }, f).await
+    CALLER.scope(Caller { addr: peer, public: false, viewing_token: false, relayed: false }, f).await
+}
+
+/// The faucet's gate (monorepo #100, item 4). `rand_mint` signs with this node's validator key,
+/// so it answers the node's own host and nobody else, and the handler holds that rule itself
+/// rather than leaving it to which port a caller reached:
+///
+/// - never on the public listener (the allow-list already refuses it there; said again here so
+///   the rule does not rest on the list);
+/// - only a caller on loopback — the operator's listener bound to another interface, or a
+///   container's port mapping, does not open the faucet;
+/// - not a request a proxy relayed ([`RELAY_HEADERS`]): a proxy pointed at the operator's
+///   listener by mistake arrives on loopback, and its callers are not this host.
+///
+/// An in-process caller is the node itself. An operator on another machine mints through an SSH
+/// forward to the node's loopback port, which is a direct loopback caller.
+fn require_direct_loopback(st: &RpcState, method: &str) -> Result<(), RpcError> {
+    let who = caller();
+    if st.public || who.is_some_and(|c| c.public) {
+        return Err(RpcError::rejected(format!("{method} is not served on this node's public listener")));
+    }
+    match who {
+        None => Ok(()),
+        Some(c) if !c.addr.ip().to_canonical().is_loopback() => Err(RpcError::rejected(format!(
+            "{method} answers direct loopback callers only on this node: ask from the node's own host (an SSH forward to its loopback port counts)"
+        ))),
+        Some(c) if c.relayed => Err(RpcError::rejected(format!(
+            "{method} answers direct loopback callers only on this node: this request was relayed by a proxy (it carries a forwarding header)"
+        ))),
+        Some(_) => Ok(()),
+    }
 }
 
 /// The viewing-key methods' gate (audit v3, VK-3 — decision D5: the facility is for this node's
@@ -1523,7 +1563,8 @@ async fn handle_http(
         (Some(want), Some(got)) => constant_time_eq(want.as_bytes(), got.as_bytes()),
         _ => false,
     };
-    handle_as(st, peer.0, authorized, req).await
+    let relayed = RELAY_HEADERS.iter().any(|h| headers.contains_key(*h));
+    handle_as(st, peer.0, authorized, relayed, req).await
 }
 
 /// Byte equality that does not stop at the first difference: the viewing token is a secret
@@ -1538,13 +1579,14 @@ async fn handle(
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
     req: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> (StatusCode, Json<Value>) {
-    handle_as(st, peer, false, req).await
+    handle_as(st, peer, false, false, req).await
 }
 
 async fn handle_as(
     st: RpcState,
     peer: SocketAddr,
     viewing_token: bool,
+    relayed: bool,
     // `Result<Json<_>, _>` rather than `Json<_>`: a body axum refuses — over the limit, or not
     // JSON at all — otherwise comes back as a *plain-text* 413 or 400, which no JSON-RPC client can
     // read. `rand send` reported a body over the limit as
@@ -1606,7 +1648,7 @@ async fn handle_as(
     // Everything past here parsed, so the HTTP status is 200 and the errors are in the body.
     // Served inside `with_peer`, so the arms that care who is asking — the viewing-key methods —
     // can tell a loopback caller from a stranger (audit v3, VK-3).
-    let who = Caller { addr: peer, public: st.public, viewing_token };
+    let who = Caller { addr: peer, public: st.public, viewing_token, relayed };
     let out = CALLER.scope(who, async move {
     match body {
         Value::Array(items) if items.is_empty() => {
@@ -2570,9 +2612,16 @@ fn tx_json_with(
             // v0.6.8: what the deposit split into under `bridge.fees` — the depositor's note is
             // `split.net`, the treasury's `split.fee`. Without the group `net` is the gross.
             let split = tokens.and_then(|tk| randprotocol_core::ledger::bridge_notes::attest_split(fees, tk, attestation, *time));
+            // Which source chain's lock this is and its sequence there, read off the signed body
+            // (monorepo #97). `null` for bytes that do not decode. A chain cut reads the highest
+            // committed `sequence` per `emitter_chain` to hold the next chain's replay floor
+            // (`bridge.min_inbound_sequence`) above every lock this chain minted.
+            let source = randprotocol_core::bridge::Attestation::decode(attestation).ok().map(|a| (a.body.emitter_chain, a.body.sequence));
             json!({
                 "kind": "bridge_attest",
                 "attestation_len": attestation.len(),
+                "emitter_chain": source.map(|(chain, _)| chain),
+                "sequence": source.map(|(_, sequence)| sequence),
                 "recipient": recipient.to_string(),
                 // The index the action itself names — what the recipient's envelope was sealed
                 // for — beside the one the registry resolves. Admission refuses a transaction
@@ -2966,6 +3015,8 @@ async fn dispatch(st: &RpcState, req: &Request) -> Result<Value, RpcError> {
             }
         }
         "rand_mint" => {
+            // Before any parameter is read: who is asking (monorepo #100, item 4).
+            require_direct_loopback(st, "rand_mint")?;
             let to = parse_shielded(p, 0)?;
             let amount: u64 = match p.get(1) {
                 None | Some(Value::Null) => randprotocol_core::FAUCET_MAX_UNITS,
@@ -4974,7 +5025,7 @@ pub(crate) mod tests {
         let st = RpcState { viewing_token: Some(Arc::from("a-token-of-at-least-thirty-two-chars")), ..st };
         let nk = word8_to_hex(&[5; 8]);
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "rand_importViewingKey", "params": [nk] });
-        let ask = |peer: &str, authorized: bool| handle_as(st.clone(), peer.parse().unwrap(), authorized, Ok(Json(body.clone())));
+        let ask = |peer: &str, authorized: bool| handle_as(st.clone(), peer.parse().unwrap(), authorized, false, Ok(Json(body.clone())));
         let (_, Json(out)) = ask("127.0.0.1:4000", false).await;
         assert!(out["error"]["message"].as_str().unwrap().contains("viewing token"), "loopback without the token: {out}");
         let (_, Json(out)) = ask("203.0.113.9:4000", true).await;
@@ -5618,6 +5669,53 @@ pub(crate) mod tests {
         // A well-formed address gets past parsing and dies at the (dropped) node channel.
         let good = randprotocol_zkvm::address::address_of(&randprotocol_zkvm::notes::SpendKey([7; 8]).viewing_key()).to_string();
         assert_eq!(call(&st, "rand_mint", json!([good])).await.unwrap_err().code, -32603);
+    }
+
+    /// Monorepo #100, item 4: `rand_mint` signs with this node's validator key, and until this
+    /// gate only the public listener's method list stood between it and a caller that was not the
+    /// operator. The handler now answers a direct loopback caller on the operator's listener and
+    /// nobody else: not another address, not a request a proxy relayed (which arrives on
+    /// loopback), and each refusal comes before a parameter is read.
+    #[tokio::test]
+    async fn mint_answers_a_direct_loopback_caller_only() {
+        let gs = fixtures::genesis(1);
+        let (_d, st) = state_for(&gs);
+        let body = || Ok(Json(json!({ "jsonrpc": "2.0", "id": 1, "method": "rand_mint", "params": ["not-an-address"] })));
+        let from = |peer: &str| axum::extract::ConnectInfo(peer.parse::<SocketAddr>().unwrap());
+        let plain = axum::http::HeaderMap::new;
+        let gate = "rand_mint answers direct loopback callers only";
+
+        // Another host on the operator's listener (bound beyond loopback, or a port mapping).
+        for stranger in ["203.0.113.44:5000", "10.0.0.7:5000", "[2001:db8::1]:5000"] {
+            let (code, Json(out)) = handle_http(State(st.clone()), from(stranger), plain(), body()).await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(out["error"]["code"], -32000, "{stranger}: {out}");
+            assert!(out["error"]["message"].as_str().unwrap().contains(gate), "{stranger}: {out}");
+        }
+        // A proxy pointed at the operator's listener: loopback, with a forwarding header.
+        for &header in RELAY_HEADERS {
+            let mut relayed = axum::http::HeaderMap::new();
+            relayed.insert(axum::http::HeaderName::from_static(header), axum::http::HeaderValue::from_static("203.0.113.44"));
+            let (_, Json(out)) = handle_http(State(st.clone()), from("127.0.0.1:5000"), relayed, body()).await;
+            assert_eq!(out["error"]["code"], -32000, "{header}: {out}");
+            let message = out["error"]["message"].as_str().unwrap();
+            assert!(message.contains(gate) && message.contains("relayed by a proxy"), "{header}: {out}");
+        }
+        // The public listener says so in its own words, from any address.
+        let (_, Json(out)) = handle_http(State(st.for_public_listener()), from("127.0.0.1:5000"), plain(), body()).await;
+        assert!(out["error"]["message"].as_str().unwrap().contains("public listener"), "{out}");
+        // The operator: a direct loopback caller (v4, v6, or v4 on a dual-stack socket) gets past
+        // the gate — here to the address parser, which is what refuses this request.
+        for operator in ["127.0.0.1:5000", "[::1]:5000", "[::ffff:127.0.0.1]:5000"] {
+            let (_, Json(out)) = handle_http(State(st.clone()), from(operator), plain(), body()).await;
+            assert_eq!(out["error"]["code"], -32602, "{operator}: {out}");
+        }
+        // And the node's own in-process callers are unchanged.
+        assert_eq!(call(&st, "rand_mint", json!(["not-an-address"])).await.unwrap_err().code, -32602);
+        // The gate is the faucet's alone: a read from the same stranger is served.
+        let read = Ok(Json(json!({ "jsonrpc": "2.0", "id": 1, "method": "rand_chainId", "params": [] })));
+        let (_, Json(out)) = handle_http(State(st.clone()), from("203.0.113.44:5000"), plain(), read).await;
+        assert_eq!(out["result"], json!(st.chain_id));
     }
 
     /// An over-long address parameter is refused on its length, before it reaches the base58
@@ -9136,6 +9234,11 @@ pub(crate) mod tests {
         let r = randprotocol_core::ledger::bridge_notes::deposit_r(attestation).expect("the digest derives it");
         assert_eq!(action["r"], word8_to_hex(&r), "the note's blinding, as the action published it");
         assert_eq!(action["time"], 0, "the note's own time word, not the height it applied at");
+        // Monorepo #97: the lock's source chain and its sequence there, as the guardians signed
+        // them — what a chain cut reads to place the next chain's replay floor.
+        let body = randprotocol_core::bridge::Attestation::decode(attestation).expect("a committed attestation decodes").body;
+        assert_eq!(action["emitter_chain"], json!(body.emitter_chain));
+        assert_eq!(action["sequence"], json!(body.sequence));
         // And the commitment the chain computed from exactly those fields is the leaf it appended.
         let cm = randprotocol_core::ledger::bridge_notes::deposit_commitment(
             &fixtures::recipient(),
