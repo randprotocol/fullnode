@@ -649,6 +649,53 @@ shipped files at startup and never build one.
   the four files beside the binaries, in `SHA256SUMS` and in the build attestation, after it
   asserts that the built `rand-node` pins each one.
 
+## Independent rebuild of the pinned keys (monorepo #101)
+
+The msauth key and the four perps state-proof keys above are installed from files and accepted by
+SHA-256 alone. The node re-derives a key's shape and lookups when it installs one; it cannot
+re-check the preprocessed commitment inside the file. A wrong file under a correct-looking pin
+would let a proof of some other program verify as a multisig authorisation or as a perps state
+proof. So the pins are a trust root, and they are worth exactly as much as the number of people
+and machines that have rebuilt the files from source and got the same bytes.
+
+**The check.** `deploy/rebuild-pinned-keys.sh` builds every key again with the `rand-node` it is
+given (`keygen-msauth-vk`, `keygen-perp-vk`), hashes the rebuilt files itself, and holds each to
+the pin compiled into that build, to the genesis' `perps.state_proof_keys`
+(`deploy/genesis-chain22.json` by default) and to the file committed in
+`crates/randprotocol-zkvm/keys/`. It exits non-zero on any difference, on a pinned key it could
+not rebuild, and on a key that did not build.
+
+```bash
+git clone https://github.com/randprotocol/fullnode && cd fullnode && git checkout <the release tag>
+cargo build --release --locked -p randprotocol-node
+deploy/rebuild-pinned-keys.sh          # ends with `pinned-keys: ok` or `pinned-keys: MISMATCH`
+```
+
+It needs about 4 GB of free memory, a few minutes per key and no network. A key build is far
+smaller than a proof at the same shape, so an ordinary laptop or a hosted CI runner does it.
+
+**Who runs it.**
+
+- **CI, every week** (`.github/workflows/key-rebuild.yml`: Mondays 03:00 UTC, by hand, and on a
+  pull request that changes a key file). It builds `rand-node` with no cache and the pinned
+  compiler and runs the script. A red run means the tree no longer builds the bytes it pins:
+  stop, and do not roll or cut until it is explained.
+- **A second person, at every pin change** (a re-vendor that moves a key, or a cut that pins a
+  new one), on a machine the author of the pin does not control, from a fresh clone of the tag.
+  CI rebuilding the file is one machine more; it is still the same repository's workflow, so it
+  does not stand in for the second person.
+
+**The record.** Each rebuild by a person adds a row: paste the script's `record:` line. A pin with
+no row from someone other than its author has not been independently rebuilt.
+
+| date | who | machine | rand-node | msauth `168d79a8…71b3` | perps pub7 `4dc1f18b…e8b4` | pub8 `6392e5e9…5106` | pub9 `c31636aa…5bf0` | pub10 `ae3d0dc2…c370` |
+|---|---|---|---|---|---|---|---|---|
+| | (nobody yet) | | | | | | | |
+
+The original build by the author of the pins is not a row: a row is a rebuild by someone else, or
+on a machine the author does not control. The CI workflow's runs are in the repository's Actions
+tab and are not copied here.
+
 ## Release trust
 
 Written 2026-09-30 (audit v6, PROC-4 and PROC-5). Until now every fleet binary was built by hand
@@ -844,6 +891,26 @@ does not say what it carries can lose it. So, from the next cut on, **a chain cu
    for how long, and the steps back.
 6. **A chain id never used before.** Signatures, the PQ co-signature and the bridge governance
    messages bind the chain id; ids 14 to 18 have not repeated, and that is what protects them.
+
+**Two rules for a bridged cut, stated plainly (monorepo #97).** A mint attestation names no Rand
+chain, and the set of consumed attestations starts empty on every new chain. Between a lock the
+old chain minted and a second mint of it on the new one stand exactly two things, so neither is
+ever relaxed:
+
+- **Never reuse a chain id.** Not for a re-cut after a failed launch, not for a rehearsal that
+  guardians could see, not for a chain that ran for an hour. The guardians' post-quantum
+  co-signature binds the chain id and nothing else of the chain, so a signature made for an id is
+  good on any chain that carries it. A re-cut takes the next id. `refuse_reused_chain_id` enforces
+  this against the committed genesis files; a genesis that was never committed is the operator's
+  to remember, so commit every genesis that guardians were pointed at.
+- **Replay floors come from the previous chain's state plus the endpoint's live sequence, never
+  from a number someone typed.** For each source chain, the floor is the endpoint's next sequence
+  (`sequence()`, read at the snapshot), and the cut script holds it above the highest lock the
+  previous chain minted from that source (read off its committed blocks), at or above the previous
+  chain's own floor, and present for every source the previous chain holds locked value from. A
+  typed `MIN_INBOUND_<c>` can restate that value; it cannot lower it. Take the snapshot after the
+  old chain's last mint (mints paused, or the chain stopped), and take it again if an endpoint's
+  sequence has moved since. The mechanism is `FLOOR_PY` in the cut script, below.
 
 **The mechanism.** `deploy/lib/cut-policy.sh` is sourced by a cut script and refuses, non-zero and
 with the reason on stderr:
@@ -1122,7 +1189,35 @@ the `bridge` section the cut script splices in, beside `guardian_set_index` and 
   update. `rand-node`'s `chain_15s_genesis_file_still_builds_chain_15` pins chain 15's hash
   (`cc30e085…`) against it.
 
-**Until then — chain 15 runs without a floor — the rule is the guardians' (bridge.md §23):** a
+**The floors are derived and asserted by the cut script (monorepo #97, `FLOOR_PY` in
+`deploy/cut-chain22-genesis.sh`; the next cut script carries it over).** The floor is the only
+consensus rule against re-minting a lock the previous chain minted, so the script does not take
+it on anyone's word:
+
+- `snapshot` walks the previous chain's blocks (`rand_getBlocks`, then `rand_getBlockByHeight` for
+  each block that carries a public note) and records `bridge_minted`: per source chain, the highest
+  `sequence` of a committed `bridge_attest` and how many there were, with the heights walked.
+  It needs a node that renders `emitter_chain` and `sequence` on a `bridge_attest` (this release
+  on). The walk is `complete` only from height 1; on a pruned node it is a lower bound.
+- The cut refuses, with no override:
+
+  | refusal | why |
+  |---|---|
+  | a floor at or below the highest lock the previous chain minted from that source | that lock would mint a second time |
+  | a floor below the previous chain's own floor | it re-opens locks an earlier chain minted |
+  | a source chain the previous chain holds locked value from, minted from, or had a floor for, with no floor | every lock from it would mint again |
+  | a minted lock the endpoint has not emitted | the snapshot read the endpoint at another address, or before that lock |
+  | a floor below the endpoint's next sequence (`ALLOW_UNMINTED_LOCKS=1`) without a complete scan | without proof that those locks were never minted, they count as minted |
+
+- With no scan in the snapshot (an older node), every floor must equal its endpoint's next
+  sequence: the highest lock the previous chain can have minted is one below it.
+- `SELFTEST=1 deploy/cut-chain22-genesis.sh` exercises the scan and every rule on fixtures.
+
+What the script cannot see: a lock emitted and minted after the snapshot, and the guardians'
+stores. So the snapshot is taken after the old chain's last mint, and a guardian brought up with
+an empty store still sets its cursors as below.
+
+**Before chain 16 — chain 15 ran without a floor — the rule was the guardians' (bridge.md §23), and it still holds beside the floor:** a
 guardian brought up with an empty store sets its source cursors past chain 14's last observed lock
 (`start_block` for EVM/Tron sources, `start_sequence` for Solana) before it starts, never the
 configuration's deployment block.

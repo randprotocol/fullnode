@@ -6,6 +6,28 @@ invariants, and known traps.
 
 ## Project memory (state as of 2026-11-08)
 
+### Node and deploy hardening from the 2026-11-28 review (branch `fix/atk-node-hardening`; node-only + deploy-only, no validity rule moves)
+
+- **`rand_mint`'s own gate** (monorepo #100 item 4): `rpc::require_direct_loopback` — not the
+  public listener, a loopback peer only (`to_canonical()`, so `::ffff:127.0.0.1` counts), and not a
+  relayed request (`rpc::RELAY_HEADERS`; `Caller.relayed`, set in `handle_http`). An in-process
+  caller passes. The header rule is a second line: a proxy that adds no forwarding header looks
+  direct, so a public hop must still end at `--public-rpc`. Test:
+  `mint_answers_a_direct_loopback_caller_only`.
+- **`bridge_attest` JSON** gains `emitter_chain` and `sequence` (monorepo #97), which the cut's
+  scan reads.
+- **Replay floors are derived and asserted** (monorepo #97): `FLOOR_PY` in
+  `deploy/cut-chain22-genesis.sh` (`scan_minted`, `floor_refusals`), used by `snapshot`
+  (`bridge_minted` in the snapshot file) and `py_splice`. `ALLOW_UNMINTED_LOCKS=1` alone no longer
+  carries a floor below an endpoint's next sequence: it needs a complete scan. **Copy `FLOOR_PY`
+  into the next cut script.** `snapshot`'s walk has run only against the selftest's fake node,
+  never a live one. Open half of #97: the genesis hash in the mint's PQ co-signature (consensus +
+  guardians).
+- **Pinned keys rebuilt weekly** (monorepo #101): `deploy/rebuild-pinned-keys.sh`,
+  `.github/workflows/key-rebuild.yml` (hosted runner: a key build is ~4 GB). The second-person row
+  in `docs/deploy.md`, "Independent rebuild of the pinned keys", is still empty.
+- CI now runs `SELFTEST=1 deploy/cut-chain22-genesis.sh` and the rebuild script's selftest.
+
 ### Constraint set 11 re-vendored (issue #166 step 7; 2026-11-20, #194 merged as `94b2c15c`; v0.8.7)
 
 **v0.8.7** is this build: version bump on `release/v0.8.7` (from main `e79070a7`, after #197's

@@ -12,7 +12,27 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
 
 ## Unreleased
 
-Nothing yet.
+Node-only and deploy-only hardening from the 2026-11-28 review. No validity rule changes: every
+block and transaction valid before is valid after, and the reverse.
+
+- **`rand_mint` answers direct loopback callers only** (monorepo #100, item 4). The handler now
+  holds the rule itself instead of resting on which port a caller reached: refused on the public
+  listener, from any address that is not loopback, and for a request a proxy relayed (one that
+  carries `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`, `CF-Connecting-IP` or
+  `True-Client-IP`). An operator's mint on the node's own host, or through an SSH forward to its
+  loopback port, is unchanged. `deploy/check-public-rpc.sh` names the new refusal.
+- **A `bridge_attest` renders `emitter_chain` and `sequence`** in `rand_getTransaction` and the
+  block reads (monorepo #97). Additive.
+- **The cut script derives and asserts the bridge replay floors** (monorepo #97).
+  `deploy/cut-chain22-genesis.sh snapshot` records the highest lock the previous chain minted per
+  source chain; the cut refuses a floor at or below it, below the previous chain's own, missing
+  for a source with locked value, or below the endpoint's next sequence without a complete scan.
+  `docs/deploy.md`, "Cut policy" and "The next cut: the bridge replay floor". The other half of
+  #97, binding the genesis hash into the mint's post-quantum co-signature, is a consensus and
+  guardian change and is not in this release.
+- **The pinned verifier keys are rebuilt and compared every week** (monorepo #101):
+  `deploy/rebuild-pinned-keys.sh` and `.github/workflows/key-rebuild.yml`; `docs/deploy.md`,
+  "Independent rebuild of the pinned keys", holds the record a second person adds to.
 
 ## v0.8.8 — 2026-11-22 (chain 22, **fork at block 140 000**: open validator mint; same genesis, rolled host by host before the height)
 
