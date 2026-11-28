@@ -335,7 +335,10 @@ root (the registry then hashes under `rand-token-registry-3`, with the cap in it
 held to at least one and at least the number of tokens the section lists. At the cap a
 `RegisterToken` and a `RegisterBridgedToken` are refused `RegistryFull` — the same verdict the
 last index has always given — after the identity check and before any index is spent; a
-`ListBacking` adds no token and is unaffected. `rand_getTokens` serves the cap as `max_tokens`
+`ListBacking` adds no token and is unaffected. From a chain's hardening height
+(`docs/staking.md`, "Hardening fork"; block 900 000 on chain 22, v0.8.9) the last 256 indexes under the cap
+are kept for `RegisterBridgedToken`, and a `RegisterToken` naming a program as its authority needs
+that program deployed. `rand_getTokens` serves the cap as `max_tokens`
 (`null` without one) and pages **by range** (`BTreeMap::range(from..)`), so a page from a high
 index no longer reads the rows below it. The O(tokens) root stays on every chain through 20: under
 a cap of a few thousand it is bounded work per block, and an incremental root moves the token root

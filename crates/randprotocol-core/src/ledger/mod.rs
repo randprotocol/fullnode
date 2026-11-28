@@ -14,6 +14,8 @@ mod shared_set;
 pub use shared_set::SharedSet;
 #[cfg(test)]
 mod bind_tests;
+#[cfg(test)]
+pub(crate) mod hardening_tests;
 pub mod bridge_gov;
 pub mod bridge_notes;
 pub mod call_envelope;
@@ -235,6 +237,16 @@ pub enum TxError {
     /// the next epoch admits the same transaction — so never a permanent admission verdict.
     #[error("the faucet budget of {budget} for this epoch is exhausted ({minted} minted)")]
     FaucetBudgetExhausted { budget: u64, minted: u64 },
+    /// The hardening fork (monorepo #94): this minter's share of the epoch's faucet budget —
+    /// the budget divided by the register rows that may mint, floor — would be exceeded. State,
+    /// not bytes, like [`TxError::FaucetBudgetExhausted`]: never a permanent admission verdict.
+    #[error("minter {minter} has minted {minted} of its faucet share of {share} for this epoch")]
+    FaucetMinterShareExhausted { minter: Address, share: u64, minted: u64 },
+    /// The hardening fork (monorepo #100): the faucet minter has a register row but no bonded
+    /// stake — a row is never removed, so a key that unbonded everything would otherwise keep
+    /// the mint. State: a top-up makes the same bytes valid.
+    #[error("minter {0} has no bonded stake")]
+    MinterNotBonded(Address),
     /// Chain 15's faucet allowlist (`staking.faucet_recipients`): the mint's note is for a spend
     /// key the genesis does not list. The list is a genesis constant and `pk` is the mint's own
     /// bytes, but the list binds only below the chain's open-mint height (`Ledger::open_mint`,
@@ -269,6 +281,13 @@ pub enum TxError {
     /// `auth_commit` — the spend key holder did not authorise this bundle.
     #[error("the auth proof publishes a different commitment than the bundle's auth_commit")]
     AuthMismatch,
+    /// The hardening fork (monorepo #98): a multisig auth proof whose published commitment
+    /// carries the guest panic sentinel (`program_state::PANIC_SENTINEL` in word
+    /// `program_state::PANIC_SLOT`) — the run reached the guest's panic handler, so it proves a
+    /// refusal, not an authorisation. No honest commitment carries the word: it is not a field
+    /// element. Height-gated, so never cached as a permanent admission verdict.
+    #[error("the multisig auth proof publishes the guest panic sentinel 0xdeadbeef in word 7: the auth guest refused, it did not authorise")]
+    AuthPanicked,
     /// Spec 2026-09-28 §4.3, split authorisation: on a chain with both a `gas` section and
     /// `hc_auth`, an auth proof whose declared `GAS_LIMIT` (`pv::GAS`) is not exactly
     /// [`gas::auth_gas_limit_pin`] — the auth guest's tier-10, hash-free ceiling. `got` is `None`
@@ -668,6 +687,13 @@ pub struct Ledger {
     /// reset lazily: a mint in a later epoch than `faucet_epoch` starts it from zero.
     faucet_epoch: u64,
     faucet_minted_in_epoch: u64,
+    /// The hardening fork (monorepo #94): what each minter has minted in `faucet_epoch`, the
+    /// per-minter half of the counter above. Written only from the hardening height on
+    /// ([`Ledger::hardening`]) — empty on every chain and at every height before it — reset with
+    /// the epoch counter, and consensus state while it holds a row: inside the equality,
+    /// persisted beside the counters, and wrapped into the state root (`rand-state-faucet-minters-1`)
+    /// only while non-empty, so every root computed before the fork is byte-for-byte unchanged.
+    faucet_minted_by: BTreeMap<Address, u64>,
     /// The bond queue (`staking::QueuedStake`): bonded stake that is not voting weight yet, in
     /// the order it was bonded. Consensus state on a chain with a `staking` section — folded
     /// into the state root and persisted beside `META_SUPPLY` — and always empty without one.
@@ -818,6 +844,12 @@ pub struct Ledger {
     /// `reload_ledger`; outside the state root and equality like `refuse_panicked_invokes`.
     /// `None` on every other chain.
     open_mint_from: Option<u64>,
+    /// The hardening fork's activation height (`staking::HARDENING_ACTIVATIONS`; monorepo #93,
+    /// #94, #98, #100): from this height on [`Ledger::hardening`] is true. `open_mint_from`'s
+    /// twin in every respect — this build's table by genesis hash, set by `Genesis::build`,
+    /// restored by `reload_ledger`, outside the state root and equality. `None` on every chain
+    /// whose height is not set; chain 22's is block 900 000 (v0.8.9).
+    hardening_from: Option<u64>,
     /// Issue #168: genesis `program_state.reference_block_window` — how many closed blocks an
     /// `InvokeAt` may name as its reference block; 0, chain 21 and every chain cut before the
     /// field, is off. A parameter like `refuse_panicked_invokes`: outside the state root and
@@ -920,6 +952,9 @@ impl PartialEq for Ledger {
             // (audit v4, STAKE-2) and `(0, 0)` on both sides without one.
             && self.faucet_epoch == o.faucet_epoch
             && self.faucet_minted_in_epoch == o.faucet_minted_in_epoch
+            // The per-minter counters (the hardening fork): consensus state from the fork's
+            // height, empty on both sides before it and on every chain without it.
+            && self.faucet_minted_by == o.faucet_minted_by
             // The bond queue likewise: consensus state under the section, empty without one.
             && self.bond_queue == o.bond_queue
             // The admitted set (audit v6, STAKE-2): consensus state under
@@ -986,6 +1021,7 @@ impl Ledger {
             staking: None,
             faucet_epoch: 0,
             faucet_minted_in_epoch: 0,
+            faucet_minted_by: BTreeMap::new(),
             bond_queue: Vec::new(),
             admitted: BTreeSet::new(),
             jailed: BTreeMap::new(),
@@ -1012,6 +1048,7 @@ impl Ledger {
             testnet: false,
             refuse_panicked_invokes: false,
             open_mint_from: None,
+            hardening_from: None,
             reference_block_window: 0,
             block_facts: VecDeque::new(),
             proof_window_blocks: None,
@@ -1064,6 +1101,7 @@ impl Ledger {
             staking: None,
             faucet_epoch: 0,
             faucet_minted_in_epoch: 0,
+            faucet_minted_by: BTreeMap::new(),
             bond_queue: Vec::new(),
             admitted: BTreeSet::new(),
             jailed: BTreeMap::new(),
@@ -1090,6 +1128,7 @@ impl Ledger {
             testnet: false,
             refuse_panicked_invokes: false,
             open_mint_from: None,
+            hardening_from: None,
             reference_block_window: 0,
             block_facts: VecDeque::new(),
             proof_window_blocks: None,
@@ -1259,6 +1298,48 @@ impl Ledger {
     pub fn set_faucet_epoch_counters(&mut self, epoch: u64, minted: u64) {
         self.faucet_epoch = epoch;
         self.faucet_minted_in_epoch = minted;
+    }
+
+    /// The hardening fork's per-minter faucet counters for the epoch `faucet_epoch_counters`
+    /// names (monorepo #94): for the node's persistence beside them, the replay audit and
+    /// `rand_getSupply`. Empty before the fork's height.
+    pub fn faucet_minted_by(&self) -> &BTreeMap<Address, u64> {
+        &self.faucet_minted_by
+    }
+
+    /// Restore the per-minter counters a node persisted beside the state —
+    /// `set_faucet_epoch_counters`'s twin: hashed into the root while non-empty, so a restarted
+    /// node that lost them would disagree with its peers from its next block.
+    pub fn set_faucet_minted_by(&mut self, minted: BTreeMap<Address, u64>) {
+        self.faucet_minted_by = minted;
+    }
+
+    /// The per-minter counters as one hash: the length, then every `(address, minted)` row in
+    /// address order — `jailed_root`'s layout.
+    pub fn faucet_minted_by_root(&self) -> Hash {
+        let mut buf = Vec::with_capacity(8 + 40 * self.faucet_minted_by.len());
+        buf.extend_from_slice(&(self.faucet_minted_by.len() as u64).to_be_bytes());
+        for (a, minted) in &self.faucet_minted_by {
+            buf.extend_from_slice(a.as_bytes());
+            buf.extend_from_slice(&minted.to_be_bytes());
+        }
+        Hash::digest_domain(b"rand-faucet-minters-1", &buf)
+    }
+
+    /// How many register rows may sign a faucet `Mint` on the block being applied, as the
+    /// hardening fork counts them (monorepo #94, #100): a row with bonded stake, and — while
+    /// `staking.faucet_minters` still binds (below the open-mint height) — on that list.
+    pub fn faucet_eligible_minters(&self) -> u64 {
+        let list = self.staking.as_ref().and_then(|s| s.faucet_minters.as_ref()).filter(|_| !self.open_mint());
+        self.validators.iter().filter(|(a, e)| e.stake > 0 && list.is_none_or(|l| l.iter().any(|m| m.0 == **a))).count() as u64
+    }
+
+    /// One minter's share of the epoch's faucet budget from the hardening height on (monorepo
+    /// #94): `faucet_budget_per_epoch / faucet_eligible_minters()`, floor. `None` without a
+    /// `staking` section (no budget to share) or before the height.
+    pub fn faucet_minter_share(&self) -> Option<u64> {
+        let s = self.staking.as_ref().filter(|_| self.hardening())?;
+        Some(s.faucet_budget_per_epoch / self.faucet_eligible_minters().max(1))
     }
 
     /// The public supply counters as of this ledger (see [`supply`]).
@@ -1978,6 +2059,25 @@ impl Ledger {
         self.open_mint_from.is_some_and(|h| self.height >= h)
     }
 
+    /// The hardening fork's activation height this ledger runs with
+    /// (`staking::HARDENING_ACTIVATIONS`), `None` on a chain without one or with it unset.
+    pub fn hardening_from(&self) -> Option<u64> {
+        self.hardening_from
+    }
+
+    /// Set by `Genesis::build` from `staking::hardening_activation` of the genesis hash, and by
+    /// `reload_ledger` on every restart.
+    pub fn set_hardening_from(&mut self, height: Option<u64>) {
+        self.hardening_from = height;
+    }
+
+    /// Whether the block being applied (`height`) is at or past the hardening fork's height
+    /// (monorepo #93, #94, #98, #100; the rules are listed at `staking::HARDENING_ACTIVATIONS`).
+    /// `false` on every chain without an activation, where nothing the fork adds is read.
+    pub fn hardening(&self) -> bool {
+        self.hardening_from.is_some_and(|h| self.height >= h)
+    }
+
     /// Issue #168: genesis `program_state.reference_block_window`; 0 is off.
     pub fn reference_block_window(&self) -> u64 {
         self.reference_block_window
@@ -2646,6 +2746,12 @@ impl Ledger {
                 if c != b.auth_commit {
                     return Err(TxError::AuthMismatch);
                 }
+                // The hardening fork (monorepo #98): a multisig proof whose `c` carries the guest
+                // panic sentinel is a proved refusal. A word compare on the decoded header,
+                // before either proof's verify, on every path (admission, apply, a pruned bundle).
+                if self.hardening() && shape == AuthShape::Multisig && program_state::panicked(&c) {
+                    return Err(TxError::AuthPanicked);
+                }
                 if self.gas.is_some() {
                     let want = match shape {
                         AuthShape::SingleKey => gas::auth_gas_limit_pin(),
@@ -2688,6 +2794,11 @@ impl Ledger {
         let c = executor.verify_auth(&hc, &b.auth_proof, binding).map_err(TxError::InvalidAuthProof)?;
         if c != b.auth_commit {
             return Err(TxError::AuthMismatch);
+        }
+        // The hardening fork (monorepo #98), on the verified word as on the decoded one
+        // (`check_auth_fields`): the commitment the proof binds must not be the panic sentinel's.
+        if self.hardening() && shape == Some(AuthShape::Multisig) && program_state::panicked(&c) {
+            return Err(TxError::AuthPanicked);
         }
         Ok(())
     }
@@ -2906,8 +3017,13 @@ impl Ledger {
                     }
                 }
                 let addr = minter.address();
-                if !self.validators.contains_key(&addr) {
+                let Some(row) = self.validators.get(&addr) else {
                     return Err(TxError::MinterNotValidator(addr));
+                };
+                // The hardening fork (monorepo #100): a row is never removed, so from the height
+                // on the minter must still have bonded stake. A field read, before the signature.
+                if self.hardening() && row.stake == 0 {
+                    return Err(TxError::MinterNotBonded(addr));
                 }
                 // RESCAN-LEDGER-1, under `staking.faucet_minters` only: a register row is not
                 // enough — a permissionless `Bond` writes one, and the key is active two epochs
@@ -2918,6 +3034,18 @@ impl Ledger {
                 if let Some(list) = self.staking.as_ref().and_then(|s| s.faucet_minters.as_ref()).filter(|_| !self.open_mint()) {
                     if !list.iter().any(|m| m.0 == addr) {
                         return Err(TxError::MinterNotAllowed(addr));
+                    }
+                }
+                // The hardening fork (monorepo #94): the minter's own share of the epoch budget,
+                // on top of the per-mint cap and the epoch budget above — after the minter is
+                // known to be one, before the signature. The counter is read as of the ledger's
+                // own epoch, like the epoch counter: a row left from an earlier epoch reads zero.
+                if let Some(share) = self.faucet_minter_share() {
+                    let minted = if self.faucet_epoch == self.epoch() { self.faucet_minted_by.get(&addr).copied().unwrap_or(0) } else { 0 };
+                    // `checked_add`, not saturating: a sum past `u64::MAX` is past any share, and
+                    // must be refused here rather than reach the counter's own overflow at apply.
+                    if minted.checked_add(*amount).is_none_or(|total| total > share) {
+                        return Err(TxError::FaucetMinterShareExhausted { minter: addr, share, minted });
                     }
                 }
                 let signing_hash = self.binding_domain.mint_signing_hash(tx.chain_id, cm, pk, *time, r, envelope, *amount);
@@ -3336,7 +3464,7 @@ impl Ledger {
         let mut receipt = None;
         match &tx.action {
             Action::None => {}
-            Action::Mint { cm, amount, .. } => {
+            Action::Mint { cm, amount, minter, .. } => {
                 self.supply.faucet_minted =
                     self.supply.faucet_minted.checked_add(*amount).ok_or(TxError::Overflow)?;
                 // The epoch counter, only under a `staking` section (STAKE-2 rule 2): reset on
@@ -3347,9 +3475,18 @@ impl Ledger {
                     if self.faucet_epoch != epoch {
                         self.faucet_epoch = epoch;
                         self.faucet_minted_in_epoch = 0;
+                        // The per-minter rows are for the same epoch and go with it. Empty
+                        // before the hardening height, where this clears nothing.
+                        self.faucet_minted_by.clear();
                     }
                     self.faucet_minted_in_epoch =
                         self.faucet_minted_in_epoch.checked_add(*amount).ok_or(TxError::Overflow)?;
+                    // The hardening fork (monorepo #94): the minter's own counter, written only
+                    // from the height on — below it the map stays empty and outside the root.
+                    if self.hardening() {
+                        let minted = self.faucet_minted_by.entry(minter.address()).or_insert(0);
+                        *minted = minted.checked_add(*amount).ok_or(TxError::Overflow)?;
+                    }
                 }
                 self.commitments.insert(*cm);
                 self.tree.try_append(*cm, executor).ok_or(TxError::CommitmentTreeFull)?;
@@ -4031,6 +4168,15 @@ impl Ledger {
             buf.extend_from_slice(root.as_bytes());
             buf.extend_from_slice(b.root().as_bytes());
             root = Hash::digest_domain(b"rand-state-beacon-1", &buf);
+        }
+        // The hardening fork's per-minter faucet counters (monorepo #94), outermost: only while
+        // the map holds a row, which it never does before the fork's height — so every chain
+        // without the fork, and every block before it, keeps its root byte for byte.
+        if !self.faucet_minted_by.is_empty() {
+            let mut buf = Vec::with_capacity(64);
+            buf.extend_from_slice(root.as_bytes());
+            buf.extend_from_slice(self.faucet_minted_by_root().as_bytes());
+            root = Hash::digest_domain(b"rand-state-faucet-minters-1", &buf);
         }
         root
     }
@@ -7872,6 +8018,85 @@ pub(crate) mod tests {
         assert_eq!(l.validate(&t, &StubExecutor), Err(TxError::AuthMismatch));
         let b = t.bundle.as_ref().unwrap();
         assert_eq!(l.check_bundle_proof(&t, b, &t.binding(&crate::types::BindingDomain::ChainId), &StubExecutor), Err(TxError::AuthMismatch), "at apply's check too");
+    }
+
+    /// The hardening fork, monorepo #98. A panicking auth guest still halts, so its run proves,
+    /// publishing the panic sentinel in word 7 of the commitment. From the height on a multisig
+    /// auth proof publishing it is refused `AuthPanicked` — on the decoded header, before either
+    /// proof's verify, at admission and at apply, and again on the verified word — while any
+    /// other word 7, and the same bytes below the height or with no activation, pass as before.
+    #[test]
+    fn from_the_hardening_height_a_multisig_auth_proof_publishing_the_panic_sentinel_is_refused() {
+        use crate::ledger::program_state::{PANIC_SENTINEL, PANIC_SLOT};
+        let (a, _) = keys();
+        // What a panicking msauth run publishes: zeros, and the sentinel in the panic slot.
+        let mut panic_c: Word8 = [0; 8];
+        panic_c[PANIC_SLOT] = PANIC_SENTINEL;
+        let base = msig_ledger();
+        let t = msig_tx_with(&base, panic_c, panic_c, HCM);
+        let mut scheduled = base.clone();
+        scheduled.set_hardening_from(Some(base.height() + 1));
+        // No activation, or below the height: the bytes pass, as they do today.
+        assert_eq!(base.validate(&t, &StubExecutor), Ok(()));
+        assert!(!base.hardening() && !scheduled.hardening());
+        assert_eq!(scheduled.validate(&t, &StubExecutor), Ok(()));
+        let mut applied = scheduled.clone();
+        applied.apply_tx(&t, &a.address(), &StubExecutor).unwrap();
+        // From the height: refused by name, before either verify, at admission and at apply.
+        let mut on = base.clone();
+        on.set_hardening_from(Some(0));
+        assert!(on.hardening());
+        let exec = CountingExecutor::default();
+        assert_eq!(on.validate(&t, &exec), Err(TxError::AuthPanicked));
+        assert_eq!((exec.bundles(), exec.auths()), (0, 0), "refused before either verify");
+        let before = on.clone();
+        assert_eq!(on.apply_tx(&t, &a.address(), &StubExecutor).map(|_| ()), Err(TxError::AuthPanicked));
+        assert_eq!(on, before, "a refused bundle leaves the ledger untouched");
+        let b = t.bundle.as_ref().unwrap();
+        assert_eq!(
+            on.check_bundle_proof(&t, b, &t.binding(&crate::types::BindingDomain::ChainId), &StubExecutor),
+            Err(TxError::AuthPanicked),
+            "at apply's check too"
+        );
+        // The sentinel in any other word, or another value in the slot, is an ordinary commitment.
+        let mut elsewhere: Word8 = [0; 8];
+        elsewhere[0] = PANIC_SENTINEL;
+        let mut near = panic_c;
+        near[PANIC_SLOT] = PANIC_SENTINEL - 1;
+        for c in [elsewhere, near, C] {
+            assert_eq!(on.validate(&msig_tx_with(&on, c, c, HCM), &StubExecutor), Ok(()), "{c:?}");
+        }
+        // A proof publishing the sentinel under another `auth_commit` is still the mismatch it was.
+        assert_eq!(on.validate(&msig_tx_with(&on, C, panic_c, HCM), &StubExecutor), Err(TxError::AuthMismatch));
+        // The rule is the multisig guest's: a single-key proof is not read for it.
+        assert_eq!(on.validate(&v3_tx_with(&on, panic_c, panic_c, HCA), &StubExecutor), Ok(()));
+    }
+
+    /// The fork boundary, through block application (monorepo #98): the same transaction, whose
+    /// multisig auth proof publishes the panic sentinel, is a valid block at height H − 1 and is
+    /// refused `AuthPanicked`, by index, in the block at H.
+    #[test]
+    fn across_the_hardening_height_the_same_panicked_auth_proof_applies_in_block_h_minus_1_and_is_refused_in_block_h() {
+        use crate::ledger::hardening_tests::apply_as_block;
+        use crate::ledger::program_state::{PANIC_SENTINEL, PANIC_SLOT};
+        let (a, _) = keys();
+        let mut l = msig_ledger();
+        let h = l.height() + 2;
+        l.set_hardening_from(Some(h));
+        let mut panic_c: Word8 = [0; 8];
+        panic_c[PANIC_SLOT] = PANIC_SENTINEL;
+        let t = msig_tx_with(&l, panic_c, panic_c, HCM);
+        let mut below = l.clone();
+        assert_eq!(apply_as_block(&mut below, vec![t.clone()], &a, h - 1), Ok(()));
+        assert!(below.nullifiers.contains(&[1; 8]), "the bundle spent at H − 1");
+        let mut at = l.clone();
+        assert_eq!(apply_as_block(&mut at, vec![t], &a, h), Err(BlockError::InvalidTx { index: 0, error: TxError::AuthPanicked }));
+        assert_eq!(at, l, "a refused block leaves the ledger untouched");
+        // An honest multisig spend is a valid block on both sides.
+        let honest = msig_tx_with(&l, C, C, HCM);
+        for height in [h - 1, h, h + 1] {
+            assert_eq!(apply_as_block(&mut l.clone(), vec![honest.clone()], &a, height), Ok(()), "{height}");
+        }
     }
 
     /// R-gas: under the section a multisig proof must declare its header's ceiling, the msauth pin —

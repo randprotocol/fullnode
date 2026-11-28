@@ -48,6 +48,12 @@ pub const MAX_DECIMALS: u8 = 9;
 pub const BRIDGE_DECIMALS: u8 = 8;
 /// Most source-chain coins one bridged token may be backed by (spec §12).
 pub const MAX_BACKINGS: usize = 32;
+/// The hardening fork (monorepo #100): the number of token indexes held back for the bridge's
+/// `RegisterBridgedToken` — the last 256 under the registry's cap (`tokens.max_tokens`, 4 096 on
+/// chain 22, so ordinary registrations stop at 3 840). A bridged token is listed once per asset
+/// the guardians back, a handful a year, so 256 is far more than the bridge can use while taking
+/// a sixteenth of the space; [`TokenRegistry::bridged_reserve`] is what is applied.
+pub const BRIDGED_TOKEN_RESERVE: u32 = 256;
 /// The bridge attestation wire's own decimal precision (bridge-06/audit O-5): every amount
 /// crossing the wire, in either direction, is expressed at this many decimal places, whatever the
 /// source token declares. The same figure as [`BRIDGE_DECIMALS`] — normalizing a deposit to it and
@@ -800,6 +806,20 @@ impl TokenRegistry {
     /// TOK-1's cap reached. The one place that decides it, for `register` and every validate arm.
     pub fn is_full(&self) -> bool {
         self.next_index == u32::MAX || self.by_index.len() as u64 >= self.max_tokens() as u64
+    }
+
+    /// The hardening fork (monorepo #100): how many of the registry's last indexes are kept for
+    /// `RegisterBridgedToken` — [`BRIDGED_TOKEN_RESERVE`], or half the registry's cap where the
+    /// cap is under twice that (a small test chain keeps room for both kinds).
+    pub fn bridged_reserve(&self) -> u32 {
+        BRIDGED_TOKEN_RESERVE.min(self.max_tokens() / 2)
+    }
+
+    /// Whether an ordinary `RegisterToken` is refused [`TokenError::RegistryFull`] from the
+    /// hardening height on: the registry is full, or only the reserved indexes are left. A
+    /// `RegisterBridgedToken` is held to [`TokenRegistry::is_full`] alone, at every height.
+    pub fn is_full_for_native(&self) -> bool {
+        self.is_full() || (self.by_index.len() as u64).saturating_add(self.bridged_reserve() as u64) >= self.max_tokens() as u64
     }
 
     /// The v0.5.4 half (audit v4), for storage to persist beside — never inside — the v1 blob.
@@ -1563,9 +1583,15 @@ pub(super) fn validate(
                 // authority — that program's `Invoke`s are then the only thing that mints or
                 // burns it. Its supply starts at zero: an initial mint would be units the
                 // program never issued. Without the section it stays refused, as it always was.
-                MintAuthority::Program(_) if ledger.program_state().is_some() => {
+                MintAuthority::Program(program) if ledger.program_state().is_some() => {
                     if initial.is_some() {
                         return Err(TokenError::AuthorityNotAllowed.into());
+                    }
+                    // The hardening fork (monorepo #100): the program a token names as its
+                    // authority must be deployed — a row for a program that does not exist yet
+                    // could otherwise be taken ahead of it. One map lookup.
+                    if ledger.hardening() && ledger.program(program).is_none() {
+                        return Err(TxError::UnknownProgram(*program));
                     }
                 }
                 MintAuthority::Bridge { .. } | MintAuthority::Program(_) => {
@@ -1604,7 +1630,11 @@ pub(super) fn validate(
             if registry.get_by_id(&id).is_some() {
                 return Err(TokenError::AlreadyRegistered(id).into());
             }
-            if registry.is_full() {
+            // The hardening fork (monorepo #100): from its height on the registry's last
+            // `bridged_reserve()` indexes are the bridge's — an ordinary registration is refused
+            // while only those are left, so paying registration fees cannot take the room a
+            // guardian listing needs. Below the height, the registry's own bound as before.
+            if registry.is_full() || (ledger.hardening() && registry.is_full_for_native()) {
                 return Err(TokenError::RegistryFull.into());
             }
             // The index the creator sealed its initial note for. Checked with or without an
@@ -3697,6 +3727,82 @@ mod action_tests {
         // The same registration is admitted under a cap of two.
         l.set_tokens(Some(l.tokens().unwrap().clone().with_max_tokens(2)));
         assert_eq!(l.validate(&second, &StubExecutor), Ok(()));
+    }
+
+    /// The hardening fork, monorepo #100 item 1. From the height on the registry's last indexes
+    /// — 256 under a full-size cap, half the cap under a small one — are kept for the bridge's
+    /// `RegisterBridgedToken`: an ordinary `RegisterToken` is refused `RegistryFull` once only
+    /// those are left, and admitted one before. Below the height, and with no activation, the
+    /// registry's own bound is the only one, as before.
+    #[test]
+    fn from_the_hardening_height_the_last_indexes_are_kept_for_bridged_tokens() {
+        assert_eq!(TokenRegistry::new(REG_FEE).bridged_reserve(), BRIDGED_TOKEN_RESERVE, "no cap");
+        assert_eq!(TokenRegistry::new(REG_FEE).with_max_tokens(4096).bridged_reserve(), 256, "chain 22's cap");
+        assert_eq!(TokenRegistry::new(REG_FEE).with_max_tokens(4).bridged_reserve(), 2, "a small cap keeps half");
+        let mut l = ledger();
+        l.set_tokens(Some(TokenRegistry::new(REG_FEE).with_max_tokens(4)));
+        let p = proposer().address();
+        let reg = |l: &Ledger, seed: u32| {
+            let mut tx = register_tx(l, MintAuthority::Key(issuer().public_key().clone()), None, seed);
+            let Action::RegisterToken { salt, .. } = &mut tx.action else { panic!() };
+            *salt = [seed as u8; 32];
+            StubExecutor::bound(tx)
+        };
+        let mut on = l.clone();
+        on.set_hardening_from(Some(on.height()));
+        assert!(on.hardening() && !l.hardening());
+        // The first two of four: open to anyone, under the fork too.
+        for seed in [10, 20] {
+            let tx = reg(&on, seed);
+            on.apply_tx(&tx, &p, &StubExecutor).unwrap();
+            l.apply_tx(&tx, &p, &StubExecutor).unwrap();
+        }
+        let registry = on.tokens().unwrap();
+        assert!(!registry.is_full() && registry.is_full_for_native(), "two left, both the bridge's");
+        // The third: admitted without the fork and below its height, refused from it.
+        let third = reg(&l, 30);
+        assert_eq!(l.validate(&third, &StubExecutor), Ok(()));
+        let mut below = on.clone();
+        below.set_hardening_from(Some(on.height() + 1));
+        assert_eq!(below.validate(&third, &StubExecutor), Ok(()));
+        assert_eq!(on.validate(&third, &StubExecutor), Err(tok(TokenError::RegistryFull)));
+        let before = on.clone();
+        assert_eq!(on.apply_tx(&third, &p, &StubExecutor).map(|_| ()), Err(tok(TokenError::RegistryFull)));
+        assert_eq!(on, before, "and nothing was registered");
+    }
+
+    /// The fork boundary, through block application (monorepo #100 item 1): with only the
+    /// reserved indexes left, the same `RegisterToken` is a valid block at height H − 1 and is
+    /// refused `RegistryFull`, by index, in the block at H.
+    #[test]
+    fn across_the_hardening_height_the_same_registration_takes_a_reserved_index_in_block_h_minus_1_and_is_refused_in_block_h() {
+        use crate::ledger::hardening_tests::apply_as_block;
+        use crate::ledger::BlockError;
+        let mut l = ledger();
+        l.set_tokens(Some(TokenRegistry::new(REG_FEE).with_max_tokens(4)));
+        let h = l.height() + 2;
+        l.set_hardening_from(Some(h));
+        let reg = |l: &Ledger, seed: u32| {
+            let mut tx = register_tx(l, MintAuthority::Key(issuer().public_key().clone()), None, seed);
+            let Action::RegisterToken { salt, .. } = &mut tx.action else { panic!() };
+            *salt = [seed as u8; 32];
+            StubExecutor::bound(tx)
+        };
+        for seed in [10, 20] {
+            let tx = reg(&l, seed);
+            l.apply_tx(&tx, &proposer().address(), &StubExecutor).unwrap();
+        }
+        assert!(l.tokens().unwrap().is_full_for_native() && !l.tokens().unwrap().is_full());
+        let third = reg(&l, 30);
+        let mut below = l.clone();
+        assert_eq!(apply_as_block(&mut below, vec![third.clone()], &proposer(), h - 1), Ok(()));
+        assert_eq!(below.tokens().unwrap().len(), 3, "registered at H − 1, into what the fork reserves");
+        let mut at = l.clone();
+        assert_eq!(
+            apply_as_block(&mut at, vec![third], &proposer(), h),
+            Err(BlockError::InvalidTx { index: 0, error: tok(TokenError::RegistryFull) })
+        );
+        assert_eq!(at, l, "a refused block leaves the ledger untouched");
     }
 
     /// The registry's last index, through the action: `RegistryFull` before the index compare,

@@ -269,6 +269,14 @@ such a node at the first commit past the height. A validator key with no registe
 budget and the rate limit are unchanged. `rand_mint` stays off the public listener, so an operator
 mints through their own node's local RPC (`rand faucet --rpc http://127.0.0.1:…`).
 
+**Chain 22, from the hardening height (v0.8.9, block 900 000).** Two more ledger rules answer a
+mint (`docs/staking.md`, "Hardening fork"): the minter's own share of the epoch budget — the
+budget divided by the register rows that may mint, 400 RAND per epoch with 25 such rows —
+and bonded stake on the minter's row. A mint past the share is refused
+`minter <address> has minted <n> of its faucet share of <share> for this epoch`; a key whose row
+has no bonded stake, `minter <address> has no bonded stake`. Both come from the ledger when the
+mint is validated; `faucet` in `rand_status` does not anticipate them.
+
 **Who may ask (monorepo #100, item 4).** `rand_mint` signs with this node's validator key, so the
 handler itself answers the node's own host and nobody else, whichever port the request reached:
 
@@ -2184,7 +2192,14 @@ the proof's published digest against the one it computed before it submits anyth
 
 ## Changelog
 
-### Unreleased — `rand_mint` answers direct loopback callers only; `bridge_attest` renders its source and sequence (node-only; monorepo #100 item 4, #97)
+### v0.8.9 — chain 22's hardening fork at block 900 000; `rand_mint` answers direct loopback callers only; `bridge_attest` renders its source and sequence (monorepo #93, #94, #98, #100, #97)
+
+- From chain 22 block 900 000 (`docs/staking.md`, "Hardening fork"): `rand_mint` and
+  `rand_sendTransaction` can answer four new ledger refusals — a mint past its minter's share of
+  the epoch budget, a mint by a key with no bonded stake, a multisig auth proof publishing the
+  guest panic sentinel, and a `RegisterToken` naming an undeployed program (`unknown program`) —
+  and a `RegisterToken` is refused `the token registry has no indices left` once only the 256
+  indexes kept for bridged tokens remain. No method, field or encoding changes.
 
 - `rand_mint`: refused with `-32000` unless the caller is on loopback, on the operator's listener,
   and the request carries no proxy forwarding header (`rand_mint`, "Who may ask"). An operator's

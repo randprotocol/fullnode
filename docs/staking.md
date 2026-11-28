@@ -230,6 +230,52 @@ up-front check follow the same height. Because the recipient refusal now depends
 `FaucetRecipientNotAllowed` is no longer cached as a permanent verdict. No other chain has an
 activation.
 
+### Hardening fork
+
+A second height-activated rule set, shaped like the open mint: `staking::HARDENING_ACTIVATIONS` in
+`ledger/staking.rs`, keyed by genesis hash, read through `Ledger::hardening()`. **On chain 22 the
+height is block 900 000** (`CHAIN_22_HARDENING_HEIGHT`, set by v0.8.9; expected around 2026-12-03
+03:50Z), after the open mint's 140 000. Every validator must run v0.8.9 before the chain reaches
+it ([release notes](releases/v0.8.9.md)). No genesis file or hash changes. Below the height, and
+on every chain without one, none of this is read.
+
+From the height on (the block at it included):
+
+1. **Perps oracle weights.** A price submission weighs what its validator weighs in consensus:
+   the weight `Ledger::derive_next_set` gives the key for the block's epoch (stake still in the
+   bond queue is not weight; a key before its activation epoch, below the minimum stake, outside
+   the set or jailed weighs 0; weights are capped at `max_weight_bps`). The quorum's denominator
+   is that set's total. Before the height both use raw register stake. See `docs/perps.md` §5.
+2. **A faucet share per minter.** Each minter may mint at most
+   `faucet_budget_per_epoch / (register rows that may mint)`, floor, per epoch
+   (`FaucetMinterShareExhausted`), on top of the 100 RAND per mint and the epoch budget. A row
+   "may mint" when it has bonded stake and, while `faucet_minters` still binds, is on that list.
+   The per-minter counters reset with the epoch counter and are consensus state: persisted beside
+   it (`faucet_minters` in the meta column) and wrapped into the state root
+   (`rand-state-faucet-minters-1`) only while they hold a row. They hold none before the height, so
+   every earlier root is unchanged.
+3. **A minter must be bonded.** A register row is never removed; from the height on a row with no
+   bonded stake cannot sign a faucet `Mint` (`MinterNotBonded`).
+4. **A panicked multisig auth proof is refused.** A multisig auth proof whose published
+   commitment carries the guest panic sentinel (`0xdeadbeef` in word 7) is refused
+   (`AuthPanicked`) at admission and at apply, as an `Invoke` publishing it already is.
+5. **A program token needs its program.** A `RegisterToken` naming a program as mint authority is
+   refused (`UnknownProgram`) unless that program is deployed.
+6. **Indexes kept for bridged tokens.** The registry's last 256 indexes (half the cap on a chain
+   whose `max_tokens` is under 512) are taken only by `RegisterBridgedToken`; an ordinary
+   `RegisterToken` is refused `RegistryFull` once only those are left. On chain 22 (`max_tokens`
+   4 096) ordinary registrations stop at 3 840 tokens.
+7. **Bridge rotations.** A rotation is checked against the *pending* rotation of the other kind
+   as well as the current keys: a new PQ set may not contain the pending pause key, a new pause
+   key may not be in the pending PQ set.
+
+The three new refusals are never cached as permanent admission verdicts: each depends on the height.
+
+**Left open (monorepo #100 item 6).** The pause key can still cancel a pending rotation of the
+pause key itself. Nothing but the pause key signs a `CancelRotation`, so taking that away would
+leave a pending pause-key rotation that nobody could stop. It stays as it is until there is a
+cancel a PQ guardian quorum can sign.
+
 ### Admission by vote (audit v6, STAKE-2: `staking.admission_by_vote`)
 
 Every rule above bounds how fast bought stake becomes weight; none asks whether the set wants

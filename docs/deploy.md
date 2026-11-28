@@ -16,7 +16,7 @@ and describe the chain they were written for (14 to 17). What runs now, from
 | guests | `hc_bundle` = bundle guest v3, `hc_auth` = the auth guest (split authorisation, since chain 17); `hardening_v6`; `consensus_domain` 1 |
 | gas | `gas_price` 100, `byte_price` 800, `bundle_gas_limit` 20 479, `metering: "circuit"`, `dynamic` {`target_block_bytes` 10 485 760, `target_block_gas` 262 144, `adjust_bps` 1 250, floors 100 / 800} |
 | note envelopes | `envelope_bytes: 1860` — every note envelope is exactly 1 860 bytes and carries the encrypted memo field |
-| faucet | on, for an allow-list: 16 `faucet_recipients`, 18 `faucet_minters`, 10 000 RAND per 1 000-block epoch. From block 140 000 (`CHAIN_22_OPEN_MINT_HEIGHT`, v0.8.8) both lists are lifted: any registered validator mints, to anyone, under the same cap and budget (`docs/staking.md` §2) |
+| faucet | on, for an allow-list: 16 `faucet_recipients`, 18 `faucet_minters`, 10 000 RAND per 1 000-block epoch. From block 140 000 (`CHAIN_22_OPEN_MINT_HEIGHT`, v0.8.8) both lists are lifted: any registered validator mints, to anyone, under the same cap and budget (`docs/staking.md` §2). From block 900 000 (`CHAIN_22_HARDENING_HEIGHT`, v0.8.9) each minter is held to its share of the budget and must have bonded stake (`docs/staking.md`, "Hardening fork") |
 | bridge | guardian set 1, rules v2: 100 000 zUSD per backing and 4 000 zUSD across all backings per rolling 24 h |
 | aggregation | off: no genesis carries the section and the node refuses one |
 
@@ -1157,6 +1157,12 @@ same section, and sets `"faucet": true` at the top level:
   are rolled to the build before the chain reaches it. At about 1 block/s, a day is about 86 400
   blocks. A host still on the old build at that height refuses the first unlisted mint its peers
   apply, and forks off.
+- **Chain 22's hardening height (v0.8.9)**: `staking::CHAIN_22_HARDENING_HEIGHT` in the same
+  file, the same kind of build constant. v0.8.9 sets it to **900 000** (2026-11-29; the head was
+  581 138 at 2026-11-28 21:35Z, about 0.866 blocks/s, so around 2026-12-03 03:50Z). From that
+  height the seven rules of `docs/staking.md`, "Hardening fork", bind for chain 22's genesis hash
+  only. **It is a flag day** like the open mint's: every host on v0.8.9 before the height. A host
+  still on v0.8.8 there computes another state root at the first faucet mint, and forks off.
 
 Like the rest of the section: `rand-node genesis` never writes them, the cut script splices them
 in, and `rand-node init` on the finished file prints the hash that matters. Chain 14 has no

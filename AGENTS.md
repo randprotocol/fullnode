@@ -6,6 +6,47 @@ invariants, and known traps.
 
 ## Project memory (state as of 2026-11-08)
 
+### v0.8.9: the hardening fork, chain 22 block 900 000 (monorepo #93, #94, #98, #100; 2026-11-29, branch `fix/atk-consensus-hardening`, PR #206; not tagged, signed or rolled as of this writing)
+
+Seven rule changes behind ONE activation height, the open-mint fork's twin:
+`staking::HARDENING_ACTIVATIONS` (by genesis hash) → `Ledger::hardening_from` (set by
+`Genesis::build`, restored by `reload_ledger`, outside the root and equality) →
+`Ledger::hardening()`. **Chain 22's height is `CHAIN_22_HARDENING_HEIGHT = Some(900_000)`**, set
+by v0.8.9 (workspace version 0.8.9; release notes `docs/releases/v0.8.9.md`; the head was 581 138
+at 2026-11-28 21:35Z, so around 2026-12-03 03:50Z). **A flag day**: every host on v0.8.9 before
+block 900 000; before it v0.8.8 and v0.8.9 agree on every block. The rules are listed in
+`docs/staking.md` ("Hardening fork") and on the table's doc comment. v0.8.9 also carries the
+node-only and deploy-only hardening of #207 (below).
+
+- The only new consensus state is `Ledger::faucet_minted_by` (per-minter faucet counters for
+  `faucet_epoch`). It is written only when `hardening()` is true, cleared with the epoch counter,
+  inside the equality, persisted as `META_FAUCET_MINTERS` (absent = empty, `META_JAILED`'s
+  pattern) and wrapped into the root as `rand-state-faucet-minters-1` **only while non-empty** —
+  that, not the height, is what keeps every pre-fork root byte-identical. Do not make the wrapper
+  unconditional.
+- The oracle's weights come from `derive_next_set(epoch())` on the ledger at block close, not from
+  a stored copy of the consensus set: a mid-epoch unbond or slash lowers a weight at once, and on
+  an epoch's last block the queue rows just admitted count one block early.
+- **Not in the fork: monorepo #100 item 6** (the pause key cancelling its own replacement). It
+  was built and removed on review (2026-11-29): nothing but the pause key signs a
+  `CancelRotation`, so the rule would have let a PQ quorum replace the pause key with nobody able
+  to stop it. It needs a quorum-signed cancel action first.
+- Every `from_the_hardening_height_*` test sets the height with `set_hardening_from`, and checks
+  the same bytes below the height and with no activation.
+- The fork's tests (2026-11-29): `ledger/hardening_tests.rs` holds `apply_as_block` (one block
+  through `Ledger::apply_block`) and the fixed-seed `Rng`; every rule has an
+  `across_the_hardening_height_*` test that applies the same transaction in block H − 1 and has
+  it refused in block H; `consensus/tests.rs` crosses the height with four replicas
+  (`with_ledger_patch` installs the height and the sections on the fixture ledger); the node's
+  `storage.rs` walks random mints through commit, reload and reopen.
+- The pool validates on the tip, so a transaction pooled at tip H − 1 is judged by the old rules
+  and offered to block H; the proposer's trial apply leaves it out. It is **not** evicted from
+  the pool (`Mempool::applies` has no fork rule): a share refusal is the epoch's state, and the
+  next epoch admits the same bytes.
+- The per-minter share is `budget / rows that may mint now`, floor: the divisor moves inside an
+  epoch (a full unbond, a new registration), a budget smaller than the row count is a share of
+  zero, and the sum is taken with `checked_add` (a sum past `u64::MAX` is refused at validation).
+
 ### Node and deploy hardening from the 2026-11-28 review (branch `fix/atk-node-hardening`; node-only + deploy-only, no validity rule moves)
 
 - **`rand_mint`'s own gate** (monorepo #100 item 4): `rpc::require_direct_loopback` — not the

@@ -12,8 +12,38 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
 
 ## Unreleased
 
-Node-only and deploy-only hardening from the 2026-11-28 review. No validity rule changes: every
-block and transaction valid before is valid after, and the reverse.
+Nothing yet.
+
+## v0.8.9 — 2026-11-29 (chain 22, **fork at block 900 000**: the hardening fork; same genesis, rolled host by host before the height)
+
+The release notes — the seven rules, the operator steps and the rollback — are
+[`docs/releases/v0.8.9.md`](docs/releases/v0.8.9.md).
+
+- **Chain 22: the hardening fork, height-activated** (monorepo #93, #94, #98, #100;
+  [`docs/staking.md`](docs/staking.md#hardening-fork)). This is a consensus rule change on the
+  live chain and needs a flag-day roll. Seven rule changes behind one activation height
+  (`staking::HARDENING_ACTIVATIONS`, read through `Ledger::hardening()`), built like the open-mint
+  fork. **`CHAIN_22_HARDENING_HEIGHT` is block 900 000**: the head was 581 138 at 2026-11-28
+  21:35Z at about 0.866 blocks/s, so the height is expected around 2026-12-03 03:50Z. Every host
+  must run v0.8.9 before it; before it v0.8.8 and v0.8.9 agree on every block. Chain 22's genesis
+  file and hash are unchanged, and the open-mint height stays 140 000. From block 900 000:
+  1. the perps oracle median and its quorum weigh each validator by its capped consensus weight
+     for the epoch, not by raw register stake;
+  2. each faucet minter is held to its share of the epoch budget (budget ÷ rows that may mint),
+     with per-minter counters in consensus state (`rand-state-faucet-minters-1`, only while
+     non-empty, so earlier state roots are unchanged; new meta key `faucet_minters`);
+  3. a faucet minter must have bonded stake;
+  4. a multisig auth proof publishing the guest panic sentinel is refused (`AuthPanicked`);
+  5. a `RegisterToken` with a program authority needs the program deployed;
+  6. the token registry's last 256 indexes are kept for `RegisterBridgedToken`;
+  7. a bridge rotation is checked against the pending rotation of the other kind as well as
+     the current keys.
+
+  Left open: the pause key can still cancel a pending rotation of the pause key itself
+  (monorepo #100 item 6). No other key can cancel one, so the rule waits for a quorum-signed
+  cancel action.
+
+Node-only and deploy-only hardening from the 2026-11-28 review (#207). No validity rule changes:
 
 - **`rand_mint` answers direct loopback callers only** (monorepo #100, item 4). The handler now
   holds the rule itself instead of resting on which port a caller reached: refused on the public
@@ -33,6 +63,8 @@ block and transaction valid before is valid after, and the reverse.
 - **The pinned verifier keys are rebuilt and compared every week** (monorepo #101):
   `deploy/rebuild-pinned-keys.sh` and `.github/workflows/key-rebuild.yml`; `docs/deploy.md`,
   "Independent rebuild of the pinned keys", holds the record a second person adds to.
+- **Workspace version 0.8.9** (`Cargo.toml`, the seven workspace crates in `Cargo.lock`, the
+  `rand_status` version test).
 
 ## v0.8.8 — 2026-11-22 (chain 22, **fork at block 140 000**: open validator mint; same genesis, rolled host by host before the height)
 

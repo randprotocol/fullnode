@@ -278,6 +278,9 @@ pub fn reload_ledger_from(
     // the genesis hash, set by `Genesis::build`): a node that came back without it would refuse,
     // from that height, every unlisted mint its peers apply — a fork at the first one.
     ledger.set_open_mint_from(gs.ledger.open_mint_from());
+    // And the hardening fork's height (`staking::HARDENING_ACTIVATIONS`, the same table shape):
+    // a node that came back without it would apply, from that height, what its peers refuse.
+    ledger.set_hardening_from(gs.ledger.hardening_from());
     // And the proof window (issue #118; genesis `proof_window_blocks`), with the anchor rows past
     // the 256 `load_ledger` reads: a node that came back at 256 would refuse every bundle whose
     // anchor or `time` is older than that and inside the genesis window — applied by its peers,
@@ -11617,6 +11620,91 @@ mod tests {
         ));
         pool.prune(&after);
         assert!(pool.is_empty(), "the stale invoke is pruned at the block that made it stale");
+    }
+
+    /// The hardening fork at the pool and the proposer (monorepo #94). The pool validates on the
+    /// tip, so a mint pooled while the tip is below the height is judged by the old rules — and
+    /// the block it would ride is the one at the height. The proposer's trial apply is the
+    /// authority: the mint above its minter's share is left out of the block and stays pooled
+    /// (the next epoch admits it again), the mint inside its share is packed, and a replica
+    /// applies the block. A leader on a build without the fork packs both, and a replica on this
+    /// build refuses that block, naming the transaction. At the new tip the pool refuses such a
+    /// mint at admission.
+    #[test]
+    fn a_pooled_mint_the_hardening_height_makes_invalid_is_left_out_of_the_block_at_the_height() {
+        use crate::mempool::{Mempool, MempoolError};
+        use crate::storage::fixtures::{genesis_file_of, mint_tx};
+        use randprotocol_core::consensus::{Action as ConsensusAction, ConsensusConfig, ConsensusError, ConsensusMessage, HotStuff};
+        use randprotocol_core::ledger::BlockError;
+        use randprotocol_core::{TxError, UNITS_PER_RAND as RAND};
+
+        let mut g = genesis_file_of(7, &[&key(1), &key(2)], Vec::new(), 10);
+        g.staking = Some(randprotocol_core::genesis::StakingConfig { faucet_budget_per_epoch: 100 * RAND, bond_activation_epochs: 1, ..Default::default() });
+        let gs = g.build(&StubExecutor).unwrap();
+        // The fork at block 1: the tip (height 0) is below it, the block built on the tip is at it.
+        let mut forked = gs.ledger.clone();
+        forked.set_hardening_from(Some(1));
+        assert!(!forked.hardening());
+        // Two minters share 100 RAND: 50 each from the height on.
+        let over = mint_tx(7, [21; 8], 60 * RAND, &key(1));
+        let within = mint_tx(7, [22; 8], 40 * RAND, &key(2));
+        let mut pool = Mempool::new(100);
+        pool.insert(over.clone(), &forked, &StubExecutor).expect("valid on the tip, below the height");
+        pool.insert(within.clone(), &forked, &StubExecutor).unwrap();
+
+        let executor: Arc<dyn ConfidentialExecutor> = Arc::new(StubExecutor);
+        let leads: u8 = if gs.validators.leader(1) == key(1).address() { 1 } else { 2 };
+        let replica = |ledger: &randprotocol_core::Ledger, n: u8| {
+            let mut hs = HotStuff::new(ConsensusConfig::new(7, gs.validators.clone(), gs.hash()), Some(key(n)), gs.block.clone(), ledger.clone(), executor.clone());
+            hs.start();
+            hs
+        };
+        let proposal = |acts: &[ConsensusAction]| {
+            acts.iter()
+                .find_map(|a| match a {
+                    ConsensusAction::Broadcast(ConsensusMessage::Proposal(b)) => Some(b.clone()),
+                    _ => None,
+                })
+                .expect("a proposal was built")
+        };
+        let (mut leader, mut peer) = (replica(&forked, leads), replica(&forked, 3 - leads));
+        let candidates = pool.block_candidates(leader.tip_ledger());
+        assert_eq!(candidates.len(), 2, "the pool offers both: the block's height is the trial apply's to judge");
+        let block = proposal(&leader.propose(1, candidates.clone(), 1).expect("the leader's own block applies"));
+        assert_eq!(block.height(), 1);
+        let mined: Vec<Hash> = block.transactions.iter().map(|t| t.hash()).collect();
+        assert_eq!(mined, vec![within.hash()], "the mint above its share is left out of the block at the height");
+        peer.on_proposal(block.clone(), 1).expect("a replica on the same build applies the block");
+
+        // A leader on a build without the fork packs both; this build's replica refuses its block.
+        let mut old_leader = replica(&gs.ledger, leads);
+        let old_block = proposal(&old_leader.propose(1, candidates, 1).expect("valid under the old rules"));
+        assert_eq!(old_block.transactions.len(), 2);
+        let mut upgraded = replica(&forked, 3 - leads);
+        let verdict = upgraded.on_proposal(old_block.clone(), 1);
+        assert!(
+            matches!(
+                &verdict,
+                Err(ConsensusError::Execution(BlockError::InvalidTx { error: TxError::FaucetMinterShareExhausted { share, minted: 0, .. }, .. })) if *share == 50 * RAND
+            ),
+            "{verdict:?}"
+        );
+        assert!(!upgraded.has_block(&old_block.hash()), "a refused block is not kept");
+
+        // The commit path's two pool steps: the packed mint leaves, the refused one stays — its
+        // refusal is the epoch's state, not its bytes — and admission at the new tip is the fork's.
+        let mut after = forked.clone();
+        after.set_height(1);
+        after.apply_transactions(&block.transactions, &block.proposer(), &StubExecutor).unwrap();
+        assert!(after.hardening());
+        pool.remove(&mined);
+        pool.prune(&after);
+        assert!(pool.contains(&over.hash()) && pool.len() == 1, "still pooled, and still left out by every proposer this epoch");
+        assert_eq!(
+            pool.insert(mint_tx(7, [23; 8], 60 * RAND, &key(1)), &after, &StubExecutor),
+            Err(MempoolError::Invalid(TxError::FaucetMinterShareExhausted { minter: key(1).address(), share: 50 * RAND, minted: 0 }))
+        );
+        assert!(pool.insert(mint_tx(7, [24; 8], 50 * RAND, &key(1)), &after, &StubExecutor).is_ok(), "a mint inside the share pools");
     }
 
     /// The replay flavor (spec §3.2's data, not its admission policy): a cover whose window

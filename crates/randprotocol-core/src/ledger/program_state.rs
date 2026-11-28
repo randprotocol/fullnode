@@ -1026,6 +1026,55 @@ pub(crate) mod tests {
         assert!(l.program_state().is_none());
     }
 
+    /// The hardening fork, monorepo #100 item 3. From the height on a `RegisterToken` naming a
+    /// program as its mint authority needs that program deployed (`UnknownProgram` otherwise);
+    /// below the height, and with no activation, any program id is taken as before.
+    #[test]
+    fn from_the_hardening_height_a_program_token_needs_its_program_deployed() {
+        let l = ledger();
+        let ghost = Hash([0x77; 32]);
+        assert!(l.program(&ghost).is_none() && l.program(&pid()).is_some());
+        let unknown = register(&l, MintAuthority::Program(ghost), 950);
+        let known = register(&l, MintAuthority::Program(pid()), 951);
+        assert_eq!(l.validate(&unknown, &StubExecutor), Ok(()), "no activation: as before");
+        let mut on = l.clone();
+        on.set_hardening_from(Some(l.height() + 1));
+        assert_eq!(on.validate(&unknown, &StubExecutor), Ok(()), "below the height: as before");
+        on.set_hardening_from(Some(l.height()));
+        assert_eq!(refusal(&on, &unknown), TxError::UnknownProgram(ghost));
+        let before = on.clone();
+        assert_eq!(apply(&mut on, &unknown).map(|_| ()), Err(TxError::UnknownProgram(ghost)));
+        assert_eq!(on, before, "a refused registration leaves the ledger untouched");
+        assert_eq!(on.validate(&known, &StubExecutor), Ok(()), "a deployed program is named as before");
+        apply(&mut on, &known).unwrap();
+    }
+
+    /// The fork boundary, through block application (monorepo #100 item 3): the same
+    /// `RegisterToken`, naming a program nobody deployed as its authority, is a valid block at
+    /// height H − 1 and is refused `UnknownProgram`, by index, in the block at H.
+    #[test]
+    fn across_the_hardening_height_the_same_program_token_registers_in_block_h_minus_1_and_is_refused_in_block_h() {
+        use crate::ledger::hardening_tests::apply_as_block;
+        use crate::ledger::BlockError;
+        let mut l = ledger();
+        let h = l.height() + 2;
+        l.set_hardening_from(Some(h));
+        let ghost = Hash([0x77; 32]);
+        let tx = register(&l, MintAuthority::Program(ghost), 953);
+        let tokens = l.tokens().unwrap().len();
+        let mut below = l.clone();
+        assert_eq!(apply_as_block(&mut below, vec![tx.clone()], &proposer(), h - 1), Ok(()));
+        assert_eq!(below.tokens().unwrap().len(), tokens + 1, "registered at H − 1");
+        let mut at = l.clone();
+        assert_eq!(apply_as_block(&mut at, vec![tx], &proposer(), h), Err(BlockError::InvalidTx { index: 0, error: TxError::UnknownProgram(ghost) }));
+        assert_eq!(at, l, "a refused block leaves the ledger untouched");
+        // A deployed program is named on both sides.
+        let known = register(&l, MintAuthority::Program(pid()), 954);
+        for height in [h - 1, h] {
+            assert_eq!(apply_as_block(&mut l.clone(), vec![known.clone()], &proposer(), height), Ok(()), "{height}");
+        }
+    }
+
     #[test]
     fn a_program_token_registers_under_the_section_with_no_initial_supply() {
         let l = ledger();
