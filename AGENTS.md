@@ -6,14 +6,17 @@ invariants, and known traps.
 
 ## Project memory (state as of 2026-11-08)
 
-### The hardening fork (monorepo #93, #94, #98, #100; 2026-11-28, branch `fix/atk-consensus-hardening`; height-gated, active on no chain)
+### v0.8.9: the hardening fork, chain 22 block 900 000 (monorepo #93, #94, #98, #100; 2026-11-29, branch `fix/atk-consensus-hardening`, PR #206; not tagged, signed or rolled as of this writing)
 
 Seven rule changes behind ONE activation height, the open-mint fork's twin:
 `staking::HARDENING_ACTIVATIONS` (by genesis hash) → `Ledger::hardening_from` (set by
 `Genesis::build`, restored by `reload_ledger`, outside the root and equality) →
-`Ledger::hardening()`. **Chain 22's height is `CHAIN_22_HARDENING_HEIGHT = None`**: the owner sets
-that one constant at the release, then it is a flag-day roll. The rules are listed in
-`docs/staking.md` ("Hardening fork") and on the table's doc comment.
+`Ledger::hardening()`. **Chain 22's height is `CHAIN_22_HARDENING_HEIGHT = Some(900_000)`**, set
+by v0.8.9 (workspace version 0.8.9; release notes `docs/releases/v0.8.9.md`; the head was 581 138
+at 2026-11-28 21:35Z, so around 2026-12-03 03:50Z). **A flag day**: every host on v0.8.9 before
+block 900 000; before it v0.8.8 and v0.8.9 agree on every block. The rules are listed in
+`docs/staking.md` ("Hardening fork") and on the table's doc comment. v0.8.9 also carries the
+node-only and deploy-only hardening of #207 (below).
 
 - The only new consensus state is `Ledger::faucet_minted_by` (per-minter faucet counters for
   `faucet_epoch`). It is written only when `hardening()` is true, cleared with the epoch counter,
@@ -43,6 +46,33 @@ that one constant at the release, then it is a flag-day roll. The rules are list
 - The per-minter share is `budget / rows that may mint now`, floor: the divisor moves inside an
   epoch (a full unbond, a new registration), a budget smaller than the row count is a share of
   zero, and the sum is taken with `checked_add` (a sum past `u64::MAX` is refused at validation).
+
+### Node and deploy hardening from the 2026-11-28 review (branch `fix/atk-node-hardening`; node-only + deploy-only, no validity rule moves)
+
+- **`rand_mint`'s own gate** (monorepo #100 item 4): `rpc::require_direct_loopback` — not the
+  public listener, a loopback peer only (`to_canonical()`, so `::ffff:127.0.0.1` counts), and not a
+  relayed request (`rpc::RELAY_HEADERS`; `Caller.relayed`, set in `handle_http`). An in-process
+  caller passes. The header rule is a second line: a proxy that adds no forwarding header looks
+  direct, so a public hop must still end at `--public-rpc`. Test:
+  `mint_answers_a_direct_loopback_caller_only`.
+- **`bridge_attest` JSON** gains `emitter_chain` and `sequence` (monorepo #97), which the cut's
+  scan reads.
+- **Replay floors are derived and asserted** (monorepo #97): `FLOOR_PY` in
+  `deploy/cut-chain22-genesis.sh` (`scan_minted`, `floor_refusals`), used by `snapshot`
+  (`bridge_minted` in the snapshot file) and `py_splice`. `ALLOW_UNMINTED_LOCKS=1` alone no longer
+  carries a floor below an endpoint's next sequence: it needs a complete scan. **Copy `FLOOR_PY`
+  into the next cut script.** `snapshot`'s walk has run only against the selftest's fake node,
+  never a live one. Open half of #97: the genesis hash in the mint's PQ co-signature (consensus +
+  guardians).
+- **Pinned keys rebuilt weekly** (monorepo #101): `deploy/rebuild-pinned-keys.sh`,
+  `.github/workflows/key-rebuild.yml` (hosted runner: a key build is ~4 GB). The second-person row
+  in `docs/deploy.md`, "Independent rebuild of the pinned keys", is still empty.
+- CI runs the rebuild script's selftest. It does **not** run `SELFTEST=1
+  deploy/cut-chain22-genesis.sh`: on a hosted Linux runner 553 of 554 pass and one case that
+  predates this work fails ("DRY_RUN without the audit-v10 flag / PERP_PROVER"; it passes on
+  macOS, 554 of 554). Make that case portable, then add the step (`ci.yml` has the note).
+- Measured on a hosted runner (2026-11-28, `key-rebuild` on the PR): all five keys rebuilt and
+  equal to every pin in 102 s wall, 1.74 GB peak (msauth 4 s, the four perps keys 97 s).
 
 ### Constraint set 11 re-vendored (issue #166 step 7; 2026-11-20, #194 merged as `94b2c15c`; v0.8.7)
 

@@ -256,8 +256,8 @@ At the end of every block on a perps chain (`Ledger::close_block`, before the an
    validator's). Without one — nothing fresh, or too little of the set behind it — the close
    carries **0**, the engine's "no price", and the old median is **not** kept. A chain of one
    validator is its own quorum.
-   From a chain's hardening height (`docs/staking.md`, "Hardening fork"; not set on chain 22
-   yet) "stake" here is the validator's capped consensus weight for the block's epoch, and the
+   From a chain's hardening height (`docs/staking.md`, "Hardening fork"; block 900 000 on
+   chain 22, v0.8.9) "stake" here is the validator's capped consensus weight for the block's epoch, and the
    quorum is half of the capped set's total: queued or not-yet-active stake counts for nothing,
    and no validator weighs more than `max_weight_bps` of the set.
 3. The block's inputs, in block order, then exactly one `Close`, make the block's words;

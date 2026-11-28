@@ -233,11 +233,11 @@ activation.
 ### Hardening fork
 
 A second height-activated rule set, shaped like the open mint: `staking::HARDENING_ACTIVATIONS` in
-`ledger/staking.rs`, keyed by genesis hash, read through `Ledger::hardening()`. **Chain 22's height
-is not set yet** (`CHAIN_22_HARDENING_HEIGHT = None`), so on chain 22 this build validates every
-block exactly as v0.8.8 does. The owner sets the height in that one constant at the release that
-carries the fork, and every validator must run that build before the chain reaches it. No genesis
-file or hash changes. Below the height, and on every chain without one, none of this is read.
+`ledger/staking.rs`, keyed by genesis hash, read through `Ledger::hardening()`. **On chain 22 the
+height is block 900 000** (`CHAIN_22_HARDENING_HEIGHT`, set by v0.8.9; expected around 2026-12-03
+03:50Z), after the open mint's 140 000. Every validator must run v0.8.9 before the chain reaches
+it ([release notes](releases/v0.8.9.md)). No genesis file or hash changes. Below the height, and
+on every chain without one, none of this is read.
 
 From the height on (the block at it included):
 

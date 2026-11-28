@@ -269,6 +269,34 @@ such a node at the first commit past the height. A validator key with no registe
 budget and the rate limit are unchanged. `rand_mint` stays off the public listener, so an operator
 mints through their own node's local RPC (`rand faucet --rpc http://127.0.0.1:…`).
 
+**Chain 22, from the hardening height (v0.8.9, block 900 000).** Two more ledger rules answer a
+mint (`docs/staking.md`, "Hardening fork"): the minter's own share of the epoch budget — the
+budget divided by the register rows that may mint, 400 RAND per epoch with 25 such rows —
+and bonded stake on the minter's row. A mint past the share is refused
+`minter <address> has minted <n> of its faucet share of <share> for this epoch`; a key whose row
+has no bonded stake, `minter <address> has no bonded stake`. Both come from the ledger when the
+mint is validated; `faucet` in `rand_status` does not anticipate them.
+
+**Who may ask (monorepo #100, item 4).** `rand_mint` signs with this node's validator key, so the
+handler itself answers the node's own host and nobody else, whichever port the request reached:
+
+- never on the public listener (`… is not served on this node's public listener`);
+- only a caller whose address is loopback, on the operator's listener. Binding `--rpc` to another
+  interface, or mapping a container's port, does not open the faucet:
+  `rand_mint answers direct loopback callers only on this node: ask from the node's own host (an
+  SSH forward to its loopback port counts)`;
+- not a request a proxy relayed. A request that carries `Forwarded`, `X-Forwarded-For`,
+  `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`, `Via`, `CF-Connecting-IP` or
+  `True-Client-IP` is refused even from loopback (`… this request was relayed by a proxy (it
+  carries a forwarding header)`): a proxy pointed at the operator's listener by mistake arrives on
+  loopback, and its callers are not this host.
+
+Each refusal is `-32000` and comes before a parameter is read. `rand faucet`, `curl` and the deploy
+scripts send none of those headers, so an operator's mint on the node, or through
+`ssh -L 8545:127.0.0.1:8545`, works as before. The header rule is a second line, not the first: a
+proxy that adds no such header looks like a direct caller, so a public hop must still end at
+`--public-rpc` (`deploy/check-public-rpc.sh`).
+
 The faucet is rate limited per node process: eight mints back to back, refilling at one a
 second. Past that the call answers `faucet is rate limited on this node (8 mints back to back,
 refilling at 1/s); try again shortly`, so a faucet flood cannot fill the pool ahead of a bridge
@@ -1028,9 +1056,13 @@ The staking (phase S2) and bridge (phase S3) actions:
 - `{ "kind": "withdraw", "validator": "<base58>", "amount": "9", "nonce": 3, "time": 1994 }` — the
   deposit note's blinding and envelope are not rendered. `time` is the note's time word, which the
   withdrawing node chose; the note itself is worth `amount` less the bundle base.
-- `{ "kind": "bridge_attest", "attestation_len": 520, "recipient": "<shielded address>",
+- `{ "kind": "bridge_attest", "attestation_len": 520, "emitter_chain": 2, "sequence": 7,
+  "recipient": "<shielded address>",
   "asset": 1, "asset_index": 1, "amount": "1000", "time": 41, "r": "<64 hex>",
-  "commitment": "<64 hex>", "pq_signers": [0, 2] }` — the amount and the asset are
+  "commitment": "<64 hex>", "pq_signers": [0, 2] }` — `emitter_chain` and `sequence` are the
+  source chain of the lock and its sequence on that chain's endpoint, read off the signed body
+  (`null` for bytes that do not decode; monorepo #97: a chain cut reads the highest committed
+  `sequence` per `emitter_chain` to place the next chain's `bridge.min_inbound_sequence`). The amount and the asset are
   inside the attestation, so they are decoded out of it; `asset_index` is what the registry gave
   that asset, and is the `asset` word of the deposit note. Both are `null` for a guardian-set
   rotation (which deposits nothing) and on a chain whose registry does not name the asset.
@@ -2159,6 +2191,21 @@ inputs, fetches the anchor and the witnesses, proves the bundle, seals all four 
 the proof's published digest against the one it computed before it submits anything.
 
 ## Changelog
+
+### v0.8.9 — chain 22's hardening fork at block 900 000; `rand_mint` answers direct loopback callers only; `bridge_attest` renders its source and sequence (monorepo #93, #94, #98, #100, #97)
+
+- From chain 22 block 900 000 (`docs/staking.md`, "Hardening fork"): `rand_mint` and
+  `rand_sendTransaction` can answer four new ledger refusals — a mint past its minter's share of
+  the epoch budget, a mint by a key with no bonded stake, a multisig auth proof publishing the
+  guest panic sentinel, and a `RegisterToken` naming an undeployed program (`unknown program`) —
+  and a `RegisterToken` is refused `the token registry has no indices left` once only the 256
+  indexes kept for bridged tokens remain. No method, field or encoding changes.
+
+- `rand_mint`: refused with `-32000` unless the caller is on loopback, on the operator's listener,
+  and the request carries no proxy forwarding header (`rand_mint`, "Who may ask"). An operator's
+  mint on the node's own host or through an SSH forward is unchanged. No validity rule changes.
+- `rand_getTransaction` / `rand_getBlockByHeight` / `rand_getBlockByHash`: a `bridge_attest`
+  action gains `emitter_chain` and `sequence`. Additive.
 
 What changed for clients, in one place. Newest first.
 

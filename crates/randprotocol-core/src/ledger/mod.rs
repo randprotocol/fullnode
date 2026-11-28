@@ -848,7 +848,7 @@ pub struct Ledger {
     /// #94, #98, #100): from this height on [`Ledger::hardening`] is true. `open_mint_from`'s
     /// twin in every respect — this build's table by genesis hash, set by `Genesis::build`,
     /// restored by `reload_ledger`, outside the state root and equality. `None` on every chain
-    /// whose height is not set, chain 22 included until its release.
+    /// whose height is not set; chain 22's is block 900 000 (v0.8.9).
     hardening_from: Option<u64>,
     /// Issue #168: genesis `program_state.reference_block_window` — how many closed blocks an
     /// `InvokeAt` may name as its reference block; 0, chain 21 and every chain cut before the

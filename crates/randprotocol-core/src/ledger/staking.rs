@@ -125,13 +125,17 @@ pub fn open_mint_activation(genesis_hex: &str) -> Option<u64> {
     OPEN_MINT_ACTIVATIONS.iter().find(|(_, h, _)| *h == genesis_hex).map(|(_, _, height)| *height)
 }
 
-/// Chain 22's **hardening** activation height (monorepo #93, #94, #98, #100): **not set**. The
-/// owner picks it at the release that carries the rules; until then the fork is off on chain 22
-/// and this build validates every block exactly as v0.8.8 does.
+/// Chain 22's **hardening** activation height (monorepo #93, #94, #98, #100): **block 900 000**
+/// (set 2026-11-29 for v0.8.9, owner's decision; the head was 581 138 at 2026-11-28 21:35Z,
+/// ~0.866 blocks/s, so expected around 2026-12-03 03:50Z).
 ///
-/// **This is the one place to set it**: `Some(height)` here, and every host must run a build with
-/// the same value before the chain reaches it (a flag-day roll, like the open-mint fork's).
-pub const CHAIN_22_HARDENING_HEIGHT: Option<u64> = None;
+/// Every host must run v0.8.9 before the chain reaches it: a node still on v0.8.8 at the height
+/// applies what its peers refuse (and computes another state root at the first faucet mint), and
+/// forks off. Before it both builds agree on every block, so the roll goes one host at a time.
+///
+/// **This is the one place it is set**: the table below reads it. `None` here is "listed, not
+/// scheduled" — the fork off on chain 22.
+pub const CHAIN_22_HARDENING_HEIGHT: Option<u64> = Some(900_000);
 
 /// The hardening fork, by genesis hash (hex): `(chain id, genesis hash, height)` — the open-mint
 /// table's twin ([`OPEN_MINT_ACTIVATIONS`]), with an optional height so a chain can be listed
@@ -153,6 +157,7 @@ pub const CHAIN_22_HARDENING_HEIGHT: Option<u64> = None;
 /// Like the open-mint height: not consensus state, outside the state root and the ledger's
 /// equality, set by `Genesis::build` and restored by the node's `reload_ledger`. Below the
 /// height — and on every chain without a row or with an unset one — nothing here is read.
+/// Chain 22's height is [`CHAIN_22_HARDENING_HEIGHT`], set by v0.8.9.
 pub const HARDENING_ACTIVATIONS: [(u64, &str, Option<u64>); 1] =
     [(22, "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0", CHAIN_22_HARDENING_HEIGHT)];
 
@@ -2408,14 +2413,18 @@ mod tests {
         assert_eq!(OPEN_MINT_ACTIVATIONS.len(), 1);
     }
 
-    /// The hardening table: chain 22 is listed under its genesis hash and its height is not set,
-    /// so this build activates the fork nowhere — the owner sets `CHAIN_22_HARDENING_HEIGHT` at
-    /// the release. (When it is set, this test's first assertion is the one to update.)
+    /// The hardening table (v0.8.9): chain 22's genesis hash maps to exactly block 900 000, the
+    /// open-mint fork on the same genesis is still block 140 000, the hardening height is after
+    /// it, and no other genesis has either.
     #[test]
-    fn the_hardening_table_lists_chain_22_with_no_height_yet() {
+    fn the_hardening_table_activates_chain_22_at_block_900_000_and_open_mint_is_still_140_000() {
         const CHAIN_22: &str = "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0";
-        assert_eq!(CHAIN_22_HARDENING_HEIGHT, None, "not chosen: the fork is off on chain 22");
-        assert_eq!(hardening_activation(CHAIN_22), CHAIN_22_HARDENING_HEIGHT);
+        assert_eq!(hardening_activation(CHAIN_22), Some(900_000));
+        assert_eq!(CHAIN_22_HARDENING_HEIGHT, Some(900_000));
+        assert_eq!(open_mint_activation(CHAIN_22), Some(140_000));
+        assert_eq!(CHAIN_22_OPEN_MINT_HEIGHT, 140_000);
+        assert_eq!(OPEN_MINT_ACTIVATIONS, [(22, CHAIN_22, 140_000)]);
+        assert!(open_mint_activation(CHAIN_22) < hardening_activation(CHAIN_22), "the hardening fork is the later of the two");
         assert_eq!(HARDENING_ACTIVATIONS, [(22, CHAIN_22, CHAIN_22_HARDENING_HEIGHT)]);
         assert_eq!(OPEN_MINT_ACTIVATIONS[0].1, CHAIN_22, "the same genesis as the open-mint row");
         assert_eq!(hardening_activation("ca76c2766ed6090ac6ba5dad86b724dd5d2b80c0edfaed287cd8b129e663ca9a"), None, "chain 21");

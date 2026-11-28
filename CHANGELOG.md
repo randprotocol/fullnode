@@ -12,12 +12,21 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
 
 ## Unreleased
 
-- **Hardening fork, height-activated, not scheduled** (monorepo #93, #94, #98, #100;
-  [`docs/staking.md`](docs/staking.md#hardening-fork)). Seven consensus rule changes behind one
-  activation height per chain (`staking::HARDENING_ACTIVATIONS`, read through
-  `Ledger::hardening()`), built like the open-mint fork. **Chain 22's height is not set**
-  (`CHAIN_22_HARDENING_HEIGHT = None` in `crates/randprotocol-core/src/ledger/staking.rs`), so this
-  build validates chain 22 exactly as v0.8.8 does. Setting it is a flag-day roll. From the height:
+Nothing yet.
+
+## v0.8.9 — 2026-11-29 (chain 22, **fork at block 900 000**: the hardening fork; same genesis, rolled host by host before the height)
+
+The release notes — the seven rules, the operator steps and the rollback — are
+[`docs/releases/v0.8.9.md`](docs/releases/v0.8.9.md).
+
+- **Chain 22: the hardening fork, height-activated** (monorepo #93, #94, #98, #100;
+  [`docs/staking.md`](docs/staking.md#hardening-fork)). This is a consensus rule change on the
+  live chain and needs a flag-day roll. Seven rule changes behind one activation height
+  (`staking::HARDENING_ACTIVATIONS`, read through `Ledger::hardening()`), built like the open-mint
+  fork. **`CHAIN_22_HARDENING_HEIGHT` is block 900 000**: the head was 581 138 at 2026-11-28
+  21:35Z at about 0.866 blocks/s, so the height is expected around 2026-12-03 03:50Z. Every host
+  must run v0.8.9 before it; before it v0.8.8 and v0.8.9 agree on every block. Chain 22's genesis
+  file and hash are unchanged, and the open-mint height stays 140 000. From block 900 000:
   1. the perps oracle median and its quorum weigh each validator by its capped consensus weight
      for the epoch, not by raw register stake;
   2. each faucet minter is held to its share of the epoch budget (budget ÷ rows that may mint),
@@ -33,6 +42,29 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
   Left open: the pause key can still cancel a pending rotation of the pause key itself
   (monorepo #100 item 6). No other key can cancel one, so the rule waits for a quorum-signed
   cancel action.
+
+Node-only and deploy-only hardening from the 2026-11-28 review (#207). No validity rule changes:
+
+- **`rand_mint` answers direct loopback callers only** (monorepo #100, item 4). The handler now
+  holds the rule itself instead of resting on which port a caller reached: refused on the public
+  listener, from any address that is not loopback, and for a request a proxy relayed (one that
+  carries `Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `Via`, `CF-Connecting-IP` or
+  `True-Client-IP`). An operator's mint on the node's own host, or through an SSH forward to its
+  loopback port, is unchanged. `deploy/check-public-rpc.sh` names the new refusal.
+- **A `bridge_attest` renders `emitter_chain` and `sequence`** in `rand_getTransaction` and the
+  block reads (monorepo #97). Additive.
+- **The cut script derives and asserts the bridge replay floors** (monorepo #97).
+  `deploy/cut-chain22-genesis.sh snapshot` records the highest lock the previous chain minted per
+  source chain; the cut refuses a floor at or below it, below the previous chain's own, missing
+  for a source with locked value, or below the endpoint's next sequence without a complete scan.
+  `docs/deploy.md`, "Cut policy" and "The next cut: the bridge replay floor". The other half of
+  #97, binding the genesis hash into the mint's post-quantum co-signature, is a consensus and
+  guardian change and is not in this release.
+- **The pinned verifier keys are rebuilt and compared every week** (monorepo #101):
+  `deploy/rebuild-pinned-keys.sh` and `.github/workflows/key-rebuild.yml`; `docs/deploy.md`,
+  "Independent rebuild of the pinned keys", holds the record a second person adds to.
+- **Workspace version 0.8.9** (`Cargo.toml`, the seven workspace crates in `Cargo.lock`, the
+  `rand_status` version test).
 
 ## v0.8.8 — 2026-11-22 (chain 22, **fork at block 140 000**: open validator mint; same genesis, rolled host by host before the height)
 
