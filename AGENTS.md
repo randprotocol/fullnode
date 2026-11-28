@@ -26,7 +26,12 @@ invariants, and known traps.
 - **Pinned keys rebuilt weekly** (monorepo #101): `deploy/rebuild-pinned-keys.sh`,
   `.github/workflows/key-rebuild.yml` (hosted runner: a key build is ~4 GB). The second-person row
   in `docs/deploy.md`, "Independent rebuild of the pinned keys", is still empty.
-- CI now runs `SELFTEST=1 deploy/cut-chain22-genesis.sh` and the rebuild script's selftest.
+- CI runs the rebuild script's selftest. It does **not** run `SELFTEST=1
+  deploy/cut-chain22-genesis.sh`: on a hosted Linux runner 553 of 554 pass and one case that
+  predates this work fails ("DRY_RUN without the audit-v10 flag / PERP_PROVER"; it passes on
+  macOS, 554 of 554). Make that case portable, then add the step (`ci.yml` has the note).
+- Measured on a hosted runner (2026-11-28, `key-rebuild` on the PR): all five keys rebuilt and
+  equal to every pin in 102 s wall, 1.74 GB peak (msauth 4 s, the four perps keys 97 s).
 
 ### Constraint set 11 re-vendored (issue #166 step 7; 2026-11-20, #194 merged as `94b2c15c`; v0.8.7)
 

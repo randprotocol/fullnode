@@ -671,7 +671,8 @@ cargo build --release --locked -p randprotocol-node
 deploy/rebuild-pinned-keys.sh          # ends with `pinned-keys: ok` or `pinned-keys: MISMATCH`
 ```
 
-It needs about 4 GB of free memory, a few minutes per key and no network. A key build is far
+It needs a few GB of free memory, a few minutes and no network: on a GitHub-hosted runner
+(4 vCPU, 16 GB) the five keys took 102 s and 1.74 GB at peak (2026-11-28). A key build is far
 smaller than a proof at the same shape, so an ordinary laptop or a hosted CI runner does it.
 
 **Who runs it.**
