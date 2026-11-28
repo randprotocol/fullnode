@@ -254,6 +254,14 @@
 #     deploy/genesis-chain21.json, refused otherwise unless EMITTERS_CHANGED=1; the 2026-09-19
 #     endpoints are refused outright. Floors as chain 21's: `auto` = each endpoint's next sequence
 #     at the snapshot, never below chain 21's own (2:3 3:5 4:3 5:7); burn sequence chain 21's live.
+#   * THE FLOORS ARE DERIVED AND ASSERTED, NEVER A TYPED NUMBER ON ITS OWN (monorepo #97; FLOOR_PY).
+#     `snapshot` walks chain 21's blocks and records, per source chain, the highest lock it minted
+#     (`bridge_minted`). The cut refuses, with no override: a floor at or below that lock; a floor
+#     below chain 21's own; a source chain chain 21 holds locked value from, or minted from, with no
+#     floor; and a floor below the endpoint's next sequence (ALLOW_UNMINTED_LOCKS=1) unless the scan
+#     is complete (from height 1, on a node that renders a bridge_attest's sequence). Without a
+#     scan every floor must be its endpoint's next sequence. An explicit MIN_INBOUND_<c> is held
+#     to the same rules: it can restate the derived value, never lower it.
 #   * OPS-7 as chain 21's: `refuse_reused_chain_id`, `require_cut_record`, and the record must name
 #     the treasury and each issue the cut closes (PST-1, PERP-6, PERP-101 on `reason:` or
 #     `carries:`). No deploy/cutover-fleet-chain22.sh exists yet: derive it from chain 21's.
@@ -993,6 +1001,95 @@ def check_carry_files(E, derived, given_fps, g21):
 # shellcheck disable=SC2090
 export CARRY_PY
 
+read -r -d '' FLOOR_PY <<'FLOOR_PY_END' || true
+# The bridge replay floors as a derived, asserted value (monorepo #97; FLOOR_PY, shared by
+# `snapshot`, py_splice and the selftest). The floor of a source chain is the one consensus rule
+# between a lock the previous chain minted and a second mint of it on this one: the consumed set
+# starts empty at every cut and the attestation names no Rand chain. So a floor is never taken as
+# a typed number: it is held against what the previous chain minted and what its state locks.
+#
+# scan_minted: every lock the previous chain minted, per source chain, read off its committed
+# blocks. `rand(method, params)` is the JSON-RPC call. The walk is rand_getBlocks pages (a header
+# lists the transactions that append a public note) and one rand_getBlockByHeight per block that
+# carries one. `complete` is true only when the walk began at height 1: on a pruned node an older
+# mint is not seen, so the result is a lower bound and never licenses a lower floor.
+def scan_minted(rand, head, prune_floor):
+    start = max(1, int(prune_floor or 0))
+    highest, count, h = {}, {}, start
+    while h <= head:
+        page = rand("rand_getBlocks", [h, head])
+        if not page:
+            return {"complete": False, "unreadable": f"rand_getBlocks({h}, {head}) returned no header"}
+        for hdr in page:
+            if not hdr.get("public_notes"):
+                continue
+            block = rand("rand_getBlockByHeight", [hdr["height"]])
+            for tx in (block or {}).get("transactions") or []:
+                a = tx.get("action") or {}
+                if a.get("kind") != "bridge_attest":
+                    continue
+                if "sequence" not in a or "emitter_chain" not in a:
+                    return {"complete": False, "unreadable": "the node does not render emitter_chain and sequence on a bridge_attest (a build before monorepo #97): read the snapshot from a newer node"}
+                if a["sequence"] is None or a["emitter_chain"] is None or a.get("amount") is None:
+                    continue   # a guardian-set rotation: it deposits nothing
+                c = str(a["emitter_chain"])
+                highest[c] = max(highest.get(c, -1), int(a["sequence"]))
+                count[c] = count.get(c, 0) + 1
+        h = int(page[-1]["height"]) + 1
+    return {"from_height": start, "to_height": head, "complete": start <= 1, "highest": highest, "count": count}
+
+# floor_refusals: why these floors may not be cut, as a list of sentences (empty: they may).
+#   floor       {chain: floor} of the genesis being cut
+#   prev_floor  the previous chain's own genesis floors
+#   next_seq    each source endpoint's next sequence at the snapshot (its live sequence())
+#   minted      the snapshot's scan_minted result, or None
+#   locked      {chain: units the previous chain holds locked from that source} (its token registry)
+#   changed     source chains whose endpoint is a new deployment (a new sequence space: the previous
+#               chain's sequences say nothing about it, and its floor is the operator's to give)
+# The rules, for every source chain the previous chain locked value from, had a floor for, or
+# minted from:
+#   1. it has a floor of at least 1;
+#   2. the floor is not below the previous chain's own;
+#   3. the floor is above the highest sequence the previous chain minted from it;
+#   4. a minted sequence is one the endpoint has emitted (else the snapshot read two different things);
+#   5. a floor below the endpoint's next sequence (locks the previous chain is said never to have
+#      minted) needs a complete scan, which rule 3 then holds it to. Without one the highest lock
+#      the previous chain can have minted is next sequence - 1, and the floor is held above that.
+def floor_refusals(floor, prev_floor, next_seq, minted, locked, changed=()):
+    floor = {str(c): int(v) for c, v in floor.items()}
+    prev_floor = {str(c): int(v) for c, v in (prev_floor or {}).items()}
+    next_seq = {str(c): int(v) for c, v in (next_seq or {}).items()}
+    locked = {str(c): int(v) for c, v in (locked or {}).items() if int(v) > 0}
+    high = {str(c): int(v) for c, v in ((minted or {}).get("highest") or {}).items()}
+    complete = bool((minted or {}).get("complete"))
+    out = []
+    for c in sorted(set(locked) | set(prev_floor) | set(high), key=int):
+        f = floor.get(c)
+        if f is None or f < 1:
+            why = (f"the previous chain holds {locked[c]} units locked from it" if c in locked
+                   else f"the previous chain minted lock {high[c]} from it" if c in high
+                   else f"the previous chain had a floor of {prev_floor[c]} for it")
+            out.append(f"source chain {c} has no replay floor, and {why}: every lock it minted would mint again")
+            continue
+        if c in changed:
+            continue
+        if c in prev_floor and f < prev_floor[c]:
+            out.append(f"source chain {c}: floor {f} is below the previous chain's own floor {prev_floor[c]}: it would re-open minted locks")
+        if c in high:
+            if c in next_seq and high[c] >= next_seq[c]:
+                out.append(f"source chain {c}: the previous chain minted lock {high[c]}, which the endpoint has not emitted (its next sequence is {next_seq[c]}): "
+                           f"the snapshot read the endpoint at another address, or before that lock; take it again")
+            if f <= high[c]:
+                out.append(f"source chain {c}: floor {f} is not above lock {high[c]}, the highest lock the previous chain minted from it: "
+                           f"that lock would mint a second time; the floor must be at least {high[c] + 1}")
+        if c in next_seq and f < next_seq[c] and not complete:
+            out.append(f"source chain {c}: floor {f} is below the endpoint's next sequence {next_seq[c]}, and the snapshot has no complete scan of what "
+                       f"the previous chain minted: without one, locks {f}..{next_seq[c] - 1} count as minted and the floor must be {next_seq[c]} "
+                       f"(take the snapshot from an unpruned node that renders bridge_attest sequences, or carry an unminted lock's custody at genesis)")
+    return out
+FLOOR_PY_END
+export FLOOR_PY
+
 # Before any note is sealed: every carry line against the derivations ($TMP, derive_wallet_addresses).
 py_addresses() {
   python3 - <<'PY'
@@ -1141,8 +1238,19 @@ for acc in sol_accounts("4"):
     cu, fe = struct.unpack_from("<QQ", acc, 1 + 32 + 2 + 8 * 4)
     custody[f"5:{mint}"] = {"custody": cu, "fees": fe, "mint": b58(acc[1:33])}
 snap["source"] = {"emitters": {c: E[f"EMITTER_{c}"] for c in "2345"}, "next_sequence": seq, "custody": custody}
+# monorepo #97: every lock chain 21 minted, per source chain, read last and up to the head at this
+# moment, so that a mint `tokens` above already counts is inside the walk. The cut holds each floor
+# above the highest one (FLOOR_PY).
+exec(E["FLOOR_PY"])
+snap["bridge_minted"] = scan_minted(rand, int(rand("rand_getHead")["height"]), snap["prune_floor"])
 json.dump(snap, open(os.path.join(E["SNAP"], "chain21-state.json"), "w"), indent=1)
 print(f"cut-chain22: snapshot of chain 21 at height {snap['status_height']} → {E['SNAP']}/chain21-state.json")
+bm = snap["bridge_minted"]
+if bm.get("unreadable"):
+    print(f"cut-chain22: ⚠ minted locks NOT read: {bm['unreadable']} — the cut will hold every floor to its endpoint's next sequence", file=sys.stderr)
+else:
+    print(f"cut-chain22: minted locks, heights {bm['from_height']}..{bm['to_height']} ({'complete' if bm['complete'] else 'PRUNED: a lower bound'}): "
+          f"highest per source chain {bm['highest']}, count {bm['count']}")
 print(f"cut-chain22: source next sequences {seq}; burn_sequence {snap['bridge']['burn_sequence']}; "
       f"zUSD supply {snap['tokens']['tokens'][0]['total_supply']}")
 for k, v in custody.items():
@@ -1712,6 +1820,26 @@ for c in "2345":
         need(int(v) == last + 1, f"chain {c}: the relayer's done/ says last minted {last}, the floor is {v} (last minted + 1 = {last + 1})")
     floor[c] = int(v)
 need(set(floor) == set("2345"), "a replay floor for every endpoint chain 21 trusts")
+# monorepo #97: the floors asserted against chain 21's own state (FLOOR_PY): what it minted (the
+# snapshot's scan), what its registry holds locked per source chain — every token, a dropped one
+# too — and its own floors. No override lifts a refusal here.
+exec(E["FLOOR_PY"])
+minted21 = snap.get("bridge_minted")
+locked21 = {}
+for t21 in snap["tokens"]["tokens"]:
+    for lb in (t21.get("authority") or {}).get("backings") or []:
+        locked21[str(lb["chain"])] = locked21.get(str(lb["chain"]), 0) + int(lb.get("locked", 0) or 0)
+floor_bad = floor_refusals(floor, floor21, snap["source"]["next_sequence"], minted21, locked21, changed)
+need(not floor_bad, "replay floor (monorepo #97): " + "; ".join(floor_bad))
+if not minted21 or minted21.get("unreadable"):
+    warnings.append("the snapshot has no scan of the locks chain 21 minted (" + ((minted21 or {}).get("unreadable") or "taken before this script read one")
+                    + ") — every floor is held to its endpoint's next sequence instead, the highest value that strands nothing")
+elif not minted21.get("complete"):
+    warnings.append(f"the scan of chain 21's minted locks starts at height {minted21.get('from_height')} (a pruned node): it is a lower bound, "
+                    f"so every floor is also held to its endpoint's next sequence")
+for c in "2345":
+    print(f"cut-chain22: floor, source chain {c}: {floor[c]} (endpoint next sequence {int(snap['source']['next_sequence'][c])}, chain 21's floor "
+          f"{floor21.get(c, 'none')}, highest lock chain 21 minted {((minted21 or {}).get('highest') or {}).get(c, 'none seen')}, locked {locked21.get(c, 0)})")
 want_floor = {c: int(v) for c, v in (x.split(":") for x in E["EXPECT_FLOORS"].split())}
 if floor != want_floor:
     warnings.append(f"min_inbound_sequence is {floor}, EXPECTED {want_floor} (EXPECT_FLOORS) — confirm every difference against the endpoints before launch")
@@ -3628,6 +3756,10 @@ d["supply"]["total_supply"] = str(2**66); json.dump(d, open(sys.argv[4], "w"))' 
   refuse "a floor above the next sequence"   "$S" 'pass' "would NEVER mint on chain 22" MIN_INBOUND_3=6
   refuse "an unminted BSC lock (next seq 6, explicit floor 5)" "$S" 'd["source"]["next_sequence"]["3"] = 6' "will mint on chain 22" MIN_INBOUND_3=5
   refuse "the relayer's done/ disagreeing"   "$S" 'pass' "the relayer's done/ says" RELAYER_DONE_DIR="$ST/done-bad"
+  # monorepo #97: the floors against what chain 21 minted (the snapshot's bridge_minted scan)
+  refuse "an auto floor at a lock chain 21 minted (the endpoint read stale)" "$S" 'd["bridge_minted"] = {"from_height": 1, "to_height": 9, "complete": True, "highest": {"3": 5}, "count": {"3": 1}}' "which the endpoint has not emitted"
+  refuse "a minted lock above the floor on a pruned scan (a lower bound still refuses)" "$S" 'd["bridge_minted"] = {"from_height": 500, "to_height": 900, "complete": False, "highest": {"5": 7}, "count": {"5": 1}}' "floor 7 is not above lock 7"
+  refuse "a second bridged token with value locked from a source chain that has no floor" "$S" 'd["tokens"]["tokens"].append({"symbol": "wX", "index": 2, "total_supply": "5", "authority": {"backings": [{"chain": 6, "token": "ab" * 32, "decimals": 8, "locked": "5"}]}})' "source chain 6 has no replay floor" ALLOW_DROPPED_TOKENS=1
   refuse "a stake that is not 1000 RAND"     "$S" 'd["validators"][3]["stake"] = "2000000000000"' "not a plain"
   refuse "a validator bonded on chain 21"    "$S" 'd["validators"].append(dict(d["validators"][0], address="new"))' "chain 21's register holds"
   refuse "unwithdrawn validator rewards"     "$S" 'd["validators"][0]["rewards"] = "1"' "REWARDS_DROPPED_OK=1 to drop"
@@ -3646,11 +3778,28 @@ d["supply"]["total_supply"] = str(2**66); json.dump(d, open(sys.argv[4], "w"))' 
      && grep -q 'EXPECTED' "$ST/log"; then ok "auto floors follow the endpoints' next sequences (2:5, 5:9), with the expected-floor warning"
   else bad "auto floors: $(tail -2 "$ST/log")"; fi
   python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["source"]["next_sequence"]["4"] = 4; k=[k for k in d["source"]["custody"] if k.startswith("4:")][0]; d["source"]["custody"][k]["custody"] += 5000000; json.dump(d, open(p,"w"))' "$S"
+  # monorepo #97: the flag alone no longer carries a floor below the endpoint's next sequence —
+  # the snapshot must hold a complete scan showing chain 21 minted nothing at or above the floor.
+  fresh
+  if MIN_INBOUND_4=3 ALLOW_UNMINTED_LOCKS=1 bash -c 'py_validators >/dev/null && py_splice' >"$ST/log" 2>&1; then bad "a floor below the next sequence with no scan of chain 21's mints — accepted"
+  elif grep -qF "no complete scan of what the previous chain minted" "$ST/log"; then ok "a floor below the endpoint's next sequence is refused without a complete scan of chain 21's mints (ALLOW_UNMINTED_LOCKS=1 alone)"
+  else bad "a floor below the next sequence, no scan — wrong refusal: $(tail -1 "$ST/log")"; fi
+  python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["bridge_minted"] = {"from_height": 187556, "to_height": 190000, "complete": False, "highest": {}, "count": {}}; json.dump(d, open(p,"w"))' "$S"
+  fresh
+  if MIN_INBOUND_4=3 ALLOW_UNMINTED_LOCKS=1 bash -c 'py_validators >/dev/null && py_splice' >"$ST/log" 2>&1; then bad "a floor below the next sequence on a pruned scan — accepted"
+  elif grep -qF "no complete scan of what the previous chain minted" "$ST/log"; then ok "…and with a pruned scan (a lower bound, not a proof)"
+  else bad "a floor below the next sequence, pruned scan — wrong refusal: $(tail -1 "$ST/log")"; fi
+  python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["bridge_minted"] = {"from_height": 1, "to_height": 190000, "complete": True, "highest": {"4": 3}, "count": {"4": 1}}; json.dump(d, open(p,"w"))' "$S"
+  fresh
+  if MIN_INBOUND_4=3 ALLOW_UNMINTED_LOCKS=1 bash -c 'py_validators >/dev/null && py_splice' >"$ST/log" 2>&1; then bad "a floor at a lock chain 21 minted — accepted"
+  elif grep -qF "floor 3 is not above lock 3, the highest lock the previous chain minted" "$ST/log"; then ok "…and with a complete scan that shows the lock at the floor WAS minted on chain 21 (it would mint twice)"
+  else bad "a floor at a minted lock — wrong refusal: $(tail -1 "$ST/log")"; fi
+  python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["bridge_minted"] = {"from_height": 1, "to_height": 190000, "complete": True, "highest": {"2": 2, "4": 2, "5": 8}, "count": {"2": 1, "4": 1, "5": 2}}; json.dump(d, open(p,"w"))' "$S"
   fresh
   if MIN_INBOUND_4=3 ALLOW_UNMINTED_LOCKS=1 bash -c 'py_validators >/dev/null && py_splice' >"$ST/log" 2>&1 \
      && python3 -c 'import json,os; assert json.load(open(os.environ["OUT"]))["bridge"]["min_inbound_sequence"]["4"] == 3' \
      && grep -q 'will mint on chain 22 (ALLOW_UNMINTED_LOCKS=1)' "$ST/log" && grep -q 'the unminted lock(s) on chain 4' "$ST/log"; then
-    ok "an explicit floor below an unminted user lock carries with ALLOW_UNMINTED_LOCKS=1 (custody above locked on that chain only), with warnings"
+    ok "an explicit floor below an unminted user lock carries with ALLOW_UNMINTED_LOCKS=1 and a complete scan (highest minted 2 < floor 3; custody above locked on that chain only), with warnings"
   else bad "ALLOW_UNMINTED_LOCKS path: $(tail -2 "$ST/log")"; fi
   mv "$S.keep" "$S"
   fresh
@@ -3659,6 +3808,64 @@ d["supply"]["total_supply"] = str(2**66); json.dump(d, open(sys.argv[4], "w"))' 
   else bad "RELAYER_DONE_DIR agreeing: $(tail -2 "$ST/log")"; fi
   fresh
   if MIN_INBOUND_2=3 MIN_INBOUND_FILE='' bash -c 'py_validators >/dev/null && py_splice' >"$ST/log" 2>&1; then ok "an explicit floor equal to the next sequence is accepted"; else bad "explicit floor 3: $(tail -1 "$ST/log")"; fi
+
+  # monorepo #97: FLOOR_PY on its own — the scan of a chain's minted locks and the floor rules,
+  # as the next cut script will call them (no fixture genesis, no network).
+  if python3 - >"$ST/log" 2>&1 <<'PY'
+import os
+exec(os.environ["FLOOR_PY"])
+def chain(blocks, render=True, page=3):
+    # blocks: {height: [(kind, emitter_chain, sequence, amount)]}; a fake node over them
+    calls = []
+    def rand(method, params):
+        calls.append(method)
+        if method == "rand_getBlocks":
+            lo, hi = params
+            return [{"height": h, "public_notes": [{"hash": "00"}] * len(blocks.get(h, []))} for h in range(lo, min(hi, lo + page - 1) + 1)]
+        assert method == "rand_getBlockByHeight" and params[0] in blocks, (method, params)
+        txs = []
+        for kind, c, seq, amount in blocks[params[0]]:
+            a = {"kind": kind, "amount": amount}
+            if render and kind == "bridge_attest":
+                a.update(emitter_chain=c, sequence=seq)
+            txs.append({"action": a})
+        return {"height": params[0], "transactions": txs}
+    return rand, calls
+blocks = {2: [("bridge_attest", 2, 3, "100")], 5: [("token_mint", None, None, "7"), ("bridge_attest", 2, 5, "1"), ("bridge_attest", 5, 7, "9")],
+          8: [("bridge_attest", 2, 4, "1")], 9: [("bridge_attest", 1, 44, None)]}   # 9: a guardian-set rotation (no deposit)
+rand, calls = chain(blocks)
+got = scan_minted(rand, 10, 0)
+assert got == {"from_height": 1, "to_height": 10, "complete": True, "highest": {"2": 5, "5": 7}, "count": {"2": 3, "5": 1}}, got
+assert calls.count("rand_getBlocks") == 4 and calls.count("rand_getBlockByHeight") == 4, calls   # pages of 3; only blocks with a public note are fetched
+got = scan_minted(chain(blocks)[0], 10, 6)                                    # a pruned node: from its floor, a lower bound
+assert got == {"from_height": 6, "to_height": 10, "complete": False, "highest": {"2": 4}, "count": {"2": 1}}, got
+got = scan_minted(chain(blocks, render=False)[0], 10, 0)                      # a node before the sequence was rendered
+assert got["complete"] is False and "does not render" in got["unreadable"], got
+assert scan_minted(lambda m, p: [], 10, 0)["complete"] is False              # a walk that cannot advance is not a clean scan
+assert scan_minted(chain({})[0], 0, 0) == {"from_height": 1, "to_height": 0, "complete": True, "highest": {}, "count": {}}
+
+full = lambda high: {"complete": True, "highest": high}
+P, N, L = {"2": 3, "3": 5, "4": 3, "5": 7}, {"2": 5, "3": 5, "4": 3, "5": 9}, {"2": 10, "5": 4}
+case = lambda floor, minted=None, prev=P, nxt=N, locked=L, changed=(): floor_refusals(floor, prev, nxt, minted, locked, changed)
+one = lambda r, phrase: len(r) == 1 and phrase in r[0] or (_ for _ in ()).throw(AssertionError((phrase, r)))
+assert case(N) == [] and case(N, full({"2": 4, "5": 8})) == []                # the derived value: each endpoint's next sequence
+one(case({**N, "2": 4}), "no complete scan")                                  # lower than that with no scan
+one(case({**N, "2": 4}, {"complete": False, "highest": {"2": 3}}), "no complete scan")   # …or a pruned one
+assert case({**N, "2": 4}, full({"2": 3})) == []                              # …accepted when a complete scan shows lock 4 unminted
+one(case({**N, "2": 4}, full({"2": 4})), "floor 4 is not above lock 4")       # …refused when it shows lock 4 minted
+one(case({**N, "5": 8}, {"complete": False, "highest": {"5": 8}})[:1], "floor 8 is not above lock 8")   # a pruned scan still refuses what it saw
+one(case({**N, "3": 4}, full({})), "below the previous chain's own floor 5")
+one(case({k: v for k, v in N.items() if k != "5"}), "source chain 5 has no replay floor, and the previous chain holds 4 units locked")
+one(case({**N, "5": 0}), "source chain 5 has no replay floor")
+one(case(N, locked={**L, "6": 1}), "source chain 6 has no replay floor, and the previous chain holds 1 units locked")
+one(case(N, full({"7": 2})), "source chain 7 has no replay floor, and the previous chain minted lock 2")
+one(case(N, full({"2": 5}))[:1], "which the endpoint has not emitted")
+assert case({**N, "2": 1}, changed=("2",)) == []                              # a redeployed endpoint: a new sequence space, the operator's floor
+one(case({k: v for k, v in N.items() if k != "2"}, changed=("2",)), "source chain 2 has no replay floor")   # …but never no floor
+assert floor_refusals({}, {}, {}, None, {}) == []                             # a chain that never bridged needs none
+PY
+  then ok "FLOOR_PY: the scan of a chain's minted locks (pages, rotations skipped, pruned = a lower bound, an old node = unreadable) and every floor rule"
+  else bad "FLOOR_PY: $(tail -3 "$ST/log")"; fi
 
   # check-limits against a fake chain-22 node serving the assembled file
   write_answers() {  # <genesis> <answers.json>
