@@ -14,6 +14,9 @@
 #     node's public listener". A method that is *served*, or refused in any other words, fails:
 #     the hop then ends at the operator listener (--rpc, 8545), where every proxied caller is
 #     loopback and the viewing-key methods answer — the state VK-2 is about;
+#     (rand_mint also has a gate of its own since monorepo #100 item 4: on the operator listener
+#     it refuses a request that is not from loopback or that a proxy relayed. Such a refusal is
+#     printed as "refused by its own gate" and still fails: the hop is the wrong one);
 #   - a batch (a top-level array) is refused.
 # With --behind-proxy a refusal in the proxy's words (-32601) passes too, and the record says
 # `gate: proxy` for it: that shows the proxy's list, not where the hop ends, so also run the check
@@ -38,6 +41,7 @@ if [ "$LOCAL" = 1 ] && [ -z "$URL" ]; then URL=http://127.0.0.1:8546; fi
 
 REFUSED_METHODS="rand_getPeers rand_mint rand_importViewingKey rand_getViewingNotes rand_removeViewingKey"
 NODE_WORDS="not served on this node's public listener"
+OWN_GATE_WORDS="answers direct loopback callers only"
 fails=()
 post() { curl -s -m 10 -X POST -H 'content-type: application/json' --data "$1" "$URL"; }
 
@@ -71,6 +75,9 @@ for m in $REFUSED_METHODS; do
       if [ "$PROXY" = 1 ]; then echo "$m: refused, gate: proxy"
       else echo "$m: refused, but not by the node's public listener"; fails+=("$m was refused in other words than the public listener's: the hop does not end at --public-rpc (or pass --behind-proxy)"); fi ;;
     "") echo "$m: no answer"; fails+=("$m got no answer") ;;
+    # monorepo #100 item 4: rand_mint's own gate refuses a relayed or non-loopback request on the
+    # operator listener. The faucet is shut for this caller, but the hop is still the wrong one.
+    *"$OWN_GATE_WORDS"*) echo "$m: refused by its own gate, on the operator listener"; fails+=("$m was refused by its own gate, not by the public listener: the hop ends at the operator listener") ;;
     *) echo "$m: SERVED OR NOT GATED"; fails+=("$m is not refused: the hop ends at the operator listener") ;;
   esac
 done
