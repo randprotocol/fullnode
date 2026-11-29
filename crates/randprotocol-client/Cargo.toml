@@ -34,10 +34,14 @@ clap = { workspace = true }
 # `rand address --qr`/`--qr-png` and `rand contacts show --qr` (spec 2026-09-26 §2.2).
 qrcode = { version = "0.14", default-features = false, features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+# `RAND_PROVE_PROFILE=1` (`stage_profile.rs`): Plonky3's own stage spans, timed.
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [features]
 default = []
-# `rand call --cuda` proves on an attached NVIDIA GPU. Needs a CUDA 13 toolkit at build time;
+# `rand call --cuda` / `rand perp prove --cuda` prove on an attached NVIDIA GPU. Needs a CUDA 13
+# toolkit at build time (and the PTX at run time: docs/perps-gpu-proving.md);
 # the backend crate is a git dependency of `randprotocol-zkvm` (no sibling checkout).
 cuda = ["randprotocol-zkvm/cuda"]
 # The same `--cuda` path with the kernels running on the host mock driver: no GPU, no toolkit.
@@ -50,6 +54,5 @@ tempfile = { workspace = true }
 # own binary, and nothing in this crate's library depends on the node.
 randprotocol-node = { path = "../randprotocol-node" }
 libp2p = { workspace = true }
-tracing-subscriber = { workspace = true }
 # `tests/wallet_flow.rs` runs a real prover service beside the node (the delegated-proving end to end).
 randprotocol-prover = { workspace = true, features = ["service"] }

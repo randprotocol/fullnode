@@ -2611,8 +2611,17 @@ impl Machine {
     /// batch STARK with `rand-zkvm-cuda`'s engines and hand back a `Proof` that this
     /// `Machine`'s own `verify` accepts.
     pub fn prove_with(&self, backend: Backend, program: &Program, inputs: &[u32], public: &[u32], tier: Option<Tier>) -> Result<(Proof, Execution), ProveError> {
+        self.prove_with_backend_options(backend, program, inputs, public, tier, ProveOptions::default())
+    }
+
+    /// [`Self::prove_with`] under explicit [`ProveOptions`] (fullnode: `rand perp prove --cuda`, whose
+    /// canonical state-proof shape declares the tier's full poseidon2 height). `Backend::Cpu` is
+    /// exactly [`Self::prove_with_options`]; the other backends build their traces with `opts` —
+    /// the same `build_traces_salted_with` call the CPU prover makes — so a proof declares the same
+    /// shape on every backend and verifies under the same key.
+    pub fn prove_with_backend_options(&self, backend: Backend, program: &Program, inputs: &[u32], public: &[u32], tier: Option<Tier>, opts: ProveOptions) -> Result<(Proof, Execution), ProveError> {
         match backend {
-            Backend::Cpu => self.prove(program, inputs, public, tier),
+            Backend::Cpu => self.prove_with_options(program, inputs, public, tier, opts),
             #[cfg(feature = "reference-backend")]
             Backend::Reference => {
                 // Fresh entropy for the proving config (hiding), deterministic for the key
@@ -2620,7 +2629,7 @@ impl Machine {
                 let cfg = reference_cfg::config(self.profile, SaltRng::fresh(), SaltRng::fresh());
                 let (mmcs_rng, pcs_rng) = key_rngs();
                 let key = reference_cfg::config(self.profile, mmcs_rng, pcs_rng);
-                self.prove_on(&cfg, &key, program, inputs, public, tier)
+                self.prove_on(&cfg, &key, program, inputs, public, tier, opts)
             }
             #[cfg(any(feature = "cuda", feature = "mock-cuda"))]
             Backend::Cuda => {
@@ -2628,7 +2637,7 @@ impl Machine {
                 let cfg = cuda_cfg::config(self.profile, gpu.clone(), SaltRng::fresh(), SaltRng::fresh());
                 let (mmcs_rng, pcs_rng) = key_rngs();
                 let key = cuda_cfg::config(self.profile, gpu, mmcs_rng, pcs_rng);
-                self.prove_on(&cfg, &key, program, inputs, public, tier)
+                self.prove_on(&cfg, &key, program, inputs, public, tier, opts)
             }
         }
     }
@@ -2649,7 +2658,8 @@ impl Machine {
     /// backend proof stops matching what the CPU verifier recomputes. Change one, change the
     /// other.
     #[cfg(any(feature = "reference-backend", feature = "cuda", feature = "mock-cuda"))]
-    fn prove_on<SC>(&self, cfg: &SC, key_cfg: &SC, program: &Program, inputs: &[u32], public: &[u32], tier: Option<Tier>) -> Result<(Proof, Execution), ProveError>
+    #[allow(clippy::too_many_arguments)]
+    fn prove_on<SC>(&self, cfg: &SC, key_cfg: &SC, program: &Program, inputs: &[u32], public: &[u32], tier: Option<Tier>, opts: ProveOptions) -> Result<(Proof, Execution), ProveError>
     where
         SC: StarkGenericConfig<Challenge = Challenge, Challenger = Challenger>,
         // Bounds copied from `p3_batch_stark::prove_batch`'s signature, plus the pin that
@@ -2683,7 +2693,7 @@ impl Machine {
                 Tier::for_workload(cycles, permutations).ok_or(ProveError::NoTier(cycles))?
             }
         };
-        let traces = build_traces_salted_with(program, inputs, public, salt, &exec, tier, ProveOptions::default())?;
+        let traces = build_traces_salted_with(program, inputs, public, salt, &exec, tier, opts)?;
         let shape = traces.shape(tier);
         let airs = shape.chips();
         // M4.2 (Task 6): `keccak_log_height` picks the chip set and `keccak` supplies the

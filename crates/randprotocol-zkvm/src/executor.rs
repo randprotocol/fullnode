@@ -3248,13 +3248,29 @@ pub fn prove_perp(
     segment: &[u32],
     tier: Option<u8>,
 ) -> Result<(Vec<u8>, [u32; 8], u8), String> {
+    prove_perp_on(profile, program, witness, segment, tier, Backend::Cpu)
+}
+
+/// [`prove_perp`] on `backend` (`rand perp prove --cuda`). The same traces under the same
+/// options on every backend — `Machine::prove_with_backend_options` — so a GPU proof declares the
+/// shape a CPU proof of the window declares (the canonical one at a pinned tier) and verifies
+/// under the same key; only the LDEs and the Merkle commits run elsewhere. No fallback: a backend
+/// that cannot start is an error.
+pub fn prove_perp_on(
+    profile: FriProfile,
+    program: &Program,
+    witness: &[u32],
+    segment: &[u32],
+    tier: Option<u8>,
+    backend: Backend,
+) -> Result<(Vec<u8>, [u32; 8], u8), String> {
     // Constraint set 11 (ZKVM-112): at a pinned tier the poseidon2 table is declared at the tier's
     // full `t + 2`, the canonical state-proof shape's (`is_perp_canonical`), so every window of a
     // canonical prover shares one verifier key whatever its permutation count. Left to the prover
     // (`tier` `None`), the smallest admitted height is declared, as for any call.
     let tier = tier.map(|t| Tier(t as usize));
     let opts = crate::machine::ProveOptions { poseidon2_log_height: tier.map(|t| t.max_poseidon2_log_height()), ..Default::default() };
-    let (proof, _) = Machine::new(profile).prove_with_options(program, witness, segment, tier, opts).map_err(|e| format!("{e:?}"))?;
+    let (proof, _) = Machine::new(profile).prove_with_backend_options(backend, program, witness, segment, tier, opts).map_err(|e| format!("{e:?}"))?;
     let outputs = std::array::from_fn(|i| proof.public_values[pv::OUT0 + i] as u32);
     Ok((proof.to_bytes(), outputs, proof.tier.0 as u8))
 }
