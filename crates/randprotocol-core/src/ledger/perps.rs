@@ -5597,7 +5597,7 @@ pub(crate) mod tests {
                             if to >= F {
                                 // The forked ledger wants the V2 image from F on; the plain one the V1.
                                 let a = apply(&mut fk, &tx);
-                                let b = app(&mut plain, |plain| proof_under(plain, &ENGINE, from, to, all_paid(&plain, to)));
+                                let b = app(&mut plain, |plain| proof_under(plain, &ENGINE, from, to, all_paid(plain, to)));
                                 assert_eq!(a.is_ok(), b.is_ok(), "height {h}");
                                 continue;
                             }
