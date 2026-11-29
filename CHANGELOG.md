@@ -19,6 +19,13 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
   windows can then be proved on several machines at once and submitted in order
   ([`docs/cli.md`](docs/cli.md)). A state proof binds no time or anchor, so one made ahead does
   not expire.
+- **Prover tooling: state proofs on a GPU** (`rand` only; no node or consensus change).
+  `rand perp prove --cuda` proves on the CUDA backend at the canonical shape, so the proof
+  verifies under the chain's pinned keys; `rand perp verify-proof <FILE> --job <JOB>` checks a
+  written proof as a node would and submits nothing; `RAND_PROVE_PROFILE=1` prints a per-stage
+  wall-time breakdown ([`docs/perps-gpu-proving.md`](docs/perps-gpu-proving.md)). Fixed: a
+  `-p randprotocol-client --features cuda` build refused every `--cuda` as built without CUDA
+  support (the feature did not reach `randprotocol-prover`).
 
 ## v0.8.9 — 2026-11-29 (chain 22, **fork at block 900 000**: the hardening fork; same genesis, rolled host by host before the height)
 
