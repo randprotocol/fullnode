@@ -12,7 +12,13 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
 
 ## Unreleased
 
-Nothing yet.
+- **Prover tooling: state proofs made ahead** (`rand` only; no node or consensus change).
+  `rand perp prove --out <FILE>` proves a window that starts past the chain's proved height and
+  writes the complete `PerpStateProof` transaction instead of submitting it; `rand perp
+  submit-proof <FILE>` sends it once the chain's proved height reaches the window. A backlog of
+  windows can then be proved on several machines at once and submitted in order
+  ([`docs/cli.md`](docs/cli.md)). A state proof binds no time or anchor, so one made ahead does
+  not expire.
 
 ## v0.8.9 — 2026-11-29 (chain 22, **fork at block 900 000**: the hardening fork; same genesis, rolled host by host before the height)
 
