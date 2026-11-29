@@ -411,8 +411,21 @@ for byte. From `F`:
    a plain `PerpDeposit` is refused `RefundableDepositRequired`. Before `h` (and on a chain without
    the fork) a refundable deposit is refused `RefundableDepositEarly`. It is recorded as
    `RefundableDeposit` (tag 7, `[7, account(8), amount_lo, amount_hi, request(8)]`, request = the
-   transaction hash), and held as a pending request beside the withdrawals: the two share the cap
-   of 8 (`TooManyWithdrawals`). The ledger's lifetime cap of 15 accounts is dropped from `h` (V2
+   transaction hash), and held as a pending request beside the withdrawals. **The pending rule**
+   (checked at validate and at apply, so the mempool, the proposer and every replica agree):
+   - all pending requests together — withdrawals and refunds — are at most `MAX_PERP_PAYOUTS` (8),
+     as before (`TooManyWithdrawals`);
+   - at most `MAX_PENDING_REFUNDS` (4) of them are refundable deposits (`TooManyRefunds`), so
+     withdrawals always have at least 4 slots, whatever deposits do;
+   - a trading key (its account) has at most one refundable deposit pending (`RefundPending`),
+     just as it has at most one withdrawal pending (`WithdrawalPending`); the two are independent,
+     so one account may hold one of each.
+
+   All three refusals are not permanent: they clear when a state proof covers the requests, and
+   the pool keeps the transaction until then (it is left out of each block it does not fit). A
+   refundable deposit pays the same fee floor as a plain deposit, the bundle base
+   (`gas::BUNDLE_BASE`, 1 000 000 units = 1 RAND), charged on the bundle that funds it like any
+   bundle; its refund is a payout note, which pays nothing more. The ledger's lifetime cap of 15 accounts is dropped from `h` (V2
    frees empty slots and refunds a deposit it cannot seat). A proof that lists the request pays the
    refund as a note, exactly like a withdrawal payout; a covered request it does not list was
    seated, and is settled with nothing paid.
@@ -440,10 +453,37 @@ heartbeat on move is recorded (never a root a prover must match), and the next r
 converge.
 
 **Provers must size windows by cycles.** On the V2 image 64 recorded blocks never fit tier 18 —
-not even 64 empty closes (2²⁰ cycles and more) — while every single recorded block does (the worst
-24-input block is 208 682 cycles of the 222 821 gate). A window holds about 7 empty closes, or one
+not even 64 empty closes (2²⁰ cycles and more) — while every single recorded block does. The
+governing figure is the worst single block under **V1 rules on the V2 image**, 221 349 cycles of
+the 222 821 gate (0.7 % under it): the windows between `F` and the upgrade block hold V1 blocks
+and are proved with the V2 image (point 3), whose V1 path costs more than its V2 path (the worst
+24-input V2 block, 208 682 cycles). Size a window that ends in `F..h` against the first figure. A window holds about 7 empty closes, or one
 or two full blocks (contract §10). `max_window_blocks` stays a ledger bound only; a prover picks
 its window by the cycles it measures, falling back to one block.
+
+**Operator pre-flight** (before picking `F`, and again just before it). The drain ends only when
+every V1 withdrawal request has been proved; a request that can never be proved stalls it for
+good (see the way out below). So before `F`:
+
+- `deploy/check-perps-v2-preflight.sh <rpc>` must pass. It is read-only (public `rand_getPerps`
+  and `rand_getPerpAccounts`) and exits non-zero unless perps is enabled and no pending withdrawal
+  request is older than `--max-age` blocks (default 100). It prints the head and proved heights,
+  the pending heights and withdrawals (each with its account, amount, height and age),
+  `collateral_held` and the fork fields.
+- What the engine owes is **not** on the node's RPC: the ledger holds no engine state, only the
+  collateral it has counted in and out. With `--api <perp-api>` the script also sums the accounts'
+  positive `equity` from durian's perp-api and fails if `collateral_held` is below it (a short pool:
+  V2 socialises the deficit at the upgrade; decide on it before `F`). Without `--api` it says the
+  check was not made. The insurance fund is not in the sum.
+- The live prover is keeping up (the proved height's lag is a window or two) and has both images.
+
+**If the drain stalls anyway.** If a V1 request cannot be proved (an engine fault on it, or a
+window that will not fit any tier), withdrawals stay paused and no upgrade is fixed; deposits,
+orders and the old image's proofs carry on. There is no switch in this build to end the drain
+by hand: the way out is a follow-up release that changes the drain rule from a second height
+(for example, fixing the upgrade at that height with the stuck requests still pending and handing
+them to the V2 engine as requests to answer), released, signed and rolled like any fork, flag day
+included. The pre-flight above is what keeps that from being needed.
 
 **Operator steps to activate on chain 22** (in order):
 
@@ -464,10 +504,13 @@ its window by the cycles it measures, falling back to one block.
    and that the next proof (V2) lands.
 
 Tests that pin it: `ledger::perps::tests::engine_v2::*` (the table, the entry, the walk below `F`,
-the drain and the upgrade, the input slot, refundable deposits and refunds, the account cap, the
+the drain and the upgrade, the input slot, refundable deposits and refunds, the pending rule
+(`one_key_holds_at_most_one_pending_refund`,
+`four_refunds_leave_four_slots_to_withdrawals_and_eight_refuse_everything`), the deposit's fee
+floor, the bound on a proof that pays past the pool, the account cap, the
 image by window end, the heartbeat and its rate limit, the breaker, restart in the drain and
 after the upgrade), `consensus::tests::four_validators_cross_the_engine_v2_fork_and_agree_on_every_state_root`,
-the node's `storage` restart test, the mempool test across the upgrade, the RPC contract test,
+the node's `storage` restart test, the mempool tests across the upgrade and past the refund caps, the RPC contract test,
 `randprotocol-zkvm`'s contract vector (`perps_vectors.rs`) and the shape-only key test (`perp_vk.rs`).
 
 ### The supply audit

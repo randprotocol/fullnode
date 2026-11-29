@@ -4525,7 +4525,9 @@ fn engine_v2_candidates(keys: &[Keypair], tip: &crate::ledger::Ledger) -> Vec<Tr
     let plain = deposit(TxAction::PerpDeposit { trading_key: trader.public_key().clone() }, 60_000 + 10 * n);
     let refundable = deposit(
         TxAction::PerpDepositRefundable {
-            trading_key: trader.public_key().clone(),
+            // A fresh key each block: a key holds at most one pending refund (H1), and nothing
+            // here proves a window.
+            trading_key: Keypair::from_seed([100 + n as u8; 32]).unwrap().public_key().clone(),
             recipient: recipient.clone(),
             r: [1_000 + n; 8],
             time: tip.height() as u32,

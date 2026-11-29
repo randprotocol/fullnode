@@ -32,6 +32,12 @@ pub const PERP_VERSION: u32 = 1;
 /// The most payout notes one state proof may create: [`super::MAX_LEAVES_PER_TX`] (8), since a
 /// `PerpStateProof` carries no bundle whose commitments would share that budget.
 pub const MAX_PERP_PAYOUTS: usize = 8;
+
+/// Engine v2 fork: of the [`MAX_PERP_PAYOUTS`] pending requests, at most this many may be
+/// refundable deposits, so withdrawals always keep `MAX_PERP_PAYOUTS - MAX_PENDING_REFUNDS` (4) of
+/// the window's payout slots: deposits cannot crowd them out (with at most one pending refund per
+/// account, [`check_refund_room`]).
+pub const MAX_PENDING_REFUNDS: usize = 4;
 /// A validator's oracle price older than this many blocks no longer counts towards the median.
 pub const ORACLE_STALE_BLOCKS: u64 = 30;
 /// The most words [`perp_digest`] absorbs per sponge call: with the domain word and the eight
@@ -1670,6 +1676,22 @@ fn check_withdrawal_room(p: &Perps) -> Result<(), PerpError> {
     Ok(())
 }
 
+/// Engine v2 fork: whether `account` may make another refundable deposit — fewer than
+/// [`MAX_PENDING_REFUNDS`] refunds are pending (`TooManyRefunds`), and none of them is the
+/// account's (`RefundPending`) — on top of the shared cap ([`check_withdrawal_room`]). Like
+/// [`check_no_pending_withdrawal`], this keeps one key from holding every slot: a key's own
+/// deposits cannot fill the window, and withdrawals keep 4 of the 8 slots whatever deposits do.
+fn check_refund_room(p: &Perps, account: &AccountId) -> Result<(), PerpError> {
+    let Some(v2) = p.v2.as_ref() else { return Ok(()) };
+    if v2.refunds.len() >= MAX_PENDING_REFUNDS {
+        return Err(PerpError::TooManyRefunds);
+    }
+    if v2.refunds.values().any(|w| w.account == *account) {
+        return Err(PerpError::RefundPending);
+    }
+    Ok(())
+}
+
 /// Whether `account` may ask for another withdrawal: it has none pending. With the global cap of
 /// [`MAX_PERP_PAYOUTS`] this keeps one account from holding every slot.
 fn check_no_pending_withdrawal(p: &Perps, account: &AccountId) -> Result<(), PerpError> {
@@ -1923,8 +1945,10 @@ fn check<'a>(ledger: &'a Ledger, tx: &Transaction, action: &PerpAction<'a>) -> R
                 None => check_new_account(p, &id)?,
             }
             // A refund is a payout like a withdrawal's: a slot among the window's
-            // `MAX_PERP_PAYOUTS`, and the same note rules (contract §4).
+            // `MAX_PERP_PAYOUTS`, and the same note rules (contract §4) — at most 4 of the 8, and
+            // one per account.
             check_withdrawal_room(p)?;
+            check_refund_room(p, &id)?;
             ledger.check_note_envelope(envelope)?;
             super::tokens::check_recipient(recipient)?;
             ledger.check_time(time)?;
@@ -2383,6 +2407,7 @@ pub(super) fn apply(
                 return Err(PerpError::NonceUsed.into());
             }
             check_withdrawal_room(p)?;
+            check_refund_room(p, &id)?;
             check_opening(p, recipient, r)?;
             let rand_in = match p.config.collateral_asset {
                 0 => p.rand_in.checked_add(amount).ok_or(PerpError::Overflow)?,
@@ -2797,6 +2822,13 @@ pub enum PerpError {
     /// is taken (the drain). Clears at the upgrade — never permanent.
     #[error("withdrawals are paused until the exchange's engine upgrade is recorded (the last V1 withdrawal requests are being proved); try again in a few blocks")]
     UpgradePending,
+    /// Engine v2 fork: [`MAX_PENDING_REFUNDS`] refundable deposits already wait on a proof (the
+    /// rest of the 8 slots are kept for withdrawals). Clears with the next proof.
+    #[error("{MAX_PENDING_REFUNDS} refundable deposits are already waiting on a proof; deposits take at most that many of the {MAX_PERP_PAYOUTS} payout slots, the rest are kept for withdrawals")]
+    TooManyRefunds,
+    /// Engine v2 fork: this account already has a refundable deposit waiting on a proof.
+    #[error("this account already has a deposit waiting on a proof; one at a time (it settles with the next state proof)")]
+    RefundPending,
     /// Engine v2 fork: from the upgrade on a deposit must be `PerpDepositRefundable`.
     #[error("the exchange runs engine v2: a deposit must carry its refund note (PerpDepositRefundable); update the wallet")]
     RefundableDepositRequired,
@@ -5745,17 +5777,17 @@ pub(crate) mod tests {
             let p = l.perps().unwrap();
             assert_eq!(p.refunds().count(), 1);
             assert!(p.pending_request(&request(&tx)).is_some());
-            // Sixteen accounts: past V1's lifetime cap of 15. The pending cap of 8 refuses the 9th.
+            // The refund cap of 4 (of the 8 payout slots) refuses the 5th.
             let mut pending = 1;
             for i in 1..20u8 {
                 l.set_height(3 + u64::from(i));
                 let t = refundable(&l, &kp(50 + i), 100 * u32::from(i), 5, 100 + u32::from(i));
                 let r = apply(&mut l, &t);
-                if pending < MAX_PERP_PAYOUTS {
+                if pending < MAX_PENDING_REFUNDS {
                     r.unwrap();
                     pending += 1;
                 } else {
-                    assert_eq!(r, Err(pe(PerpError::TooManyWithdrawals)));
+                    assert_eq!(r, Err(pe(PerpError::TooManyRefunds)));
                 }
                 close(&mut l, 3 + u64::from(i));
             }
@@ -5780,12 +5812,138 @@ pub(crate) mod tests {
             // Sixteen accounts can now exist (the cap applies only before the upgrade).
             for i in 30..47u8 {
                 l.set_height(u64::from(i));
-                if l.perps().unwrap().pending_requests() >= MAX_PERP_PAYOUTS {
+                if l.perps().unwrap().refunds().count() >= MAX_PENDING_REFUNDS {
                     break;
                 }
                 app(&mut l, |l| refundable(l, &kp(i + 100), 2000 + 10 * u32::from(i), 5, 500 + u32::from(i))).unwrap();
                 close(&mut l, u64::from(i));
             }
+        }
+
+        /// A ledger past its upgrade (fork at 2, upgrade block 3, tip 3) with `n` accounts opened
+        /// by plain deposits before it, keys `60..60 + n`.
+        fn upgraded_with(n: u8) -> Ledger {
+            let mut l = forked(2);
+            for i in 0..n {
+                dep(&mut l, &kp(60 + i), 1_000 + 10 * u32::from(i), RAND).unwrap();
+            }
+            close(&mut l, 1);
+            close(&mut l, 2);
+            l.set_height(3);
+            assert!(l.perps().unwrap().upgraded());
+            l
+        }
+
+        /// H1 (a): one key holds at most one pending refundable deposit — a second is refused
+        /// `RefundPending` (not permanent) and taken once a proof settles the first.
+        #[test]
+        fn one_key_holds_at_most_one_pending_refund() {
+            let mut l = upgraded_with(0);
+            let k = kp(50);
+            app(&mut l, |l| refundable(l, &k, 10, RAND, 1)).unwrap();
+            let second = refundable(&l, &k, 20, RAND, 2);
+            assert_eq!(refusal(&l, &second), pe(PerpError::RefundPending));
+            assert_eq!(still_applies(&l, &second), Err(pe(PerpError::RefundPending)));
+            assert_eq!(apply(&mut l, &second), Err(pe(PerpError::RefundPending)), "the apply step refuses it too");
+            // Another key is not held to it.
+            app(&mut l, |l| refundable(l, &kp(51), 30, RAND, 3)).unwrap();
+            close(&mut l, 3);
+            // A proof settles the first (seated: not listed), and the key may deposit again.
+            l.set_height(4);
+            app(&mut l, |l| proof_under(l, &ENGINE_V2_HC, 0, 3, vec![])).unwrap();
+            assert_eq!(l.perps().unwrap().refunds().count(), 0);
+            app(&mut l, |l| refundable(l, &k, 40, RAND, 4)).unwrap();
+        }
+
+        /// H1 (b): of the 8 pending slots at most 4 are refunds. With 4 refunds pending a 5th
+        /// (another key) is refused `TooManyRefunds` while withdrawals still take the other 4;
+        /// with 8 pending in any mix every request is refused `TooManyWithdrawals`.
+        #[test]
+        fn four_refunds_leave_four_slots_to_withdrawals_and_eight_refuse_everything() {
+            let mut l = upgraded_with(6);
+            for i in 0..4u8 {
+                app(&mut l, |l| refundable(l, &kp(50 + i), 100 + 10 * u32::from(i), 5, 1 + u32::from(i))).unwrap();
+            }
+            let fifth = refundable(&l, &kp(54), 200, 5, 9);
+            assert_eq!(refusal(&l, &fifth), pe(PerpError::TooManyRefunds));
+            assert_eq!(still_applies(&l, &fifth), Err(pe(PerpError::TooManyRefunds)));
+            // The withdrawals keep their four.
+            for i in 0..4u8 {
+                let k = kp(60 + i);
+                let w = bare(signed(CHAIN, &k, withdraw(&k, 1 + u64::from(i), 1, 3)));
+                assert_eq!(l.validate(&w, &StubExecutor), Ok(()), "withdrawal {i} with 4 refunds pending");
+                apply(&mut l, &w).unwrap();
+            }
+            assert_eq!(l.perps().unwrap().pending_requests(), MAX_PERP_PAYOUTS);
+            // Eight pending: a withdrawal and a refund are both refused on the shared cap.
+            let k = kp(64);
+            assert_eq!(refusal(&l, &bare(signed(CHAIN, &k, withdraw(&k, 20, 1, 3)))), pe(PerpError::TooManyWithdrawals));
+            assert_eq!(refusal(&l, &fifth), pe(PerpError::TooManyWithdrawals));
+            // The other mix: 2 refunds and 6 withdrawals is full too.
+            let mut m = upgraded_with(6);
+            for i in 0..2u8 {
+                app(&mut m, |m| refundable(m, &kp(50 + i), 100 + 10 * u32::from(i), 5, 1 + u32::from(i))).unwrap();
+            }
+            for i in 0..6u8 {
+                let k = kp(60 + i);
+                apply(&mut m, &bare(signed(CHAIN, &k, withdraw(&k, 1 + u64::from(i), 1, 3)))).unwrap();
+            }
+            assert_eq!(refusal(&m, &refundable(&m, &kp(52), 300, 5, 7)), pe(PerpError::TooManyWithdrawals));
+            // Below the cap of 4 refunds a withdrawal-only queue of 8 is unchanged from V1:
+            // refunds never shrink what withdrawals had.
+            let mut w8 = upgraded_with(8);
+            for i in 0..8u8 {
+                let k = kp(60 + i);
+                apply(&mut w8, &bare(signed(CHAIN, &k, withdraw(&k, 1 + u64::from(i), 1, 3)))).unwrap();
+            }
+            assert_eq!(refusal(&w8, &refundable(&w8, &kp(50), 400, 5, 8)), pe(PerpError::TooManyWithdrawals));
+        }
+
+        /// H1 (c): a refundable deposit pays the plain deposit's floor (the bundle base): not
+        /// cheaper, and its refund is a payout note like a withdrawal's, which pays nothing.
+        #[test]
+        fn a_refundable_deposit_pays_the_plain_deposit_floor() {
+            let plain = gas::fee_floor(&Action::PerpDeposit { trading_key: kp(50).public_key().clone() });
+            let l = upgraded_with(0);
+            let t = refundable(&l, &kp(50), 10, RAND, 1);
+            assert_eq!(gas::fee_floor(&t.action), plain);
+            assert_eq!(plain, gas::BUNDLE_BASE);
+            assert_eq!(t.fee(), plain);
+            // One unit short is refused like any underpaying bundle.
+            let a = t.action.clone();
+            let short = StubExecutor::bound(Transaction::shielded(CHAIN, bundle(&l, 30, plain - 1, (RAND, 0, 0)), a));
+            assert!(l.validate(&short, &StubExecutor).is_err());
+        }
+
+        /// The deficit case (contract §3): an `Upgrade` whose pool is short of the engine's
+        /// claims is the engine's to socialise — the ledger cannot observe the claims (it holds
+        /// no engine state) and records `pool = collateral_held` either way. What the node pins is
+        /// the bound around it: under `bound_payouts` a V2 proof paying more than the chain holds
+        /// is refused `PayoutExceedsCollateral`, so no deficit can leave the chain as notes.
+        #[test]
+        fn after_the_upgrade_a_proof_paying_past_the_pool_is_refused() {
+            let mut l = forked(2);
+            l.set_perps(Some(Perps::from_config(&PerpsConfig { bound_payouts: true, ..sample_config() })));
+            let k = kp(60);
+            dep(&mut l, &k, 10, RAND).unwrap();
+            close(&mut l, 1);
+            close(&mut l, 2);
+            l.set_height(3);
+            let w = bare(signed(CHAIN, &k, withdraw(&k, 1, 2 * RAND, 3)));
+            apply(&mut l, &w).unwrap();
+            close(&mut l, 3);
+            let (_, words) = l.take_perp_block_words().unwrap();
+            assert_eq!(&words[..3], &[6, RAND as u32, 0], "the pool is collateral_held, whatever the engine owes");
+            l.set_height(4);
+            let request = request(&w);
+            let over = proof_under(&l, &ENGINE_V2_HC, 0, 3, vec![PerpPayout { request, amount: 2 * RAND }]);
+            assert_eq!(
+                refusal(&l, &over),
+                pe(PerpError::PayoutExceedsCollateral { want: 2 * RAND as u128, have: RAND as u128 })
+            );
+            // The engine's answer to a short pool is to pay 0 (the request still settles).
+            app(&mut l, |l| proof_under(l, &ENGINE_V2_HC, 0, 3, vec![PerpPayout { request, amount: 0 }])).unwrap();
+            assert!(l.audit().invariant_holds());
         }
 
         /// Before the upgrade the 15-account cap holds; from it, it does not.

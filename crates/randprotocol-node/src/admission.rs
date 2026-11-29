@@ -402,7 +402,10 @@ pub fn is_permanent(e: &TxError) -> bool {
             // on one side of it, a state this node may be a block behind.
             | P::UpgradePending
             | P::RefundableDepositRequired
-            | P::RefundableDepositEarly => false,
+            | P::RefundableDepositEarly
+            // Engine v2 fork: the refund caps clear with the next proof.
+            | P::TooManyRefunds
+            | P::RefundPending => false,
         };
     }
     // The Dilithium2 co-signature's verdicts (bridge hardening B3). Every other bridge verdict
@@ -1586,6 +1589,8 @@ mod tests {
             P::UpgradePending,
             P::RefundableDepositRequired,
             P::RefundableDepositEarly,
+            P::TooManyRefunds,
+            P::RefundPending,
         ] {
             assert!(!is_permanent(&TxError::Perps(e.clone())), "{e} moves with the chain");
         }

@@ -6166,6 +6166,19 @@ pub(crate) mod fixtures {
         Transaction { chain_id, bundle: None, action }
     }
 
+    /// Engine v2 fork: a `PerpDepositRefundable` of `amount` RAND units for `k`'s account, its
+    /// refund to [`recipient`] with blinding `[r; 8]` at the ledger's height.
+    pub(crate) fn perp_refundable_tx(ledger: &Ledger, k: &Keypair, seed: u32, amount: u64, r: u32) -> Transaction {
+        let action = Action::PerpDepositRefundable {
+            trading_key: k.public_key().clone(),
+            recipient: recipient(),
+            r: [r; 8],
+            time: ledger.height() as u32,
+            envelope: env(0x56),
+        };
+        StubExecutor::bound(Transaction::shielded(ledger.chain_id(), v3_bundle(ledger, seed, RPL2_FEE, (amount, 0, 0)), action))
+    }
+
     /// A withdrawal request of `amount` from `k`'s account to [`recipient`], at `time`.
     pub(crate) fn perp_withdraw_tx(chain_id: u64, k: &Keypair, nonce: u64, amount: u64, time: u32) -> Transaction {
         let account = randprotocol_core::ledger::perps::account_id(k.public_key());
@@ -9966,17 +9979,7 @@ mod tests {
         assert_eq!(reloaded, ledger);
 
         // Block 3, the upgrade block: a refundable deposit, recorded after the Upgrade.
-        let recipient = randprotocol_core::notes::ShieldedAddress { pk: [4; 8], kem_ek: vec![6; randprotocol_core::notes::KEM_EK_BYTES] };
-        let refundable = {
-            let action = Action::PerpDepositRefundable {
-                trading_key: key(10).public_key().clone(),
-                recipient,
-                r: [77; 8],
-                time: 2,
-                envelope: env(0x56),
-            };
-            StubExecutor::bound(Transaction::shielded(7, v3_bundle(&ledger, 400, RPL2_FEE, (5_000, 0, 0)), action))
-        };
+        let refundable = perp_refundable_tx(&ledger, &key(10), 400, 5_000, 77);
         let b3 = make_perps_block(&b2, &mut ledger, vec![refundable], &key(1));
         assert_eq!(b3.perp_words.as_ref().map(|(_, w)| w[0]), Some(6), "the Upgrade first");
         s.commit(std::slice::from_ref(&b3), &ledger, &[], &StubExecutor).unwrap();

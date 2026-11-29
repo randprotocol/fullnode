@@ -4740,6 +4740,63 @@ mod tests {
         trial.apply_tx(&w, &key(1).address(), &StubExecutor).expect("the upgrade block takes it");
     }
 
+    /// Engine v2 fork, H1: two refundable deposits by one key are both good at the tip and both
+    /// pooled; the proposer's trial apply takes the first and refuses the second
+    /// (`RefundPending`), and the prune at the tip that made it stale drops it. Past the cap of 4
+    /// pending refunds a fifth key's deposit is refused the same way and left out.
+    #[test]
+    fn refundable_deposits_past_the_refund_caps_are_left_out_of_the_block() {
+        use fixtures::{key, make_perps_block, perp_refundable_tx};
+        use randprotocol_core::ledger::perps::{self, PerpError};
+        let mut gs = fixtures::perps_genesis(7);
+        gs.ledger.set_perps_engine_v2(Some(perps::EngineV2Fork {
+            fork_height: 1,
+            hc: perps::ENGINE_V2_HC,
+            program_log_height: 14,
+            heartbeat_move_bps: 62,
+            heartbeat_min_heights: 10,
+        }));
+        let mut l = gs.ledger.clone();
+        let b1 = make_perps_block(&gs.block, &mut l, vec![], &key(1));
+        assert_eq!(l.perps().unwrap().upgraded_height(), Some(2));
+        let trader = key(50);
+        let one = perp_refundable_tx(&l, &trader, 300, 5_000_000, 31);
+        let two = perp_refundable_tx(&l, &trader, 310, 5_000_000, 32);
+        let others: Vec<Transaction> =
+            (0..4u8).map(|i| perp_refundable_tx(&l, &key(51 + i), 400 + 10 * u32::from(i), 5_000_000, 40 + u32::from(i))).collect();
+        let mut m = Mempool::new(100);
+        for tx in std::iter::once(&one).chain(std::iter::once(&two)).chain(&others) {
+            m.insert(tx.clone(), &l, &StubExecutor).unwrap();
+        }
+        let mut building = l.clone();
+        building.set_height(2);
+        let (mut mined, mut refused) = (Vec::new(), Vec::new());
+        for tx in m.block_candidates(&l) {
+            let mut trial = building.clone();
+            match trial.apply_tx(&tx, &key(1).address(), &StubExecutor) {
+                Ok(_) => {
+                    building = trial;
+                    mined.push(tx);
+                }
+                Err(e) => refused.push((tx.hash(), e)),
+            }
+        }
+        // Four refunds fit: one of the trader's two, and three of the four other keys (in some
+        // order); the other trader deposit is `RefundPending`, the fourth other key's `TooManyRefunds`.
+        assert_eq!(mined.len(), perps::MAX_PENDING_REFUNDS);
+        assert_eq!(mined.iter().filter(|t| t.hash() == one.hash() || t.hash() == two.hash()).count(), 1, "one per key");
+        assert_eq!(refused.len(), 2);
+        for (h, e) in &refused {
+            let want = if *h == one.hash() || *h == two.hash() { PerpError::RefundPending } else { PerpError::TooManyRefunds };
+            assert_eq!(*e, TxError::Perps(want));
+            assert!(!crate::admission::is_permanent(e));
+        }
+        let _ = make_perps_block(&b1, &mut l, mined.clone(), &key(1));
+        m.remove(&mined.iter().map(|t| t.hash()).collect::<Vec<_>>());
+        m.prune(&l);
+        assert!(m.is_empty(), "the refused deposits are stale at the new tip and leave the pool");
+    }
+
     /// A trader's signed order at `nonce` (fee 0, bundle-less), for the RPL-3 pool tests.
     fn perp_order_tx(k: &randprotocol_core::Keypair, nonce: u64) -> Transaction {
         use randprotocol_core::ledger::perps::{account_id, PerpOrderBody};

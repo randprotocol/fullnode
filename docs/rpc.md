@@ -678,13 +678,17 @@ there, five more fields follow (every other chain's answer is unchanged):
 `engine_v2.hc` is the V2 image's commitment: a state proof whose `to_height` is at or above
 `fork_height` is verified against it (and `program_log_height` is its pinned program height);
 below it, against `engine_hc`. `upgraded_height` is the block that records the `Upgrade` input,
-`null` until the ledger fixes it (it is fixed at the close of the block before); from it on a
+`null` until the ledger fixes it. It is reported from the close of the block before the upgrade
+block: once block `h − 1` is closed, the head answers `upgraded_height: h` although `h` is not yet
+a block (its first input will be the `Upgrade`). From `h` on a
 deposit must be `PerpDepositRefundable` (tag 48) and a plain `PerpDeposit` is refused.
 `withdrawals_paused` is `true` while the next block is in the drain (at or past `fork_height`,
 no upgrade yet), when withdrawal requests are refused `UpgradePending`. `marks` is the engine's
 applied mark per market as the ledger mirrors it (the median before the upgrade, the circuit
 breaker's mark after it; `"0"` / `false` before the fork height), a decimal string. `pending_refunds` is the count of refundable deposits no
-state proof has covered yet; together with `pending_withdrawals` they share the cap of 8.
+state proof has covered yet; together with `pending_withdrawals` they share the cap of 8, of which
+refunds take at most 4, and an account has at most one refund pending (`docs/perps.md`, the
+pending rule).
 
 ### `rand_getPerpAccount`
 Params: `[account]`, the id as 64 hex (with or without `0x`). Result, one trading account:

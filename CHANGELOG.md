@@ -24,7 +24,10 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
   action tag 48; `rand_getPerps` gains `engine_v2`, `upgraded_height`, `withdrawals_paused`,
   `marks`, `pending_refunds` (only on a chain with the fork); stored perps row trailer
   `rand-perps-ext-4` (written only from the height on); genesis `perps.engine_v2` (optional).
-  `rand perp deposit` builds the refundable form once the chain reports the upgrade.
+  `rand perp deposit` builds the refundable form once the chain reports the upgrade. Pending
+  requests stay capped at 8; of them at most 4 are refundable deposits (`TooManyRefunds`) and an
+  account has at most one pending (`RefundPending`). A refundable deposit pays the plain
+  deposit's floor, the bundle base. New read-only `deploy/check-perps-v2-preflight.sh <rpc>`.
 
 ## v0.8.9 — 2026-11-29 (chain 22, **fork at block 900 000**: the hardening fork; same genesis, rolled host by host before the height)
 
