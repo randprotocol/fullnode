@@ -245,6 +245,7 @@ async fn serve_genesis_seeded_with(
         viewing: Arc::new(RwLock::new(randprotocol_node::viewing::Registry::default())),
         admission: randprotocol_node::admission::AdmissionBudget::new(randprotocol_node::admission::AdmissionBudget::DEFAULT_MAX),
         scan_leaves: true,
+        perps_engine_v2: gs.ledger.perps_engine_v2().copied(),
     };
     let ws_conns = state.ws_conns.clone();
     let status = state.status.clone();

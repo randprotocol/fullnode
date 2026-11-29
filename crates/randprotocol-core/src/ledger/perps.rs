@@ -128,6 +128,229 @@ pub fn account_id(trading_key: &PublicKey) -> AccountId {
     word8_from_bytes(Address::from_public_key(trading_key).as_bytes()).expect("an address is 32 bytes")
 }
 
+// ── The perps engine v2 fork (monorepo #103, #104, #105, #107, #110) ───────────────────────────
+//
+// durian.market's `docs/perp-engine-v2-node-interface.md` is the contract. One activation height
+// `F` for everything below; under it, and on every chain without an entry, nothing here is read
+// and the state root, the persisted row and every rule are v0.8.9's byte for byte.
+
+/// The engine V2 image's program commitment (durian.market `artifacts/perp-engine-v2.image.bin`,
+/// sha256 `eec3fb1a…9a54`): `b993c960369e99b5b2529818ce96dda99bdf2f4881100f158e857e179973950d` in
+/// the chain's spelling (`word8_to_hex`). A test pins the two.
+pub const ENGINE_V2_HC: Word8 =
+    [0x60c993b9, 0xb5999e36, 0x189852b2, 0xa9dd96ce, 0x482fdf9b, 0x150f1081, 0x177e858e, 0x0d957399];
+/// The V2 image's program-table height: 14, the live image's, so its proofs are of the shapes
+/// chain 22 already pins keys for (the keys are shape-only: `docs/perps.md`, "Engine v2 fork").
+pub const ENGINE_V2_PROGRAM_LOG_HEIGHT: u8 = 14;
+/// The heartbeat-on-move threshold the contract suggests (§5): half the smallest market's
+/// breaker step — BTC-PERP's maintenance rate is 250 bps, its step 125 bps a close, so 62.
+pub const ENGINE_V2_HEARTBEAT_MOVE_BPS: u32 = 62;
+/// The fewest heights between two heartbeat-on-move closes (§5's suggestion).
+pub const ENGINE_V2_HEARTBEAT_MIN_HEIGHTS: u64 = 10;
+
+/// Chain 22's engine-v2 fork height. **`None`: listed, not scheduled** — the fork is off on
+/// chain 22 until a release sets the height here (the one place it is set; the table below reads
+/// it). Every validator must run a build with the same height before the chain reaches it.
+pub const CHAIN_22_ENGINE_V2_HEIGHT: Option<u64> = None;
+
+/// The engine-v2 fork, by genesis hash (hex): `(chain id, genesis hash, height)` — the shape of
+/// `staking::HARDENING_ACTIVATIONS`. The rest of the entry is this build's constants
+/// ([`ENGINE_V2_HC`], [`ENGINE_V2_PROGRAM_LOG_HEIGHT`], [`ENGINE_V2_HEARTBEAT_MOVE_BPS`],
+/// [`ENGINE_V2_HEARTBEAT_MIN_HEIGHTS`]). Not consensus state: outside the state root and the
+/// ledger's equality, set by `Genesis::build` from the genesis hash and restored by the node's
+/// `reload_ledger` on every restart — but a consensus rule, so every validator must run a build
+/// with the same row before the height arrives. A chain cut with the fork from its genesis (a
+/// devnet) names it in its `perps.engine_v2` section instead ([`PerpsConfig::engine_v2`]); a row
+/// here wins over the section.
+pub const ENGINE_V2_ACTIVATIONS: [(u64, &str, Option<u64>); 1] =
+    [(22, "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0", CHAIN_22_ENGINE_V2_HEIGHT)];
+
+/// The engine-v2 fork entry of the chain whose genesis hash is `genesis_hex`, if it has a row and
+/// the row's height is set ([`ENGINE_V2_ACTIVATIONS`]).
+pub fn engine_v2_activation(genesis_hex: &str) -> Option<EngineV2Fork> {
+    ENGINE_V2_ACTIVATIONS
+        .iter()
+        .find(|(_, h, _)| *h == genesis_hex)
+        .and_then(|(_, _, height)| *height)
+        .map(EngineV2Fork::this_builds)
+}
+
+/// The engine-v2 fork entry (contract §9): the height `F` everything activates at, the V2 image's
+/// pin and the heartbeat-on-move parameters (§5).
+///
+/// From `F` on: a state proof whose window ends at or after `F` is verified against `hc` and
+/// `program_log_height` (earlier ones against the genesis `engine_hc`); withdrawal requests are
+/// refused until the ledger records the `Upgrade` input — as the first input of the first block
+/// whose start finds no withdrawal request pending, with `pool` = the collateral the chain holds
+/// for the exchange — and from that block on every deposit is a `RefundableDeposit` and the
+/// lifetime cap of 15 accounts is gone; and under `sparse_windows` an input-less block also
+/// records its `Close` when a median moved more than `heartbeat_move_bps` from the engine's
+/// applied mark, at most once per `heartbeat_min_heights`. `docs/perps.md`, "Engine v2 fork".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineV2Fork {
+    pub fork_height: u64,
+    /// The V2 image's program commitment, lowercase `word8_to_hex` in a file.
+    #[serde(with = "crate::notes::word8_hex")]
+    pub hc: Word8,
+    pub program_log_height: u8,
+    pub heartbeat_move_bps: u32,
+    pub heartbeat_min_heights: u64,
+}
+
+impl EngineV2Fork {
+    /// This build's entry at `fork_height`: [`ENGINE_V2_HC`], [`ENGINE_V2_PROGRAM_LOG_HEIGHT`] and
+    /// the contract's heartbeat values.
+    pub fn this_builds(fork_height: u64) -> EngineV2Fork {
+        EngineV2Fork {
+            fork_height,
+            hc: ENGINE_V2_HC,
+            program_log_height: ENGINE_V2_PROGRAM_LOG_HEIGHT,
+            heartbeat_move_bps: ENGINE_V2_HEARTBEAT_MOVE_BPS,
+            heartbeat_min_heights: ENGINE_V2_HEARTBEAT_MIN_HEIGHTS,
+        }
+    }
+
+    /// The entry's own rules against the section it forks: a height of at least 1 (block 0 is the
+    /// genesis); a program height a key can be built for and, where the chain pins its
+    /// state-proof keys by shape, the pinned engine's height (the same four keys then serve both
+    /// images); a threshold in `1..=10000` bps and an interval of at least one.
+    pub fn check(&self, section: &PerpsConfig) -> Result<(), String> {
+        if self.fork_height == 0 {
+            return Err("perps.engine_v2.fork_height is 0 (block 0 is the genesis)".into());
+        }
+        if !(1..=MAX_ENGINE_PROGRAM_LOG_HEIGHT).contains(&self.program_log_height) {
+            return Err(format!(
+                "perps.engine_v2.program_log_height {} is outside 1..={MAX_ENGINE_PROGRAM_LOG_HEIGHT}",
+                self.program_log_height
+            ));
+        }
+        if !section.state_proof_keys.is_empty() && self.program_log_height != section.engine_program_log_height {
+            return Err(format!(
+                "perps.engine_v2.program_log_height {} is not the pinned keys' {} (perps.state_proof_keys are by shape)",
+                self.program_log_height, section.engine_program_log_height
+            ));
+        }
+        if !(1..=10_000).contains(&self.heartbeat_move_bps) {
+            return Err(format!("perps.engine_v2.heartbeat_move_bps {} is outside 1..=10000", self.heartbeat_move_bps));
+        }
+        if self.heartbeat_min_heights == 0 {
+            return Err("perps.engine_v2.heartbeat_min_heights is 0".into());
+        }
+        Ok(())
+    }
+
+    /// What the genesis hash binds for a `perps.engine_v2` section (after the section's other
+    /// tagged fields): the height, the hc, the program height and the two heartbeat values.
+    fn commit_bytes(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.fork_height.to_be_bytes());
+        out.extend_from_slice(&word8_to_bytes(&self.hc));
+        out.push(self.program_log_height);
+        out.extend_from_slice(&self.heartbeat_move_bps.to_be_bytes());
+        out.extend_from_slice(&self.heartbeat_min_heights.to_be_bytes());
+    }
+}
+
+/// The ledger's mirror of one market's applied mark — the engine's `last_oracle` (contract §5),
+/// computed from the medians the ledger records: at every recorded close with a median `m > 0`,
+/// `mark = m` before the upgrade (V1 applies the median uncapped) and the breaker's step toward
+/// `m` from it after ([`breaker_mark`]); `priced` is whether the last recorded close had a
+/// median for the market. Tracked from the fork height on; `(0, false)` before the first
+/// recorded close there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedMark {
+    pub mark: u64,
+    pub priced: bool,
+}
+
+/// The V2 breaker (contract §5; perp-core `applied_mark`): from `last` toward a fresh median `m`
+/// by at most `max(1, ⌊⌊last · maintenance_bps / 10 000⌋ / 2⌋)`; a market never priced
+/// (`last` = 0) takes `m` as it is.
+pub fn breaker_mark(last: u64, m: u64, maintenance_bps: u32) -> u64 {
+    if last == 0 {
+        return m;
+    }
+    // ⌊last · bps / 10 000⌋ fits a u64 for bps ≤ 10 000 (the section's bound), as the engine's
+    // `bps_floor` computes it.
+    let floor = (u128::from(last) * u128::from(maintenance_bps) / 10_000) as u64;
+    let step = (floor >> 1).max(1);
+    if m > last {
+        m.min(last.saturating_add(step))
+    } else {
+        m.max(last.saturating_sub(step))
+    }
+}
+
+/// The ledger's engine-v2 state, from the fork height on (`None` before it, and always on a
+/// chain without the fork): committed by the root ([`Perps::root`]) and persisted
+/// ([`PERSISTED_EXT_TAG_4`]) only once it exists.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineV2State {
+    /// The block whose first input is the `Upgrade`, and the `pool` it carries — fixed at the
+    /// close of the block before it, the first close at or after the fork height that finds no
+    /// withdrawal request pending. `None` during the drain.
+    pub upgrade: Option<(u64, u64)>,
+    /// The applied-mark mirror by market ([`AppliedMark`]).
+    pub marks: BTreeMap<u32, AppliedMark>,
+    /// The height of the last heartbeat-on-move close (contract §5), `None` before the first.
+    pub last_move_heartbeat: Option<u64>,
+    /// Refundable deposits waiting on a state proof (tag 7), by request id — the transaction's
+    /// hash, as a withdrawal's. Paid back, as a note to the deposit's refund recipient, when the
+    /// engine could not seat the account; settled with no payout when it could. Each counts
+    /// toward [`MAX_PERP_PAYOUTS`] with the pending withdrawals.
+    pub refunds: BTreeMap<Word8, PendingWithdrawal>,
+}
+
+impl EngineV2State {
+    /// Whether the `Upgrade` is fixed (it is recorded in, or was recorded before, the block
+    /// `upgrade.0`).
+    pub fn upgraded(&self) -> bool {
+        self.upgrade.is_some()
+    }
+
+    /// The commitment [`Perps::root`] folds in.
+    fn root(&self) -> Hash {
+        let marks: Vec<Hash> = self
+            .marks
+            .iter()
+            .map(|(market, m)| {
+                let mut buf = Vec::with_capacity(13);
+                buf.extend_from_slice(&market.to_be_bytes());
+                buf.extend_from_slice(&m.mark.to_be_bytes());
+                buf.push(m.priced as u8);
+                Hash::digest_domain(b"rand-perp-v2-mark-1", &buf)
+            })
+            .collect();
+        let refunds: Vec<Hash> = self
+            .refunds
+            .iter()
+            .map(|(request, w)| {
+                let buf = bincode::serialize(&(request, w)).expect("a pending refund serializes");
+                Hash::digest_domain(b"rand-perp-v2-refund-1", &buf)
+            })
+            .collect();
+        let mut buf = Vec::with_capacity(17 + 9 + 64);
+        match self.upgrade {
+            Some((h, pool)) => {
+                buf.push(1);
+                buf.extend_from_slice(&h.to_be_bytes());
+                buf.extend_from_slice(&pool.to_be_bytes());
+            }
+            None => buf.push(0),
+        }
+        match self.last_move_heartbeat {
+            Some(h) => {
+                buf.push(1);
+                buf.extend_from_slice(&h.to_be_bytes());
+            }
+            None => buf.push(0),
+        }
+        buf.extend_from_slice(merkle_root(&marks).as_bytes());
+        buf.extend_from_slice(merkle_root(&refunds).as_bytes());
+        Hash::digest_domain(b"rand-perps-v2-state-1", &buf)
+    }
+}
+
 /// One market of the genesis section. The engine's own copy of these numbers is in its state, so
 /// the root the genesis names already commits to them; the ledger keeps them to refuse an order
 /// for a market that does not exist.
@@ -230,6 +453,12 @@ pub struct PerpsConfig {
     /// keys are built on demand under the CON-60 rules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub state_proof_keys: Vec<StateProofKeyPin>,
+    /// The engine-v2 fork (genesis-gated, default absent), for a chain cut with it — a devnet,
+    /// or a later chain that starts on the V1 engine and moves at a height it names. A running
+    /// chain gets it from this build's table instead ([`ENGINE_V2_ACTIVATIONS`], which wins).
+    /// Absent (chains 21, 22), the genesis hash and the persisted row are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_v2: Option<EngineV2Fork>,
 }
 
 /// CON-601: the most state-proof keys a genesis may pin — the canonical cache's size
@@ -417,6 +646,12 @@ impl PerpsConfig {
                 k.commit_bytes(&mut out);
             }
         }
+        // The engine-v2 fork, when the genesis names one (a devnet's; a running chain's comes
+        // from the table and is not in its hash).
+        if let Some(f) = &self.engine_v2 {
+            out.extend_from_slice(b"engine_v2");
+            f.commit_bytes(&mut out);
+        }
         out
     }
 
@@ -504,6 +739,9 @@ impl PerpsConfig {
             }
         }
         self.check_state_proof_keys()?;
+        if let Some(f) = &self.engine_v2 {
+            f.check(self)?;
+        }
         if self.engine_program_log_height > MAX_ENGINE_PROGRAM_LOG_HEIGHT {
             return Err(format!(
                 "perps.engine_program_log_height {} is above {MAX_ENGINE_PROGRAM_LOG_HEIGHT}",
@@ -588,6 +826,12 @@ pub enum PerpInput {
     Cancel { account: AccountId, nonce: u64, target: u64 },
     Withdraw { account: AccountId, nonce: u64, amount: u64, request: Word8 },
     Close { height: u64, time_ms: u64, medians: Vec<PerpPrice> },
+    /// Engine v2 fork (tag 6): the V1 state becomes V2 holding `pool`, the collateral the chain
+    /// holds for the exchange. Recorded once, as the first input of its block; no account's.
+    Upgrade { pool: u64 },
+    /// Engine v2 fork (tag 7): a deposit the engine seats (credited as tag 1) or, when it cannot,
+    /// pays back in full as the payout of `request`.
+    RefundableDeposit { account: AccountId, amount: u64, request: Word8 },
 }
 
 fn push_u64(out: &mut Vec<u32>, v: u64) {
@@ -603,13 +847,16 @@ impl PerpInput {
             PerpInput::Deposit { account, .. }
             | PerpInput::Order { account, .. }
             | PerpInput::Cancel { account, .. }
-            | PerpInput::Withdraw { account, .. } => Some(account),
-            PerpInput::Close { .. } => None,
+            | PerpInput::Withdraw { account, .. }
+            | PerpInput::RefundableDeposit { account, .. } => Some(account),
+            PerpInput::Close { .. } | PerpInput::Upgrade { .. } => None,
         }
     }
 
-    /// Append this input's words: its tag (1–5), then its fields, every `u64` as two words low
-    /// first and every `Word8` as its eight words. The layout is the guest's, word for word.
+    /// Append this input's words: its tag (1–7), then its fields, every `u64` as two words low
+    /// first and every `Word8` as its eight words. The layout is the guest's, word for word
+    /// (tags 6 and 7: the engine-v2 contract §2, `[6, pool(2)]` and `[7, account(8), amount(2),
+    /// request(8)]`).
     pub fn words(&self, out: &mut Vec<u32>) {
         match self {
             PerpInput::Deposit { account, amount } => {
@@ -651,6 +898,16 @@ impl PerpInput {
                     out.push(m.market);
                     push_u64(out, m.price);
                 }
+            }
+            PerpInput::Upgrade { pool } => {
+                out.push(6);
+                push_u64(out, *pool);
+            }
+            PerpInput::RefundableDeposit { account, amount, request } => {
+                out.push(7);
+                out.extend_from_slice(account);
+                push_u64(out, *amount);
+                out.extend_from_slice(request);
             }
         }
     }
@@ -810,6 +1067,10 @@ pub struct Perps {
     pub collateral_in: u64,
     #[serde(default)]
     pub collateral_out: u64,
+    /// The engine-v2 fork's state, from the fork height on ([`EngineV2State`]); `None` before it
+    /// and on every chain without the fork, where the root and the row are v0.8.9's.
+    #[serde(default)]
+    v2: Option<EngineV2State>,
     /// The current block's inputs so far. Transient: emptied at every block close.
     #[serde(skip)]
     block_inputs: Vec<PerpInput>,
@@ -839,6 +1100,7 @@ impl PartialEq for Perps {
             // a replay from genesis and a rolled node must still compare equal.
             && (!self.config.bound_payouts
                 || (self.collateral_in == other.collateral_in && self.collateral_out == other.collateral_out))
+            && self.v2 == other.v2
     }
 }
 
@@ -912,6 +1174,20 @@ struct PerpsExt3 {
     state_proof_keys: Vec<StateProofKeyPin>,
 }
 
+/// Engine v2 fork: the trailer's fourth version, written instead of the third only when the
+/// genesis names the fork (`perps.engine_v2`, a devnet's) or the ledger holds the fork's state
+/// (from the fork height on): [`PerpsExt3`]'s fields, then those two. Every row before that —
+/// chain 22's until its fork height — keeps writing the first, second or third version, byte for
+/// byte, so a node can still roll back onto its database until the chain reaches the height.
+pub const PERSISTED_EXT_TAG_4: &[u8; 16] = b"rand-perps-ext-4";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PerpsExt4 {
+    v3: PerpsExt3,
+    engine_v2: Option<EngineV2Fork>,
+    state: Option<EngineV2State>,
+}
+
 /// The owned twin of [`PerpsConfigV0`], for [`PerpsV0`].
 #[derive(Serialize, Deserialize)]
 struct PerpsConfigV0Owned {
@@ -941,6 +1217,7 @@ impl Perps {
             rand_out: 0,
             collateral_in: 0,
             collateral_out: 0,
+            v2: None,
             block_inputs: Vec::new(),
             last_block_words: None,
         }
@@ -1004,7 +1281,18 @@ impl Perps {
             collateral_in: self.collateral_in,
             collateral_out: self.collateral_out,
         };
-        if !c.state_proof_keys.is_empty() {
+        if c.engine_v2.is_some() || self.v2.is_some() {
+            let ext4 = PerpsExt4 {
+                v3: PerpsExt3 {
+                    v2: PerpsExt2 { v1: ext, max_pending_digests: c.max_pending_digests },
+                    state_proof_keys: c.state_proof_keys.clone(),
+                },
+                engine_v2: c.engine_v2,
+                state: self.v2.clone(),
+            };
+            out.extend_from_slice(PERSISTED_EXT_TAG_4);
+            out.extend_from_slice(&bincode::serialize(&ext4).expect("serializes"));
+        } else if !c.state_proof_keys.is_empty() {
             let ext3 = PerpsExt3 {
                 v2: PerpsExt2 { v1: ext, max_pending_digests: c.max_pending_digests },
                 state_proof_keys: c.state_proof_keys.clone(),
@@ -1031,18 +1319,21 @@ impl Perps {
         let mut rest: &[u8] = bytes;
         let v0: PerpsV0 = prefix.deserialize_from(&mut rest)?;
         let exact = || bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
+        let v3 = |ext3: PerpsExt3| PerpsExt4 { v3: ext3, engine_v2: None, state: None };
         let ext = if rest.is_empty() {
-            PerpsExt3::default()
+            PerpsExt4::default()
         } else if let Some(body) = rest.strip_prefix(PERSISTED_EXT_TAG.as_slice()) {
-            PerpsExt3 { v2: PerpsExt2 { v1: exact().deserialize::<PerpsExt>(body)?, max_pending_digests: 0 }, state_proof_keys: Vec::new() }
+            v3(PerpsExt3 { v2: PerpsExt2 { v1: exact().deserialize::<PerpsExt>(body)?, max_pending_digests: 0 }, state_proof_keys: Vec::new() })
         } else if let Some(body) = rest.strip_prefix(PERSISTED_EXT_TAG_2.as_slice()) {
-            PerpsExt3 { v2: exact().deserialize::<PerpsExt2>(body)?, state_proof_keys: Vec::new() }
+            v3(PerpsExt3 { v2: exact().deserialize::<PerpsExt2>(body)?, state_proof_keys: Vec::new() })
         } else if let Some(body) = rest.strip_prefix(PERSISTED_EXT_TAG_3.as_slice()) {
-            exact().deserialize::<PerpsExt3>(body)?
+            v3(exact().deserialize::<PerpsExt3>(body)?)
+        } else if let Some(body) = rest.strip_prefix(PERSISTED_EXT_TAG_4.as_slice()) {
+            exact().deserialize::<PerpsExt4>(body)?
         } else {
             return Err(Box::new(bincode::ErrorKind::Custom("perps row: an unknown trailer".into())));
         };
-        let PerpsExt3 { v2: PerpsExt2 { v1: ext, max_pending_digests }, state_proof_keys } = ext;
+        let PerpsExt4 { v3: PerpsExt3 { v2: PerpsExt2 { v1: ext, max_pending_digests }, state_proof_keys }, engine_v2, state } = ext;
         let c = v0.config;
         Ok(Perps {
             config: PerpsConfig {
@@ -1061,6 +1352,7 @@ impl Perps {
                 engine_program_log_height: ext.engine_program_log_height,
                 max_pending_digests,
                 state_proof_keys,
+                engine_v2,
             },
             accounts: v0.accounts,
             oracle: v0.oracle,
@@ -1073,6 +1365,7 @@ impl Perps {
             rand_out: v0.rand_out,
             collateral_in: ext.collateral_in,
             collateral_out: ext.collateral_out,
+            v2: state,
             block_inputs: Vec::new(),
             last_block_words: None,
         })
@@ -1147,7 +1440,51 @@ impl Perps {
         buf.extend_from_slice(merkle_root(&oracle_nonces).as_bytes());
         buf.extend_from_slice(self.digests.merkle_root().as_bytes());
         buf.extend_from_slice(merkle_root(&withdrawals).as_bytes());
-        Hash::digest_domain(b"rand-perps-1", &buf)
+        let v1 = Hash::digest_domain(b"rand-perps-1", &buf);
+        // Engine v2 fork: from the fork height on, `blake3("rand-perps-2", v1 ‖ v2_state_root)`
+        // — and only then, so every root before the height (and on a chain without the fork) is
+        // the one above, byte for byte.
+        match &self.v2 {
+            None => v1,
+            Some(v2) => {
+                let mut buf = Vec::with_capacity(64);
+                buf.extend_from_slice(v1.as_bytes());
+                buf.extend_from_slice(v2.root().as_bytes());
+                Hash::digest_domain(b"rand-perps-2", &buf)
+            }
+        }
+    }
+
+    /// The engine-v2 fork's state, once the chain has reached the fork height.
+    pub fn engine_v2_state(&self) -> Option<&EngineV2State> {
+        self.v2.as_ref()
+    }
+
+    /// The height of the block whose first input is the `Upgrade`, once it is fixed (at the close
+    /// of the block before it).
+    pub fn upgraded_height(&self) -> Option<u64> {
+        self.v2.as_ref().and_then(|v| v.upgrade).map(|(h, _)| h)
+    }
+
+    /// Whether the `Upgrade` is fixed: from then on every deposit is refundable and the account
+    /// cap is gone.
+    pub fn upgraded(&self) -> bool {
+        self.v2.as_ref().is_some_and(EngineV2State::upgraded)
+    }
+
+    /// The refundable deposits waiting on a proof, by request id (empty before the upgrade).
+    pub fn refunds(&self) -> impl Iterator<Item = (&Word8, &PendingWithdrawal)> {
+        self.v2.iter().flat_map(|v| v.refunds.iter())
+    }
+
+    /// A pending request — a withdrawal, or a refundable deposit's refund — by request id.
+    pub fn pending_request(&self, request: &Word8) -> Option<&PendingWithdrawal> {
+        self.withdrawals.get(request).or_else(|| self.v2.as_ref().and_then(|v| v.refunds.get(request)))
+    }
+
+    /// Pending withdrawals and refunds together: what [`MAX_PERP_PAYOUTS`] caps.
+    pub fn pending_requests(&self) -> usize {
+        self.withdrawals.len() + self.v2.as_ref().map_or(0, |v| v.refunds.len())
     }
 
     pub fn account(&self, id: &AccountId) -> Option<&PerpAccount> {
@@ -1231,15 +1568,42 @@ pub const MAX_ACCOUNTS: usize = 15;
 /// The engine's insurance fund. No trading key owns it, so no deposit may open it.
 pub const INSURANCE_ACCOUNT: AccountId = [0; 8];
 
-/// Whether a deposit may open account `id`: not the insurance fund's, and a slot is free.
+/// Whether a deposit may open account `id`: not the insurance fund's, and a slot is free. Engine
+/// v2 fork: from the upgrade on there is no lifetime cap — the engine frees a slot whenever an
+/// account empties, and a deposit it cannot seat is paid back (contract §4).
 fn check_new_account(p: &Perps, id: &AccountId) -> Result<(), PerpError> {
     if *id == INSURANCE_ACCOUNT {
         return Err(PerpError::ReservedAccount);
     }
-    if p.accounts.len() >= MAX_ACCOUNTS {
+    if !p.upgraded() && p.accounts.len() >= MAX_ACCOUNTS {
         return Err(PerpError::TooManyAccounts);
     }
     Ok(())
+}
+
+/// The engine-v2 fork entry this ledger runs with, if any.
+fn fork_of(ledger: &Ledger) -> Option<&EngineV2Fork> {
+    ledger.perps_engine_v2()
+}
+
+/// Engine v2 fork: whether the block being applied is in the drain — at or past the fork height,
+/// with the `Upgrade` not yet fixed — when a withdrawal request is refused (contract §3 rule 2).
+fn in_drain(ledger: &Ledger, p: &Perps) -> bool {
+    fork_of(ledger).is_some_and(|f| ledger.height() >= f.fork_height) && !p.upgraded()
+}
+
+/// The engine image a state proof whose window ends at `to_height` is verified against on
+/// `ledger`: the fork's from the fork height on (contract §3, "Which hc verifies which window" —
+/// a window ending in `F..upgrade` holds only V1 blocks, which the V2 image proves to the same
+/// roots, so the switch can be at `F`, a height known from the start), the genesis pin before it
+/// and on every chain without the fork. `(hc, program_log_height)`; the height is the genesis
+/// `engine_program_log_height` (0 when unpinned) below the fork. `None` without the section.
+pub fn engine_for_window(ledger: &Ledger, to_height: u64) -> Option<(Word8, u8)> {
+    let c = &ledger.perps()?.config;
+    Some(match fork_of(ledger) {
+        Some(f) if to_height >= f.fork_height => (f.hc, f.program_log_height),
+        _ => (c.engine_hc, c.engine_program_log_height),
+    })
 }
 
 /// What a `PerpDeposit`'s bundle brings in: the collateral asset's burn — RAND through `burn_r`
@@ -1296,9 +1660,11 @@ fn check_account_nonce<'a>(p: &'a Perps, account: &AccountId, nonce: u64) -> Res
     Ok(a)
 }
 
-/// Whether another withdrawal may wait: fewer than [`MAX_PERP_PAYOUTS`] are pending.
+/// Whether another withdrawal may wait: fewer than [`MAX_PERP_PAYOUTS`] are pending — from the
+/// engine-v2 upgrade on, withdrawals and refundable deposits together (contract §4: a refund is a
+/// payout of the same window).
 fn check_withdrawal_room(p: &Perps) -> Result<(), PerpError> {
-    if p.withdrawals.len() >= MAX_PERP_PAYOUTS {
+    if p.pending_requests() >= MAX_PERP_PAYOUTS {
         return Err(PerpError::TooManyWithdrawals);
     }
     Ok(())
@@ -1318,8 +1684,11 @@ fn check_no_pending_withdrawal(p: &Perps, account: &AccountId) -> Result<(), Per
 /// account's (`AccountBlockFull`). Read against the transient `block_inputs`, which every block
 /// close empties — so at the pool, whose ledger is the tip's, it never refuses, and in a block it
 /// refuses exactly the inputs past the caps, which stay pooled for the next one.
-fn check_block_room(p: &Perps, account: &AccountId) -> Result<(), PerpError> {
-    if p.block_inputs.len() >= p.config.max_block_inputs as usize {
+fn check_block_room(p: &Perps, account: &AccountId, height: u64) -> Result<(), PerpError> {
+    // Engine v2 fork: the block that records the `Upgrade` has one input fewer to give (contract
+    // §2: it counts toward `max_block_inputs`, and belongs to no account).
+    let upgrade = usize::from(p.upgraded_height() == Some(height));
+    if p.block_inputs.len() + upgrade >= p.config.max_block_inputs as usize {
         return Err(PerpError::BlockFull);
     }
     let mine = p.block_inputs.iter().filter(|i| i.account() == Some(account)).count();
@@ -1349,7 +1718,8 @@ fn check_digest_room(p: &Perps) -> Result<(), PerpError> {
 /// it with its own envelope, leaving the victim's never recorded. At most
 /// [`MAX_PERP_PAYOUTS`] are pending, so a linear scan.
 fn check_opening(p: &Perps, recipient: &ShieldedAddress, r: &Word8) -> Result<(), PerpError> {
-    if p.withdrawals.values().any(|w| w.recipient.pk == recipient.pk && w.r == *r) {
+    // Engine v2 fork: a refund's opening is a pending request's like a withdrawal's.
+    if p.withdrawals.values().chain(p.refunds().map(|(_, w)| w)).any(|w| w.recipient.pk == recipient.pk && w.r == *r) {
         return Err(PerpError::DuplicateOpening);
     }
     Ok(())
@@ -1366,6 +1736,15 @@ fn request_id(tx: &Transaction) -> Word8 {
 enum PerpAction<'a> {
     Deposit {
         trading_key: &'a PublicKey,
+    },
+    /// Engine v2 fork (48): a deposit with the refund note's opening, the form every deposit
+    /// takes from the upgrade on.
+    RefundableDeposit {
+        trading_key: &'a PublicKey,
+        recipient: &'a ShieldedAddress,
+        r: &'a Word8,
+        time: u32,
+        envelope: &'a Envelope,
     },
     Order {
         account: &'a AccountId,
@@ -1407,6 +1786,9 @@ impl<'a> PerpAction<'a> {
     fn of(action: &'a Action) -> Option<PerpAction<'a>> {
         match action {
             Action::PerpDeposit { trading_key } => Some(PerpAction::Deposit { trading_key }),
+            Action::PerpDepositRefundable { trading_key, recipient, r, time, envelope } => {
+                Some(PerpAction::RefundableDeposit { trading_key, recipient, r, time: *time, envelope })
+            }
             Action::PerpOrder { account, body, signature } => Some(PerpAction::Order { account, body, signature }),
             Action::PerpCancel { account, nonce, target, signature } => {
                 Some(PerpAction::Cancel { account, nonce: *nonce, target: *target, signature })
@@ -1478,7 +1860,9 @@ impl<'a> PerpAction<'a> {
     /// `None` for an oracle and a state proof, which are no input of a block.
     fn input_account(&self) -> Option<AccountId> {
         match self {
-            PerpAction::Deposit { trading_key } => Some(account_id(trading_key)),
+            PerpAction::Deposit { trading_key } | PerpAction::RefundableDeposit { trading_key, .. } => {
+                Some(account_id(trading_key))
+            }
             PerpAction::Order { account, .. }
             | PerpAction::Cancel { account, .. }
             | PerpAction::Withdraw { account, .. } => Some(**account),
@@ -1490,7 +1874,7 @@ impl<'a> PerpAction<'a> {
     /// proof, which the bundle and the STARK authorise.
     fn signature(&self) -> Option<&'a Signature> {
         match self {
-            PerpAction::Deposit { .. } | PerpAction::StateProof { .. } => None,
+            PerpAction::Deposit { .. } | PerpAction::RefundableDeposit { .. } | PerpAction::StateProof { .. } => None,
             PerpAction::Order { signature, .. }
             | PerpAction::Cancel { signature, .. }
             | PerpAction::Withdraw { signature, .. }
@@ -1511,6 +1895,12 @@ fn check<'a>(ledger: &'a Ledger, tx: &Transaction, action: &PerpAction<'a>) -> R
     let p = ledger.perps().ok_or(PerpError::Disabled)?;
     match *action {
         PerpAction::Deposit { trading_key } => {
+            // Engine v2 fork: from the upgrade on a deposit carries its refund's opening; the old
+            // form has nowhere to send money the engine cannot seat. Permanent for this
+            // transaction (the upgrade is never undone), so the pool drops it.
+            if p.upgraded() {
+                return Err(PerpError::RefundableDepositRequired.into());
+            }
             deposit_amount(p, tx)?;
             let id = account_id(trading_key);
             match p.accounts.get(&id) {
@@ -1518,6 +1908,30 @@ fn check<'a>(ledger: &'a Ledger, tx: &Transaction, action: &PerpAction<'a>) -> R
                 Some(_) => {}
                 None => check_new_account(p, &id)?,
             }
+            Ok(None)
+        }
+        PerpAction::RefundableDeposit { trading_key, recipient, r, time, envelope } => {
+            // Only from the upgrade on: before it the engine runs V1, which cannot read tag 7.
+            if !p.upgraded() {
+                return Err(PerpError::RefundableDepositEarly.into());
+            }
+            deposit_amount(p, tx)?;
+            let id = account_id(trading_key);
+            match p.accounts.get(&id) {
+                Some(a) if a.trading_key != *trading_key => return Err(PerpError::KeyMismatch.into()),
+                Some(_) => {}
+                None => check_new_account(p, &id)?,
+            }
+            // A refund is a payout like a withdrawal's: a slot among the window's
+            // `MAX_PERP_PAYOUTS`, and the same note rules (contract §4).
+            check_withdrawal_room(p)?;
+            ledger.check_note_envelope(envelope)?;
+            super::tokens::check_recipient(recipient)?;
+            ledger.check_time(time)?;
+            if p.pending_request(&request_id(tx)).is_some() {
+                return Err(PerpError::NonceUsed.into());
+            }
+            check_opening(p, recipient, r)?;
             Ok(None)
         }
         PerpAction::Order { account, body, .. } => {
@@ -1531,6 +1945,13 @@ fn check<'a>(ledger: &'a Ledger, tx: &Transaction, action: &PerpAction<'a>) -> R
             let a = p.accounts.get(account).ok_or(PerpError::UnknownAccount)?;
             if amount == 0 {
                 return Err(PerpError::ZeroAmount.into());
+            }
+            // Engine v2 fork, the drain (contract §3 rule 2): from the fork height until the
+            // `Upgrade` is fixed no withdrawal request is taken, so the set of V1 requests can
+            // empty and the pool the upgrade records is exactly what the engine owes. Not
+            // permanent: the request is good again from the upgrade block on.
+            if in_drain(ledger, p) {
+                return Err(PerpError::UpgradePending.into());
             }
             // A note at or above 2^63 is unspendable (the bundle guest range-checks every amount),
             // so a request for one could only fail at payout, holding a slot: refused now, as an
@@ -1547,7 +1968,7 @@ fn check<'a>(ledger: &'a Ledger, tx: &Transaction, action: &PerpAction<'a>) -> R
             super::tokens::check_recipient(recipient)?;
             ledger.check_time(time)?;
             a.clone().accept_nonce(nonce)?;
-            if p.withdrawals.contains_key(&request_id(tx)) {
+            if p.pending_request(&request_id(tx)).is_some() {
                 return Err(PerpError::NonceUsed.into());
             }
             // After the replay checks, so a replay hears `NonceUsed`, not its own opening.
@@ -1642,7 +2063,8 @@ fn check_state_proof(p: &Perps, from: u64, to: u64, payouts: &[PerpPayout]) -> R
         if !seen.insert(&po.request) {
             return Err(PerpError::DuplicatePayout);
         }
-        let w = p.withdrawals.get(&po.request).ok_or(PerpError::UnknownRequest)?;
+        // A withdrawal, or (engine v2 fork) a refundable deposit's refund: the same rules.
+        let w = p.pending_request(&po.request).ok_or(PerpError::UnknownRequest)?;
         if w.height <= from || w.height > to {
             return Err(PerpError::RequestOutsideWindow { height: w.height, from, to });
         }
@@ -1702,7 +2124,7 @@ fn payout_notes(
 ) -> Vec<PayoutNote> {
     let mut out: Vec<PayoutNote> = Vec::with_capacity(payouts.len());
     for po in payouts.iter().filter(|po| po.amount > 0) {
-        let Some(w) = p.withdrawals.get(&po.request) else { continue };
+        let Some(w) = p.pending_request(&po.request) else { continue };
         let cm = payout_commitment(executor, w, po.amount, p.config.collateral_asset);
         if !ledger.has_commitment(&cm) && !out.iter().any(|n| n.cm == cm) {
             out.push(PayoutNote { cm, envelope: w.envelope.clone(), amount: po.amount });
@@ -1785,19 +2207,22 @@ pub(super) fn verify_state_proof(
         return Err(NOT_PERP);
     };
     let c = &p.config;
+    // Engine v2 fork: the image the window is verified against — the fork's for a window ending
+    // at or after the fork height, the genesis pin before it ([`engine_for_window`]).
+    let (engine_hc, window_plh) = engine_for_window(ledger, *to_height).ok_or(PerpError::Disabled)?;
     // CON-60, under the genesis pin: the declared shape, from the header alone, before the
     // executor builds a verifier key for it — the engine's program height and no hash table.
     if c.engine_program_log_height != 0 {
         let shape = executor
             .perp_proof_shape(proof)
             .ok_or_else(|| PerpError::ProofRefused("the proof's header does not decode".into()))?;
-        if shape.program_log_height != c.engine_program_log_height
+        if shape.program_log_height != window_plh
             || shape.keccak_log_height != 0
             || shape.sha256_log_height != 0
         {
             return Err(PerpError::ProofRefused(format!(
                 "declared shape: program height {} (the engine's is {}), keccak {}, sha256 {}",
-                shape.program_log_height, c.engine_program_log_height, shape.keccak_log_height, shape.sha256_log_height
+                shape.program_log_height, window_plh, shape.keccak_log_height, shape.sha256_log_height
             ))
             .into());
         }
@@ -1812,7 +2237,7 @@ pub(super) fn verify_state_proof(
             .into());
         }
     }
-    let outcome = executor.verify_perp(&c.engine_hc, c.max_tier, segment, proof).map_err(|e| match e {
+    let outcome = executor.verify_perp(&engine_hc, c.max_tier, segment, proof).map_err(|e| match e {
         ConfidentialError::CallTierTooHigh { tier, max } => PerpError::TierTooHigh { tier, max },
         e => PerpError::ProofRefused(e.to_string()),
     })?;
@@ -1868,7 +2293,7 @@ pub(super) fn validate(
     // action's own rules, before the signature.
     if let Some(account) = a.input_account() {
         check_digest_room(p)?;
-        check_block_room(p, &account)?;
+        check_block_room(p, &account, ledger.height())?;
     }
     let (Some(key), Some(signature)) = (key, a.signature()) else {
         return Ok(None); // a deposit: the bundle authorises it
@@ -1907,7 +2332,7 @@ pub(super) fn apply(
     // The block's input caps before any write, as `validate` holds them.
     if let Some(account) = a.input_account() {
         check_digest_room(p)?;
-        check_block_room(p, &account)?;
+        check_block_room(p, &account, ledger.height())?;
     }
     match a {
         PerpAction::Deposit { trading_key } => {
@@ -1941,6 +2366,53 @@ pub(super) fn apply(
             });
             p.block_inputs.push(PerpInput::Deposit { account: id, amount });
         }
+        // Engine v2 fork: a deposit is counted in exactly as tag 1 is (a refund leaves through
+        // `collateral_out` when the proof that pays it lands), its refund held as a pending
+        // request under the transaction's hash, and the input recorded as tag 7.
+        PerpAction::RefundableDeposit { trading_key, recipient, r, time, envelope } => {
+            if !p.upgraded() {
+                return Err(PerpError::RefundableDepositEarly.into());
+            }
+            let amount = deposit_amount(p, tx)?;
+            let id = account_id(trading_key);
+            if !p.accounts.contains_key(&id) {
+                check_new_account(p, &id)?;
+            }
+            let request = request_id(tx);
+            if p.pending_request(&request).is_some() {
+                return Err(PerpError::NonceUsed.into());
+            }
+            check_withdrawal_room(p)?;
+            check_opening(p, recipient, r)?;
+            let rand_in = match p.config.collateral_asset {
+                0 => p.rand_in.checked_add(amount).ok_or(PerpError::Overflow)?,
+                _ => p.rand_in,
+            };
+            let collateral_in = if p.config.bound_payouts {
+                p.collateral_in.checked_add(amount).ok_or(PerpError::Overflow)?
+            } else {
+                p.collateral_in.saturating_add(amount)
+            };
+            let pending = PendingWithdrawal {
+                account: id,
+                amount,
+                recipient: recipient.clone(),
+                r: *r,
+                envelope: envelope.clone(),
+                time,
+                height,
+            };
+            let p = ledger.perps_mut().ok_or(PerpError::Disabled)?;
+            p.rand_in = rand_in;
+            p.collateral_in = collateral_in;
+            p.accounts.entry(id).or_insert_with(|| PerpAccount {
+                trading_key: trading_key.clone(),
+                nonce_high: 0,
+                used: 0,
+            });
+            p.v2.as_mut().ok_or(PerpError::RefundableDepositEarly)?.refunds.insert(request, pending);
+            p.block_inputs.push(PerpInput::RefundableDeposit { account: id, amount, request });
+        }
         PerpAction::Order { account, body, .. } => {
             let mut a = p.accounts.get(account).ok_or(PerpError::UnknownAccount)?.clone();
             a.accept_nonce(body.nonce)?;
@@ -1957,9 +2429,12 @@ pub(super) fn apply(
         }
         PerpAction::Withdraw { account, nonce, amount, recipient, r, time, envelope, .. } => {
             let mut a = p.accounts.get(account).ok_or(PerpError::UnknownAccount)?.clone();
+            if in_drain(ledger, p) {
+                return Err(PerpError::UpgradePending.into());
+            }
             a.accept_nonce(nonce)?;
             let request = request_id(tx);
-            if p.withdrawals.contains_key(&request) {
+            if p.pending_request(&request).is_some() {
                 return Err(PerpError::NonceUsed.into());
             }
             check_withdrawal_room(p)?;
@@ -2022,6 +2497,14 @@ pub(super) fn apply(
             // Every request input in a covered block is settled, paid or not (M1): the engine saw
             // it in this window, and a request it skipped can never be paid by a later one.
             p.withdrawals.retain(|_, w| w.height > to);
+            // Engine v2 fork: a refundable deposit's request the same way — refunded when the
+            // proof lists it, settled with no payout (the engine seated it) when it does not.
+            if let Some(v2) = p.v2.as_mut() {
+                for po in payouts {
+                    v2.refunds.remove(&po.request);
+                }
+                v2.refunds.retain(|_, w| w.height > to);
+            }
             p.rand_out = rand_out;
             for n in notes {
                 ledger.append_deposit(n.cm, n.envelope, executor)?;
@@ -2132,30 +2615,97 @@ pub(super) fn close_block(ledger: &mut Ledger, height: u64, executor: &dyn Confi
             PerpPrice { market: m.id, price: fresh.unwrap_or(0) }
         })
         .collect();
+    // Engine v2 fork: the entry, when this block is at or past its height.
+    let fork = fork_of(ledger).filter(|f| height >= f.fork_height).copied();
     let Some(p) = ledger.perps_mut() else { return };
     for m in &medians {
         if let Some(o) = p.oracle.get_mut(&m.market) {
             o.median = m.price;
         }
     }
+    // Engine v2 fork: the fork's state exists from the first close at or past the height on
+    // (and from then on is in the root).
+    if fork.is_some() && p.v2.is_none() {
+        p.v2 = Some(EngineV2State::default());
+    }
+    // The `Upgrade` this block opens with, fixed at the close of the block before it.
+    let upgrade_here = p.v2.as_ref().and_then(|v| v.upgrade).filter(|(h, _)| *h == height).map(|(_, pool)| pool);
+    // Engine v2 fork, the heartbeat on move (contract §5): an input-less block's `Close` is
+    // recorded as well when a fresh median moved more than `heartbeat_move_bps` from the
+    // engine's applied mark, or a market's priced state changes — at most once per
+    // `heartbeat_min_heights`. Read only where a block can go unrecorded (`sparse_windows`).
+    let inputless = p.block_inputs.is_empty() && upgrade_here.is_none();
+    let move_heartbeat = match (&fork, &p.v2) {
+        (Some(f), Some(v2)) if p.config.sparse_windows && inputless => {
+            let rested = v2.last_move_heartbeat.is_none_or(|last| height.saturating_sub(last) >= f.heartbeat_min_heights);
+            rested
+                && medians.iter().any(|m| {
+                    let mirror = v2.marks.get(&m.market).copied().unwrap_or_default();
+                    let moved = m.price > 0
+                        && mirror.mark > 0
+                        && u128::from(m.price.abs_diff(mirror.mark)) * 10_000
+                            > u128::from(mirror.mark) * u128::from(f.heartbeat_move_bps);
+                    moved || (m.price > 0) != mirror.priced
+                })
+        }
+        _ => false,
+    };
     // PERP-101, under `sparse_windows`: a block without perp inputs records nothing — unless
     // `max_window_heights` heights have passed since the last recorded digest (or the proved
     // height), when its `Close` is recorded as a heartbeat. The median above is kept either way.
-    if p.config.sparse_windows
-        && p.block_inputs.is_empty()
-        && height.saturating_sub(p.last_recorded_height()) < p.config.max_window_heights
-    {
+    // (Engine v2 fork: a block opening with the `Upgrade` has a perp input; and the heartbeat on
+    // move above records as well.)
+    let elided = p.config.sparse_windows
+        && inputless
+        && !move_heartbeat
+        && height.saturating_sub(p.last_recorded_height()) < p.config.max_window_heights;
+    if elided {
         p.last_block_words = None;
-        return;
+    } else {
+        let mut words = Vec::new();
+        // The `Upgrade` first (contract §3: the whole fork block is then V2).
+        if let Some(pool) = upgrade_here {
+            PerpInput::Upgrade { pool }.words(&mut words);
+        }
+        for input in p.block_inputs.drain(..) {
+            input.words(&mut words);
+        }
+        PerpInput::Close { height, time_ms, medians: medians.clone() }.words(&mut words);
+        p.digests.insert(height, perp_digest(executor, domain::BLOCK, &words));
+        p.last_block_words = Some((height, words));
     }
-    let mut words = Vec::new();
-    for input in p.block_inputs.drain(..) {
-        input.words(&mut words);
+    let held = p.collateral_held();
+    let no_withdrawal_pending = p.withdrawals.is_empty();
+    let maintenance: BTreeMap<u32, u32> = p.config.markets.iter().map(|m| (m.id, m.maintenance_bps)).collect();
+    let Some(v2) = p.v2.as_mut() else { return };
+    // The mirror moves at recorded closes only — the engine sees no other.
+    if !elided {
+        // The fork block's close is V2 (the `Upgrade` is its first input), so from it on the
+        // breaker applies; before it V1 takes the median as it is.
+        let breaker = v2.upgrade.is_some_and(|(h, _)| height >= h);
+        for m in &medians {
+            let e = v2.marks.entry(m.market).or_default();
+            if m.price > 0 {
+                e.mark = if breaker { breaker_mark(e.mark, m.price, maintenance.get(&m.market).copied().unwrap_or(1)) } else { m.price };
+            }
+            e.priced = m.price > 0;
+        }
+        // An input-less block the move recorded is the rate limit's (only those are: a block
+        // with inputs is recorded whatever the median does).
+        if move_heartbeat {
+            v2.last_move_heartbeat = Some(height);
+        }
     }
-    PerpInput::Close { height, time_ms, medians }.words(&mut words);
-    p.digests.insert(height, perp_digest(executor, domain::BLOCK, &words));
-    p.last_block_words = Some((height, words));
+    // The upgrade (contract §3 rules 3–4): at the first close at or past the fork height that
+    // leaves no withdrawal request pending, the next block is fixed to open with the `Upgrade`,
+    // its pool the collateral the chain holds for the exchange now — at the start of that block.
+    // Every V1 request has then been proved, so the pool is exactly what the engine owes plus the
+    // deposits V1 refused. Once.
+    if v2.upgrade.is_none() && no_withdrawal_pending {
+        v2.upgrade = Some((height.saturating_add(1), u64::try_from(held).unwrap_or(u64::MAX)));
+    }
 }
+
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum PerpError {
@@ -2243,6 +2793,17 @@ pub enum PerpError {
     /// Clears with the next proof — never permanent.
     #[error("the exchange holds {pending} unproved block digests, its limit of {max}; no perp input is taken until a state proof lands")]
     DigestLogFull { pending: u64, max: u64 },
+    /// Engine v2 fork: from the fork height until the `Upgrade` is fixed, no withdrawal request
+    /// is taken (the drain). Clears at the upgrade — never permanent.
+    #[error("withdrawals are paused until the exchange's engine upgrade is recorded (the last V1 withdrawal requests are being proved); try again in a few blocks")]
+    UpgradePending,
+    /// Engine v2 fork: from the upgrade on a deposit must be `PerpDepositRefundable`.
+    #[error("the exchange runs engine v2: a deposit must carry its refund note (PerpDepositRefundable); update the wallet")]
+    RefundableDepositRequired,
+    /// Engine v2 fork: a `PerpDepositRefundable` before the upgrade (or on a chain without the
+    /// fork), which the V1 engine cannot read.
+    #[error("refundable deposits are taken only once the exchange's engine v2 upgrade is recorded; use PerpDeposit")]
+    RefundableDepositEarly,
 }
 
 #[cfg(test)]
@@ -2421,6 +2982,7 @@ pub(crate) mod tests {
             engine_program_log_height: 0,
             max_pending_digests: 0,
             state_proof_keys: Vec::new(),
+            engine_v2: None,
             markets: vec![MarketSpec {
                 id: 0,
                 symbol: "X-PERP".into(),
@@ -4855,5 +5417,538 @@ pub(crate) mod tests {
     #[test]
     fn eight_payouts_fit_the_per_transaction_leaf_budget() {
         assert!(MAX_PERP_PAYOUTS as u64 <= crate::ledger::MAX_LEAVES_PER_TX);
+    }
+
+    // ---- The perps engine-v2 fork (monorepo #103 #104 #105 #107 #110) ----
+
+    mod engine_v2 {
+        use super::*;
+        use crate::notes::word8_to_hex;
+
+        /// `apply` of the transaction `f` builds on `l` as it stands.
+        fn app(l: &mut Ledger, f: impl FnOnce(&Ledger) -> Transaction) -> Result<(), TxError> {
+            let tx = f(l);
+            apply(l, &tx)
+        }
+
+        /// The fork at `height` with this build's V2 pin and heartbeat values.
+        fn fork(height: u64) -> EngineV2Fork {
+            EngineV2Fork {
+                fork_height: height,
+                hc: ENGINE_V2_HC,
+                program_log_height: ENGINE_V2_PROGRAM_LOG_HEIGHT,
+                heartbeat_move_bps: ENGINE_V2_HEARTBEAT_MOVE_BPS,
+                heartbeat_min_heights: ENGINE_V2_HEARTBEAT_MIN_HEIGHTS,
+            }
+        }
+
+        fn forked(height: u64) -> Ledger {
+            let mut l = ledger_with(true);
+            l.set_perps_engine_v2(Some(fork(height)));
+            l
+        }
+
+        /// A refundable deposit of `amount` RAND into `k`'s account, its refund to `recipient()`
+        /// with blinding `[6; 8]` salted by `salt` and the note time the ledger's height.
+        fn refundable(l: &Ledger, k: &Keypair, seed: u32, amount: u64, salt: u32) -> Transaction {
+            let mut r = [6u32; 8];
+            r[7] = salt;
+            let a = Action::PerpDepositRefundable {
+                trading_key: k.public_key().clone(),
+                recipient: recipient(),
+                r,
+                time: l.height() as u32,
+                envelope: env(),
+            };
+            let fee = gas::fee_floor(&a);
+            StubExecutor::bound(Transaction::shielded(CHAIN, bundle(l, seed, fee, (amount, 0, 0)), a))
+        }
+
+        /// A stub state proof of `from..=to` under the engine `hc`.
+        fn proof_under(l: &Ledger, hc: &Word8, from: u64, to: u64, payouts: Vec<PerpPayout>) -> Transaction {
+            let root = [to as u32; 8];
+            let seg = segment_on(l, from, to, &root, &payouts, 0);
+            let proof = StubExecutor::make_perp_proof(hc, 16, outs((to - from) as u32), &seg);
+            proof_tx(from, to, root, payouts, 0, proof)
+        }
+
+        /// Every pending request (withdrawals and refunds) recorded at or below `to`, paid in full.
+        fn all_paid(l: &Ledger, to: u64) -> Vec<PerpPayout> {
+            let p = l.perps().unwrap();
+            p.withdrawals()
+                .chain(p.refunds())
+                .filter(|(_, w)| w.height <= to)
+                .map(|(r, w)| PerpPayout { request: *r, amount: w.amount })
+                .collect()
+        }
+
+        fn request(tx: &Transaction) -> Word8 {
+            word8_from_bytes(tx.hash().as_bytes()).unwrap()
+        }
+
+        /// The table: chain 22's entry is unset in this build, nothing else is listed, and the
+        /// constants are the contract's (hc `b993c960…`, program log height 14, 62 bps, 10 heights).
+        #[test]
+        fn the_activation_table_leaves_chain_22_unset_and_pins_the_contract_constants() {
+            assert_eq!(CHAIN_22_ENGINE_V2_HEIGHT, None);
+            assert_eq!(ENGINE_V2_ACTIVATIONS.len(), 1);
+            let (chain, genesis, height) = ENGINE_V2_ACTIVATIONS[0];
+            assert_eq!((chain, genesis, height), (22, "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0", None));
+            assert_eq!(engine_v2_activation(genesis), None, "unset: no fork on chain 22 in this build");
+            assert_eq!(engine_v2_activation(&"00".repeat(32)), None);
+            assert_eq!(
+                word8_to_hex(&ENGINE_V2_HC),
+                "b993c960369e99b5b2529818ce96dda99bdf2f4881100f158e857e179973950d",
+                "the V2 image's hc, in the chain's hex format"
+            );
+            assert_eq!((ENGINE_V2_PROGRAM_LOG_HEIGHT, ENGINE_V2_HEARTBEAT_MOVE_BPS, ENGINE_V2_HEARTBEAT_MIN_HEIGHTS), (14, 62, 10));
+        }
+
+        /// The entry's own rules, and its JSON (a genesis `perps.engine_v2`).
+        #[test]
+        fn the_fork_entry_is_checked_and_round_trips() {
+            let c = sample_config();
+            assert_eq!(fork(40).check(&c), Ok(()));
+            let bad = |f: &dyn Fn(&mut EngineV2Fork)| {
+                let mut e = fork(40);
+                f(&mut e);
+                e.check(&c).is_err()
+            };
+            assert!(bad(&|e| e.fork_height = 0));
+            assert!(bad(&|e| e.program_log_height = 0));
+            assert!(bad(&|e| e.heartbeat_move_bps = 0));
+            assert!(bad(&|e| e.heartbeat_move_bps = 10_001));
+            assert!(bad(&|e| e.heartbeat_min_heights = 0));
+            // Under the CON-60 pin the V2 image must have the pinned program height: the keys
+            // are shape-only, so the same four serve it.
+            let mut pinned = c.clone();
+            pinned.engine_program_log_height = 13;
+            pinned.state_proof_keys = canonical_state_proof_shapes(16, 13, 8)
+                .into_iter()
+                .map(|s| StateProofKeyPin {
+                    tier: s.tier,
+                    program_log_height: s.program_log_height,
+                    input_log_height: s.input_log_height,
+                    public_log_height: s.public_log_height,
+                    poseidon2_log_height: s.poseidon2_log_height,
+                    sha256: [0; 32],
+                })
+                .collect();
+            assert!(fork(40).check(&pinned).is_err(), "14 against a pin of 13");
+            let text = serde_json::to_string(&fork(40)).unwrap();
+            assert!(text.contains("b993c960369e99b5"), "{text}");
+            assert_eq!(serde_json::from_str::<EngineV2Fork>(&text).unwrap(), fork(40));
+            // A config without the entry keeps its bytes; with it, they are tagged on.
+            let mut on = c.clone();
+            on.engine_v2 = Some(fork(40));
+            assert!(!serde_json::to_string(&c).unwrap().contains("engine_v2"));
+            assert_eq!(on.commit_bytes()[..c.commit_bytes().len()], c.commit_bytes()[..]);
+            assert_ne!(on.commit_bytes(), c.commit_bytes());
+        }
+
+        /// A fixed-seed random walk of deposits, prices, withdrawal requests and state proofs on
+        /// two ledgers, one with the fork scheduled at `F`: below `F` their state roots, perps
+        /// roots and stored rows agree byte for byte; at `F` the forked one moves.
+        #[test]
+        fn below_the_fork_height_a_random_walk_keeps_every_root_and_row_identical() {
+            const F: u64 = 60;
+            let mut plain = ledger_with(true);
+            let mut fk = forked(F);
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            let mut rnd = move |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            let mut nonces = [0u64; 8];
+            let mut funded = [false; 8];
+            let mut oracle_nonce = 0;
+            let mut salt = 10u32;
+            for h in 1..F + 3 {
+                plain.set_height(h);
+                fk.set_height(h);
+                for _ in 0..3 {
+                    let i = rnd(8) as usize;
+                    let k = kp(50 + i as u8);
+                    let tx = match rnd(4) {
+                        0 => {
+                            salt += 4;
+                            funded[i] = true;
+                            deposit(&plain, &k, salt, 1 + rnd(RAND))
+                        }
+                        1 => {
+                            oracle_nonce += 1;
+                            oracle(&kp(3), &[(0, 1_000 * (1 + rnd(5_000)))], oracle_nonce)
+                        }
+                        2 if funded[i] => {
+                            nonces[i] += 1;
+                            bare(signed(CHAIN, &k, withdraw(&k, nonces[i], 1 + rnd(1_000), h as u32)))
+                        }
+                        _ => {
+                            let p = plain.perps().unwrap();
+                            let from = p.proved_height;
+                            let to = (h - 1).min(from + 8);
+                            if to <= from {
+                                continue;
+                            }
+                            let hc = engine_for_window(&fk, to).unwrap().0;
+                            let tx = proof_under(&plain, &hc, from, to, all_paid(&plain, to));
+                            if to >= F {
+                                // The forked ledger wants the V2 image from F on; the plain one the V1.
+                                let a = apply(&mut fk, &tx);
+                                let b = app(&mut plain, |plain| proof_under(plain, &ENGINE, from, to, all_paid(&plain, to)));
+                                assert_eq!(a.is_ok(), b.is_ok(), "height {h}");
+                                continue;
+                            }
+                            tx
+                        }
+                    };
+                    let a = apply(&mut plain, &tx);
+                    let b = apply(&mut fk, &tx);
+                    if h < F {
+                        assert_eq!(a, b, "height {h}: the same verdict below the fork");
+                    }
+                }
+                close(&mut plain, h);
+                close(&mut fk, h);
+                if h < F {
+                    assert_eq!(plain.state_root(), fk.state_root(), "height {h}: the state root");
+                    assert_eq!(plain.perps().unwrap().root(), fk.perps().unwrap().root(), "height {h}");
+                    assert_eq!(plain.perps().unwrap().encode_persisted(), fk.perps().unwrap().encode_persisted(), "height {h}: the row");
+                    assert!(fk.perps().unwrap().engine_v2_state().is_none());
+                } else {
+                    assert!(fk.perps().unwrap().engine_v2_state().is_some(), "the fork's state from F on");
+                    assert_ne!(plain.state_root(), fk.state_root(), "height {h}: the fork is in the root from F");
+                }
+            }
+        }
+
+        /// The drain: below `F` a withdrawal request is taken, from `F` it is refused (not
+        /// permanently) while one V1 request is pending; the proof that settles it fixes the
+        /// `Upgrade` for the next block, whose words open with `[6, pool_lo, pool_hi]`, the pool
+        /// the collateral the chain then holds. Exactly once.
+        #[test]
+        fn withdrawals_drain_then_the_upgrade_opens_the_next_block_once() {
+            const F: u64 = 5;
+            let mut l = forked(F);
+            let (k, j) = (kp(50), kp(51));
+            dep(&mut l, &k, 10, RAND).unwrap();
+            dep(&mut l, &j, 20, RAND).unwrap();
+            close(&mut l, 1);
+            for h in 2..F {
+                l.set_height(h);
+                close(&mut l, h);
+            }
+            // Height F-1's pool takes a request; it is applied below F.
+            l.set_height(F - 1);
+            let w = bare(signed(CHAIN, &k, withdraw(&k, 1, 7, (F - 1) as u32)));
+            assert_eq!(l.validate(&w, &StubExecutor), Ok(()));
+            apply(&mut l, &w).unwrap();
+            close(&mut l, F - 1);
+            // From F: a new request is refused, and the refusal is not permanent.
+            l.set_height(F);
+            let w2 = bare(signed(CHAIN, &j, withdraw(&j, 1, 3, F as u32)));
+            assert_eq!(refusal(&l, &w2), pe(PerpError::UpgradePending));
+            assert_eq!(still_applies(&l, &w2), Err(pe(PerpError::UpgradePending)), "the pool evicts it");
+            // A refundable deposit is not yet taken; a V1 deposit is.
+            assert_eq!(refusal(&l, &refundable(&l, &j, 40, 5, 1)), pe(PerpError::RefundableDepositEarly));
+            dep(&mut l, &j, 50, 9).unwrap();
+            close(&mut l, F);
+            let p = l.perps().unwrap();
+            assert!(p.engine_v2_state().is_some() && !p.upgraded(), "the request still pends: no upgrade");
+            // F+1, F+2: still draining.
+            close(&mut l, F + 1);
+            l.set_height(F + 2);
+            assert_eq!(refusal(&l, &w2), pe(PerpError::UpgradePending));
+            // The proof of 0..=F+1 under the V2 image (its window ends past F) pays the request.
+            let pay = all_paid(&l, F + 1);
+            assert_eq!(pay.len(), 1);
+            let v1 = proof_under(&l, &ENGINE, 0, F + 1, pay.clone());
+            assert!(matches!(refusal(&l, &v1), TxError::Perps(PerpError::ProofRefused(_))), "the V1 image past F");
+            app(&mut l, |l| proof_under(l, &ENGINE_V2_HC, 0, F + 1, pay)).unwrap();
+            let held = l.perps().unwrap().collateral_held();
+            assert_eq!(held, u128::from(2 * RAND + 9 - 7));
+            close(&mut l, F + 2);
+            let p = l.perps().unwrap();
+            assert_eq!(p.upgraded_height(), Some(F + 3), "fixed at the close that left nothing pending");
+            assert!(p.upgraded());
+            // The pool of block F+3 takes withdrawals again, and the upgrade block opens with it.
+            l.set_height(F + 3);
+            assert_eq!(l.validate(&w2, &StubExecutor), Ok(()));
+            apply(&mut l, &w2).unwrap();
+            close(&mut l, F + 3);
+            let (_, words) = l.take_perp_block_words().unwrap();
+            assert_eq!(&words[..3], &[6, held as u32, (held >> 32) as u32], "the Upgrade first");
+            assert_eq!(words[3], 4, "then the block's own inputs (the withdrawal, tag 4)");
+            // Once: the next block does not repeat it.
+            close(&mut l, F + 4);
+            let (_, words) = l.take_perp_block_words().unwrap();
+            assert_ne!(words[0], 6);
+            assert_eq!(l.perps().unwrap().upgraded_height(), Some(F + 3));
+        }
+
+        /// With no request pending at `F`, the upgrade is fixed at `F`'s close for `F + 1`: block
+        /// `F` is always in the drain.
+        #[test]
+        fn with_nothing_pending_the_upgrade_is_the_block_after_the_fork_height() {
+            const F: u64 = 3;
+            let mut l = forked(F);
+            dep(&mut l, &kp(50), 10, RAND).unwrap();
+            for h in 1..F {
+                close(&mut l, h);
+            }
+            l.set_height(F);
+            let w = bare(signed(CHAIN, &kp(50), withdraw(&kp(50), 1, 1, F as u32)));
+            assert_eq!(refusal(&l, &w), pe(PerpError::UpgradePending), "block F is in the drain");
+            close(&mut l, F);
+            assert_eq!(l.perps().unwrap().upgraded_height(), Some(F + 1));
+        }
+
+        /// The Upgrade counts toward `max_block_inputs`.
+        #[test]
+        fn the_upgrade_takes_one_of_the_blocks_input_slots() {
+            let mut l = forked(2);
+            l.set_perps(Some(Perps::from_config(&PerpsConfig { max_block_inputs: 2, ..sample_config() })));
+            close(&mut l, 1);
+            close(&mut l, 2);
+            assert_eq!(l.perps().unwrap().upgraded_height(), Some(3));
+            l.set_height(3);
+            app(&mut l, |l| refundable(l, &kp(50), 10, RAND, 1)).unwrap();
+            assert_eq!(app(&mut l, |l| refundable(l, &kp(51), 20, RAND, 2)), Err(pe(PerpError::BlockFull)), "the Upgrade holds the other");
+            close(&mut l, 3);
+            l.set_height(4);
+            app(&mut l, |l| refundable(l, &kp(51), 20, RAND, 2)).unwrap();
+            app(&mut l, |l| refundable(l, &kp(52), 30, RAND, 3)).unwrap();
+        }
+
+        /// From the upgrade on: a plain deposit is refused `RefundableDepositRequired`, a
+        /// refundable one is recorded as tag 7 with its request, no 15-account cap, and it shares
+        /// the cap of 8 pending requests with withdrawals. A refund is paid as a note and the
+        /// supply audit holds; a request the proof does not list is settled with nothing paid.
+        #[test]
+        fn refundable_deposits_replace_deposits_after_the_upgrade_and_are_refunded_as_notes() {
+            let mut l = forked(2);
+            close(&mut l, 1);
+            close(&mut l, 2);
+            l.set_height(3);
+            assert_eq!(refusal(&l, &deposit(&l, &kp(50), 10, RAND)), pe(PerpError::RefundableDepositRequired));
+            let tx = refundable(&l, &kp(50), 10, RAND, 1);
+            apply(&mut l, &tx).unwrap();
+            close(&mut l, 3);
+            let (_, words) = l.take_perp_block_words().unwrap();
+            assert_eq!(&words[..3], &[6, 0, 0], "the Upgrade with an empty pool");
+            assert_eq!(words[3], 7, "the refundable deposit's tag");
+            assert_eq!(&words[4..12], &id(&kp(50)));
+            assert_eq!((words[12], words[13]), (RAND as u32, 0));
+            assert_eq!(&words[14..22], &request(&tx));
+            let p = l.perps().unwrap();
+            assert_eq!(p.refunds().count(), 1);
+            assert!(p.pending_request(&request(&tx)).is_some());
+            // Sixteen accounts: past V1's lifetime cap of 15. The pending cap of 8 refuses the 9th.
+            let mut pending = 1;
+            for i in 1..20u8 {
+                l.set_height(3 + u64::from(i));
+                let t = refundable(&l, &kp(50 + i), 100 * u32::from(i), 5, 100 + u32::from(i));
+                let r = apply(&mut l, &t);
+                if pending < MAX_PERP_PAYOUTS {
+                    r.unwrap();
+                    pending += 1;
+                } else {
+                    assert_eq!(r, Err(pe(PerpError::TooManyWithdrawals)));
+                }
+                close(&mut l, 3 + u64::from(i));
+            }
+            // A proof pays the first refund in full and lists none of the others: they are settled.
+            let to = l.perps().unwrap().last_recorded_height().min(8);
+            let first = PerpPayout { request: request(&tx), amount: RAND };
+            let leaves = l.tree.remaining();
+            l.set_height(23);
+            app(&mut l, |l| proof_under(l, &ENGINE_V2_HC, 0, to, vec![first])).unwrap();
+            assert_eq!(leaves - l.tree.remaining(), 1, "one note");
+            let cm = StubExecutor.note_commitment(&recipient().pk, &PERP_FROM, RAND, 0, 3, &{
+                let mut r = [6u32; 8];
+                r[7] = 1;
+                r
+            });
+            assert!(l.has_commitment(&cm), "the refund note, the request's opening");
+            let p = l.perps().unwrap();
+            assert!(p.refunds().all(|(_, w)| w.height > to), "covered refunds are settled");
+            let a = l.audit();
+            assert!(a.invariant_holds(), "{a:?}");
+            assert_eq!(a.perps_rand_out, RAND);
+            // Sixteen accounts can now exist (the cap applies only before the upgrade).
+            for i in 30..47u8 {
+                l.set_height(u64::from(i));
+                if l.perps().unwrap().pending_requests() >= MAX_PERP_PAYOUTS {
+                    break;
+                }
+                app(&mut l, |l| refundable(l, &kp(i + 100), 2000 + 10 * u32::from(i), 5, 500 + u32::from(i))).unwrap();
+                close(&mut l, u64::from(i));
+            }
+        }
+
+        /// Before the upgrade the 15-account cap holds; from it, it does not.
+        #[test]
+        fn the_account_cap_is_dropped_at_the_upgrade() {
+            let mut l = forked(100);
+            for i in 0..MAX_ACCOUNTS as u8 {
+                dep(&mut l, &kp(50 + i), 10 * (u32::from(i) + 1), 5).unwrap();
+            }
+            assert_eq!(dep(&mut l, &kp(90), 900, 5), Err(pe(PerpError::TooManyAccounts)));
+            let mut l = forked(2);
+            for i in 0..MAX_ACCOUNTS as u8 {
+                dep(&mut l, &kp(50 + i), 10 * (u32::from(i) + 1), 5).unwrap();
+            }
+            close(&mut l, 1);
+            close(&mut l, 2);
+            l.set_height(3);
+            app(&mut l, |l| refundable(l, &kp(90), 900, 5, 1)).unwrap();
+            assert_eq!(l.perps().unwrap().accounts.len(), MAX_ACCOUNTS + 1);
+        }
+
+        /// Without the fork (every chain today) a refundable deposit is never taken.
+        #[test]
+        fn without_the_fork_a_refundable_deposit_is_refused() {
+            let l = ledger_with(true);
+            assert_eq!(refusal(&l, &refundable(&l, &kp(50), 10, RAND, 1)), pe(PerpError::RefundableDepositEarly));
+        }
+
+        /// hc by window end: a window ending below `F` is the genesis image's, one ending at or
+        /// past `F` the fork's — on both sides of `F`, each image refused where it is not due.
+        #[test]
+        fn the_image_is_chosen_by_the_windows_end() {
+            const F: u64 = 4;
+            let mut l = forked(F);
+            dep(&mut l, &kp(50), 10, RAND).unwrap();
+            for h in 1..=F + 1 {
+                close(&mut l, h);
+            }
+            l.set_height(F + 2);
+            assert_eq!(engine_for_window(&l, F - 1), Some((ENGINE, 0)));
+            assert_eq!(engine_for_window(&l, F), Some((ENGINE_V2_HC, 14)));
+            let refused = |tx: &Transaction| matches!(refusal(&l, tx), TxError::Perps(PerpError::ProofRefused(_)));
+            assert!(refused(&proof_under(&l, &ENGINE_V2_HC, 0, F - 1, vec![])), "V2 below F");
+            assert_eq!(l.validate(&proof_under(&l, &ENGINE, 0, F - 1, vec![]), &StubExecutor), Ok(()));
+            assert!(refused(&proof_under(&l, &ENGINE, 0, F, vec![])), "V1 at F");
+            assert_eq!(l.validate(&proof_under(&l, &ENGINE_V2_HC, 0, F, vec![]), &StubExecutor), Ok(()));
+            // Without the fork the V1 image proves every window.
+            let mut plain = ledger_with(true);
+            dep(&mut plain, &kp(50), 10, RAND).unwrap();
+            for h in 1..=F + 1 {
+                close(&mut plain, h);
+            }
+            plain.set_height(F + 2);
+            assert_eq!(plain.validate(&proof_under(&plain, &ENGINE, 0, F + 1, vec![]), &StubExecutor), Ok(()));
+        }
+
+        /// The heartbeat on move (sparse windows): from the fork on an input-less block is
+        /// recorded when the fresh median moves more than 62 bps from the mirrored mark, or a
+        /// market becomes priced or unpriced, at most once per 10 heights; the mirror follows the
+        /// V1 median before the upgrade and the breaker after it.
+        #[test]
+        fn a_move_past_the_threshold_records_a_heartbeat_at_most_once_per_ten_heights() {
+            let mut l = forked(2);
+            let c = PerpsConfig { sparse_windows: true, max_window_heights: 1_000, ..sample_config() };
+            l.set_perps(Some(Perps::from_config(&c)));
+            let mut n = 0;
+            let mut price = |l: &mut Ledger, h: u64, v: u64| {
+                l.set_height(h);
+                n += 1;
+                apply(l, &oracle(&kp(3), &[(0, v)], n)).unwrap();
+            };
+            let recorded = |l: &mut Ledger, h: u64| {
+                close(l, h);
+                l.take_perp_block_words().is_some()
+            };
+            price(&mut l, 1, 1_000_000);
+            assert!(!recorded(&mut l, 1), "below the fork: elided as before");
+            price(&mut l, 2, 1_000_000);
+            assert!(recorded(&mut l, 2), "at F the market turns priced in the mirror: recorded");
+            assert_eq!(l.perps().unwrap().engine_v2_state().unwrap().marks[&0], AppliedMark { mark: 1_000_000, priced: true });
+            // Block 3 is the upgrade's (always recorded); the breaker applies from it.
+            assert_eq!(l.perps().unwrap().upgraded_height(), Some(3));
+            price(&mut l, 3, 1_000_000);
+            assert!(recorded(&mut l, 3));
+            // A move of 62 bps exactly is not past the threshold; 63 is, but the rate limit
+            // (last move heartbeat at 2) holds it until height 12.
+            price(&mut l, 4, 1_006_200);
+            assert!(!recorded(&mut l, 4), "62 bps is not more than 62");
+            price(&mut l, 5, 1_006_300);
+            assert!(!recorded(&mut l, 5), "rate-limited: 3 heights after the last");
+            price(&mut l, 12, 1_006_300);
+            assert!(recorded(&mut l, 12), "10 heights after the last: recorded");
+            let mark = l.perps().unwrap().engine_v2_state().unwrap().marks[&0].mark;
+            assert_eq!(mark, breaker_mark(1_000_000, 1_006_300, 500), "the breaker's step from the last mark");
+            price(&mut l, 13, 2_000_000);
+            assert!(!recorded(&mut l, 13), "rate-limited again");
+            assert_eq!(l.perps().unwrap().engine_v2_state().unwrap().last_move_heartbeat, Some(12));
+            // Without the fork the same prices record nothing.
+            let mut plain = ledger_with(true);
+            plain.set_perps(Some(Perps::from_config(&c)));
+            for (h, v) in [(1u64, 1_000_000u64), (2, 1_000_000), (12, 1_006_300), (25, 2_000_000)] {
+                plain.set_height(h);
+                apply(&mut plain, &oracle(&kp(3), &[(0, v)], h)).unwrap();
+                close(&mut plain, h);
+                assert!(plain.take_perp_block_words().is_none(), "height {h}");
+            }
+        }
+
+        /// The breaker: half the maintenance rate per close, at least 1; a market never priced
+        /// takes the median as it is.
+        #[test]
+        fn the_breaker_mark_matches_the_contract() {
+            assert_eq!(breaker_mark(0, 777, 250), 777);
+            // BTC-PERP: 250 bps, step = floor(floor(last * 250 / 10000) / 2).
+            assert_eq!(breaker_mark(100_000, 200_000, 250), 100_000 + 1_250);
+            assert_eq!(breaker_mark(100_000, 50_000, 250), 100_000 - 1_250);
+            assert_eq!(breaker_mark(100_000, 100_900, 250), 100_900, "inside the step: the median");
+            assert_eq!(breaker_mark(10, 1_000, 250), 11, "at least 1");
+        }
+
+        /// The stored row: the fork's state rides a fourth trailer, written only once it exists
+        /// (so a v0.8.9 node reads every row below the fork), and reads back exactly — a restart
+        /// between `F` and the upgrade, and after it, continues to the same roots.
+        #[test]
+        fn a_restart_in_the_drain_and_after_the_upgrade_continues_to_the_same_roots() {
+            const F: u64 = 3;
+            let run = |restart: bool| {
+                let mut l = forked(F);
+                let k = kp(50);
+                dep(&mut l, &k, 10, RAND).unwrap();
+                close(&mut l, 1);
+                l.set_height(2);
+                apply(&mut l, &bare(signed(CHAIN, &k, withdraw(&k, 1, 7, 2)))).unwrap();
+                close(&mut l, 2);
+                let row = l.perps().unwrap().encode_persisted();
+                assert!(!row.windows(16).any(|w| w == PERSISTED_EXT_TAG_4), "no fourth trailer below F");
+                let mut roots = Vec::new();
+                for h in F..F + 8 {
+                    l.set_height(h);
+                    if h == F + 2 {
+                        let pay = all_paid(&l, h - 1);
+                        app(&mut l, |l| proof_under(l, &ENGINE_V2_HC, 0, h - 1, pay)).unwrap();
+                    }
+                    if l.perps().unwrap().upgraded() && h == F + 4 {
+                        app(&mut l, |l| refundable(l, &kp(51), 70, 5, 1)).unwrap();
+                    }
+                    close(&mut l, h);
+                    if restart {
+                        let row = l.perps().unwrap().encode_persisted();
+                        assert!(row.windows(16).any(|w| w == PERSISTED_EXT_TAG_4));
+                        let back = Perps::decode_persisted(&row).unwrap();
+                        assert_eq!(&back, l.perps().unwrap(), "height {h}: the row reads back");
+                        l.set_perps(Some(back));
+                    }
+                    roots.push(l.state_root());
+                }
+                (roots, l.perps().unwrap().upgraded_height())
+            };
+            let (a, ua) = run(false);
+            let (b, ub) = run(true);
+            assert_eq!(a, b);
+            assert_eq!(ua, Some(F + 3));
+            assert_eq!(ub, ua);
+        }
     }
 }

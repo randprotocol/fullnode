@@ -6096,6 +6096,7 @@ pub(crate) mod fixtures {
             engine_program_log_height: 0,
             max_pending_digests: 0,
             state_proof_keys: Vec::new(),
+            engine_v2: None,
             markets: vec![randprotocol_core::ledger::perps::MarketSpec {
                 id: 0,
                 symbol: "BTC-PERP".into(),
@@ -9916,6 +9917,75 @@ mod tests {
         // A database written before the key existed reads as `(0, 0)`, like the supply.
         s.db.delete_cf(s.cf(CF_META), META_FAUCET_EPOCH).unwrap();
         assert_eq!(s.faucet_epoch_counters().unwrap(), (0, 0));
+    }
+
+    /// The perps engine-v2 fork across a restart: the fork entry is outside the store (the
+    /// activation table, or the genesis section), so `reload_ledger` restores it from the genesis
+    /// state as it does the hardening height; the fork's state (`Perps::v2`: the upgrade, the
+    /// mirrored marks, the pending refunds) rides the stored perps row and reads back. A node
+    /// restarted in the drain and after the upgrade comes back with the same ledger, and the
+    /// audit replays the chain from genesis to the same roots. Below the fork height the row is
+    /// byte-identical to a chain without the fork.
+    #[test]
+    fn the_engine_v2_fork_and_its_state_survive_a_restart_and_replay() {
+        use randprotocol_core::ledger::perps;
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::open(dir.path()).unwrap();
+        let fork = perps::EngineV2Fork {
+            fork_height: 2,
+            hc: perps::ENGINE_V2_HC,
+            program_log_height: 14,
+            heartbeat_move_bps: 62,
+            heartbeat_min_heights: 10,
+        };
+        let plain = perps_genesis(7);
+        let mut gs = perps_genesis(7);
+        gs.ledger.set_perps_engine_v2(Some(fork));
+        s.init_genesis(&gs).unwrap();
+        let mut ledger = gs.ledger.clone();
+        let mut unforked = plain.ledger.clone();
+        let trader = key(9);
+        let d1 = perp_deposit_tx(&ledger, &trader, 300, 5_000);
+        let b1 = make_perps_block(&gs.block, &mut ledger, vec![d1.clone()], &key(1));
+        let _ = make_perps_block(&plain.block, &mut unforked, vec![d1], &key(1));
+        s.commit(std::slice::from_ref(&b1), &ledger, &[], &StubExecutor).unwrap();
+        assert_eq!(ledger.state_root(), unforked.state_root(), "below the height the root is unchanged");
+        assert_eq!(s.get_meta_raw(META_PERPS).unwrap(), Some(unforked.perps().unwrap().encode_persisted_head()), "and the row");
+
+        // Block 2, the fork height: a withdrawal request is refused (the drain), and with none
+        // pending the close fixes the upgrade for block 3.
+        ledger.set_height(2);
+        let w = perp_withdraw_tx(7, &trader, 1, 10, 1);
+        assert!(matches!(ledger.validate(&w, &StubExecutor), Err(randprotocol_core::TxError::Perps(perps::PerpError::UpgradePending))));
+        let b2 = make_perps_block(&b1, &mut ledger, vec![], &key(1));
+        s.commit(std::slice::from_ref(&b2), &ledger, &[], &StubExecutor).unwrap();
+        assert_eq!(ledger.perps().unwrap().upgraded_height(), Some(3));
+        let reloaded = crate::node::reload_ledger(&s, &gs, &StubExecutor).unwrap();
+        assert_eq!(reloaded.perps_engine_v2(), Some(&fork), "the fork entry is restored");
+        assert_eq!(reloaded.state_root(), ledger.state_root());
+        assert_eq!(reloaded, ledger);
+
+        // Block 3, the upgrade block: a refundable deposit, recorded after the Upgrade.
+        let recipient = randprotocol_core::notes::ShieldedAddress { pk: [4; 8], kem_ek: vec![6; randprotocol_core::notes::KEM_EK_BYTES] };
+        let refundable = {
+            let action = Action::PerpDepositRefundable {
+                trading_key: key(10).public_key().clone(),
+                recipient,
+                r: [77; 8],
+                time: 2,
+                envelope: env(0x56),
+            };
+            StubExecutor::bound(Transaction::shielded(7, v3_bundle(&ledger, 400, RPL2_FEE, (5_000, 0, 0)), action))
+        };
+        let b3 = make_perps_block(&b2, &mut ledger, vec![refundable], &key(1));
+        assert_eq!(b3.perp_words.as_ref().map(|(_, w)| w[0]), Some(6), "the Upgrade first");
+        s.commit(std::slice::from_ref(&b3), &ledger, &[], &StubExecutor).unwrap();
+        assert_eq!(ledger.perps().unwrap().refunds().count(), 1);
+        let reloaded = crate::node::reload_ledger(&s, &gs, &StubExecutor).unwrap();
+        assert_eq!(reloaded, ledger, "the refund and the upgrade read back");
+        assert_eq!(reloaded.state_root(), ledger.state_root());
+        assert_eq!(s.verify_chain(&gs, VerifyMode::Quick, &StubExecutor).unwrap().problem, None, "the audit replays across the fork");
+        drop(dir);
     }
 
     /// The hardening fork (monorepo #94): the per-minter faucet counters are consensus state

@@ -145,9 +145,30 @@ pub struct PerpsState {
     /// when unset (chain 21) or from a node that predates the field. Set, a proof of any other
     /// shape is refused by every node, so `rand perp prove` proves at the canonical shape only.
     pub state_proof_keys: Vec<randprotocol_core::confidential::ProofShape>,
+    /// Engine v2 fork (`rand_getPerps.engine_v2`): the V2 image's hc, the fork height (a window
+    /// ending at or above it is verified against that hc) and its program height. `None` on a
+    /// chain without the fork, or from a node that predates the field.
+    pub engine_v2: Option<(Word8, u64, u8)>,
+    /// Engine v2 fork: the block that records the `Upgrade` (`rand_getPerps.upgraded_height`);
+    /// from it on a deposit must be `PerpDepositRefundable`. `None` before it, and without the fork.
+    pub upgraded_height: Option<u64>,
 }
 
 impl PerpsState {
+    /// The program commitment a state proof over a window ending at `to_height` is verified
+    /// against: the V2 image's from the fork height on, the genesis `engine_hc` before it.
+    pub fn hc_for(&self, to_height: u64) -> Word8 {
+        match self.engine_v2 {
+            Some((hc, fork_height, _)) if to_height >= fork_height => hc,
+            _ => self.engine_hc,
+        }
+    }
+
+    /// Whether the chain has fixed its engine-v2 upgrade: every deposit is then refundable.
+    pub fn upgraded(&self) -> bool {
+        self.upgraded_height.is_some()
+    }
+
     /// Decode `rand_getPerps`; a chain without the `perps` section (`{"enabled": false}`) is an
     /// error, since every perp action is refused there.
     pub fn from_json(v: &Value) -> Result<PerpsState> {
@@ -184,6 +205,21 @@ impl PerpsState {
                     })
                     .collect::<Result<_>>()?,
                 None => Vec::new(),
+            },
+            engine_v2: match &v["engine_v2"] {
+                Value::Null => None,
+                e => Some((
+                    word8_of(&e["hc"], "rand_getPerps.engine_v2.hc")?,
+                    u64_of(&e["fork_height"], "engine_v2.fork_height")?,
+                    match &e["program_log_height"] {
+                        Value::Null => 0,
+                        h => u8::try_from(u64_of(h, "engine_v2.program_log_height")?)?,
+                    },
+                )),
+            },
+            upgraded_height: match &v["upgraded_height"] {
+                Value::Null => None,
+                h => Some(u64_of(h, "upgraded_height")?),
             },
         })
     }
@@ -426,12 +462,65 @@ pub async fn submit_perp_deposit(
     chain_id: u64,
     wait: bool,
 ) -> Result<Submission> {
-    if amount == 0 {
-        bail!("a deposit of 0 credits nothing");
-    }
     let action = Action::PerpDeposit {
         trading_key: trading_key.clone(),
     };
+    submit_perp_deposit_action(
+        rpc, w, store, action, amount, collateral_asset, fee, profile, proving, chain_id, wait,
+    )
+    .await
+}
+
+/// Engine v2 fork: a deposit of `amount` into the account `trading_key` owns that names its own
+/// refund — the note the chain pays back to this wallet when the engine cannot seat the account
+/// (durian.market engine-v2 contract §4): [`PERP_FROM`], the collateral `asset`, `time` (a chain
+/// height in the bundle time window) and a fresh blinding, with the envelope sealed to this
+/// wallet — a withdrawal request's opening ([`withdraw_action`]). The form every deposit takes
+/// once `rand_getPerps` reports `upgraded_height`. Returns the action and the refund note.
+pub fn refundable_deposit_action(
+    w: &Wallet,
+    trading_key: &PublicKey,
+    amount: u64,
+    asset: u32,
+    time: u32,
+    format: EnvelopeFormat,
+) -> Result<(Action, Note)> {
+    if amount == 0 {
+        bail!("a deposit of 0 credits nothing");
+    }
+    let recipient = w.address.clone();
+    let note = Note::new(recipient.pk, PERP_FROM, amount, asset, time);
+    let envelope = seal_note_as(format, &w.vk, &recipient, &note, &TxKey::random(), "")
+        .map_err(|e| anyhow!("sealing the refund envelope: {e}"))?;
+    let action = Action::PerpDepositRefundable {
+        trading_key: trading_key.clone(),
+        recipient,
+        r: note.r,
+        time,
+        envelope,
+    };
+    Ok((action, note))
+}
+
+/// [`submit_perp_deposit`] with the deposit action given — a `PerpDeposit` or (engine v2 fork) a
+/// `PerpDepositRefundable` ([`refundable_deposit_action`]); the bundle is the same either way.
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_perp_deposit_action(
+    rpc: &RpcClient,
+    w: &Wallet,
+    store: &mut NoteStore,
+    action: Action,
+    amount: u64,
+    collateral_asset: u32,
+    fee: u64,
+    profile: FriProfile,
+    proving: &Proving,
+    chain_id: u64,
+    wait: bool,
+) -> Result<Submission> {
+    if amount == 0 {
+        bail!("a deposit of 0 credits nothing");
+    }
     if collateral_asset == 0 {
         return wallet::submit(
             rpc,
@@ -730,7 +819,8 @@ pub async fn prove_and_submit_state_proof_shaped(
         .with_context(|| format!("reading the engine image {}", image.display()))?;
     let program = randprotocol_zkvm::codec::program_from_bytes(&bytes)
         .map_err(|e| anyhow!("{} is not a program image: {e}", image.display()))?;
-    check_image_hc(&program, &state.engine_hc)?;
+    // Engine v2 fork: the image is held to the hc the chain verifies this window against.
+    check_image_hc(&program, &state.hc_for(job.to_height))?;
     let mut witness = job_witness(job);
     let tier = if canonical {
         if tier.is_some_and(|t| t != state.max_tier) {
@@ -1042,6 +1132,8 @@ mod tests {
             engine_program_log_height: 0,
             pending_heights: pending,
             state_proof_keys: Vec::new(),
+            engine_v2: None,
+            upgraded_height: None,
         }
     }
 

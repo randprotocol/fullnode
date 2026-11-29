@@ -851,7 +851,7 @@ impl Mempool {
     /// the genesis pin) — so a proof refused for free never spends a token. A cold proof of this
     /// chain's canonical shape is `Canonical`; any other cold proof `Foreign`.
     fn state_proof_cost(tx: &Transaction, ledger: &Ledger, executor: &dyn ConfidentialExecutor) -> ProofCost {
-        let (Action::PerpStateProof { proof, .. }, Some(p)) = (&tx.action, ledger.perps()) else { return ProofCost::Free };
+        let (Action::PerpStateProof { proof, to_height, .. }, Some(p)) = (&tx.action, ledger.perps()) else { return ProofCost::Free };
         let Some(shape) = executor.perp_proof_shape(proof) else { return ProofCost::Free };
         if executor.perp_key_ready(&shape) {
             return ProofCost::Free;
@@ -860,7 +860,12 @@ impl Mempool {
             return ProofCost::Free;
         };
         let c = &p.config;
-        if !executor.perp_proof_admissible(proof, &c.engine_hc, c.max_tier, &segment, c.engine_program_log_height) {
+        // Engine v2 fork: the image this window is verified against (the fork's from its height on).
+        let Some((engine_hc, plh)) = randprotocol_core::ledger::perps::engine_for_window(ledger, *to_height) else {
+            return ProofCost::Free;
+        };
+        let plh = if c.engine_program_log_height == 0 { 0 } else { plh };
+        if !executor.perp_proof_admissible(proof, &engine_hc, c.max_tier, &segment, plh) {
             return ProofCost::Free;
         }
         if executor.perp_shape_canonical(&shape) {
@@ -4663,6 +4668,76 @@ mod tests {
         assert_eq!(m.candidates(&after, 10), vec![], "never offered again");
         m.prune(&after);
         assert!(m.is_empty(), "the stale request left the pool at the tip that made it stale");
+    }
+
+    /// Engine v2 fork: what the pool holds across the fork height and the upgrade. A withdrawal
+    /// request pooled below the height is not mined in the drain — the proposer's trial apply
+    /// refuses it `UpgradePending`, which is not permanent — and stays pooled; a plain deposit
+    /// pooled before the upgrade leaves at the prune of the tip that fixes it
+    /// (`RefundableDepositRequired`), and is never offered again. The withdrawal is mined in the
+    /// upgrade block.
+    #[test]
+    fn across_the_engine_v2_upgrade_the_pool_drops_old_deposits_and_holds_drained_withdrawals() {
+        use fixtures::{key, make_perps_block, perp_deposit_tx, perp_withdraw_tx};
+        use randprotocol_core::ledger::perps::{self, PerpError};
+        let mut gs = fixtures::perps_genesis(7);
+        gs.ledger.set_perps_engine_v2(Some(perps::EngineV2Fork {
+            fork_height: 3,
+            hc: perps::ENGINE_V2_HC,
+            program_log_height: 14,
+            heartbeat_move_bps: 62,
+            heartbeat_min_heights: 10,
+        }));
+        let mut l = gs.ledger.clone();
+        let trader = key(50);
+        let first = perp_deposit_tx(&l, &trader, 300, 5_000_000);
+        let b1 = make_perps_block(&gs.block, &mut l, vec![first], &key(1));
+        let b2 = make_perps_block(&b1, &mut l, vec![], &key(1));
+        // At tip 2 both are good: the pool's ledger is below the height.
+        let w = perp_withdraw_tx(7, &trader, 1, 1_000, 2);
+        let d = perp_deposit_tx(&l, &key(51), 400, 5_000_000);
+        let mut m = Mempool::new(100);
+        m.insert(w.clone(), &l, &StubExecutor).unwrap();
+        m.insert(d.clone(), &l, &StubExecutor).unwrap();
+        // A second deposit the block 3 proposer leaves out (its block is full, say).
+        let left = perp_deposit_tx(&l, &key(53), 600, 5_000_000);
+        m.insert(left.clone(), &l, &StubExecutor).unwrap();
+        // Block 3, the fork height: the trial apply refuses the withdrawal (the drain) and takes
+        // the deposit (V1 still); with nothing pending its close fixes the upgrade for block 4.
+        let mut building = l.clone();
+        building.set_height(3);
+        let mut mined = Vec::new();
+        for tx in m.block_candidates(&l).into_iter().filter(|t| t.hash() != left.hash()) {
+            let mut trial = building.clone();
+            match trial.apply_tx(&tx, &key(1).address(), &StubExecutor) {
+                Ok(_) => {
+                    building = trial;
+                    mined.push(tx.hash());
+                }
+                Err(e) => {
+                    assert_eq!(tx.hash(), w.hash(), "only the withdrawal is refused: {e:?}");
+                    assert_eq!(e, TxError::Perps(PerpError::UpgradePending));
+                    assert!(!crate::admission::is_permanent(&e));
+                }
+            }
+        }
+        assert_eq!(mined, vec![d.hash()]);
+        let _ = make_perps_block(&b2, &mut l, vec![d.clone()], &key(1));
+        assert_eq!(l.perps().unwrap().upgraded_height(), Some(4));
+        m.remove(&mined);
+        m.prune(&l);
+        assert_eq!(m.len(), 1, "the withdrawal stays pooled; the left-out deposit is gone");
+        assert!(m.block_candidates(&l).iter().all(|t| t.hash() != left.hash()));
+        // A plain deposit pooled now, or still pooled from before, is gone at the prune.
+        let late = perp_deposit_tx(&l, &key(52), 500, 5_000_000);
+        assert_eq!(Mempool::applies(&late, &late.commitments(), None, &l).unwrap_err(), TxError::Perps(PerpError::RefundableDepositRequired));
+        assert!(m.insert(late, &l, &StubExecutor).is_err(), "not pooled after the upgrade");
+        // Block 4, the upgrade block: the withdrawal is mined.
+        let offered = m.block_candidates(&l);
+        assert_eq!(offered, vec![w.clone()]);
+        let mut trial = l.clone();
+        trial.set_height(4);
+        trial.apply_tx(&w, &key(1).address(), &StubExecutor).expect("the upgrade block takes it");
     }
 
     /// A trader's signed order at `nonce` (fee 0, bundle-less), for the RPL-3 pool tests.

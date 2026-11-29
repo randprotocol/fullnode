@@ -397,7 +397,12 @@ pub fn is_permanent(e: &TxError) -> bool {
             | P::WithdrawalPending
             | P::RequestOutsideWindow { .. }
             // PERP-5: the log drains with the next proof.
-            | P::DigestLogFull { .. } => false,
+            | P::DigestLogFull { .. }
+            // Engine v2 fork: the drain ends at the upgrade; the two deposit forms are each good
+            // on one side of it, a state this node may be a block behind.
+            | P::UpgradePending
+            | P::RefundableDepositRequired
+            | P::RefundableDepositEarly => false,
         };
     }
     // The Dilithium2 co-signature's verdicts (bridge hardening B3). Every other bridge verdict
@@ -1577,6 +1582,10 @@ mod tests {
             P::AccountBlockFull,
             P::WithdrawalPending,
             P::RequestOutsideWindow { height: 3, from: 0, to: 2 },
+            // Engine v2 fork: each side of the upgrade, which a node may be a block behind.
+            P::UpgradePending,
+            P::RefundableDepositRequired,
+            P::RefundableDepositEarly,
         ] {
             assert!(!is_permanent(&TxError::Perps(e.clone())), "{e} moves with the chain");
         }

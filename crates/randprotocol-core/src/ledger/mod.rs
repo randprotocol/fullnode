@@ -850,6 +850,12 @@ pub struct Ledger {
     /// restored by `reload_ledger`, outside the state root and equality. `None` on every chain
     /// whose height is not set; chain 22's is block 900 000 (v0.8.9).
     hardening_from: Option<u64>,
+    /// The perps engine-v2 fork (`perps::ENGINE_V2_ACTIVATIONS`, else a genesis
+    /// `perps.engine_v2`; monorepo #103, #104, #105, #107, #110): its height, the V2 image's pin
+    /// and the heartbeat values. `hardening_from`'s twin — set by `Genesis::build` once the
+    /// genesis hash exists, restored by `reload_ledger`, outside the state root and equality.
+    /// `None` on every chain without one; chain 22's is unset in this build.
+    perps_engine_v2: Option<perps::EngineV2Fork>,
     /// Issue #168: genesis `program_state.reference_block_window` — how many closed blocks an
     /// `InvokeAt` may name as its reference block; 0, chain 21 and every chain cut before the
     /// field, is off. A parameter like `refuse_panicked_invokes`: outside the state root and
@@ -1049,6 +1055,7 @@ impl Ledger {
             refuse_panicked_invokes: false,
             open_mint_from: None,
             hardening_from: None,
+            perps_engine_v2: None,
             reference_block_window: 0,
             block_facts: VecDeque::new(),
             proof_window_blocks: None,
@@ -1129,6 +1136,7 @@ impl Ledger {
             refuse_panicked_invokes: false,
             open_mint_from: None,
             hardening_from: None,
+            perps_engine_v2: None,
             reference_block_window: 0,
             block_facts: VecDeque::new(),
             proof_window_blocks: None,
@@ -2071,6 +2079,18 @@ impl Ledger {
         self.hardening_from = height;
     }
 
+    /// The perps engine-v2 fork this ledger runs with (`perps::ENGINE_V2_ACTIVATIONS`, or the
+    /// genesis section's), `None` on a chain without one or with its height unset.
+    pub fn perps_engine_v2(&self) -> Option<&perps::EngineV2Fork> {
+        self.perps_engine_v2.as_ref()
+    }
+
+    /// Set by `Genesis::build` from `perps::engine_v2_activation` of the genesis hash (else the
+    /// section's `engine_v2`), and by `reload_ledger` on every restart; the tests' hook.
+    pub fn set_perps_engine_v2(&mut self, fork: Option<perps::EngineV2Fork>) {
+        self.perps_engine_v2 = fork;
+    }
+
     /// Whether the block being applied (`height`) is at or past the hardening fork's height
     /// (monorepo #93, #94, #98, #100; the rules are listed at `staking::HARDENING_ACTIVATIONS`).
     /// `false` on every chain without an activation, where nothing the fork adds is read.
@@ -2598,7 +2618,8 @@ impl Ledger {
             Action::TokenBurn { .. }
             | Action::BridgeBurn { .. }
             | Action::Invoke { .. } | Action::InvokeAt { .. }
-            | Action::PerpDeposit { .. } => {}
+            | Action::PerpDeposit { .. }
+            | Action::PerpDepositRefundable { .. } => {}
             // Multisig: a create and a deposit may set all three, like an `Invoke`; the module's
             // own rules decide what the burn funds (`multisig::validate`, after its gate).
             Action::CreateMultisig { .. } | Action::MultisigDeposit { .. } => {}
@@ -3195,6 +3216,7 @@ impl Ledger {
             // A deposit's bundle proof is the common path's, after this; a state proof's STARK
             // is step 10's, over the segment returned here.
             a @ (Action::PerpDeposit { .. }
+            | Action::PerpDepositRefundable { .. }
             | Action::PerpOrder { .. }
             | Action::PerpCancel { .. }
             | Action::PerpWithdraw { .. }
@@ -3597,6 +3619,7 @@ impl Ledger {
             // advance the proved root and pay the withdrawals). Every refusal was decided by
             // `validate_inner`.
             a @ (Action::PerpDeposit { .. }
+            | Action::PerpDepositRefundable { .. }
             | Action::PerpOrder { .. }
             | Action::PerpCancel { .. }
             | Action::PerpWithdraw { .. }
@@ -6648,6 +6671,7 @@ pub(crate) mod tests {
             engine_program_log_height: 0,
             max_pending_digests: 0,
             state_proof_keys: Vec::new(),
+            engine_v2: None,
             markets: vec![perps::MarketSpec {
                 id: 0,
                 symbol: "X-PERP".into(),

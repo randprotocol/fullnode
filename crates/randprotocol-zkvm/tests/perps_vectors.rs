@@ -53,3 +53,31 @@ fn the_multi_chunk_digests_are_pinned_with_the_real_poseidon2() {
     assert_ne!(ours["digest_4000"], ours["digest_4001"]);
     assert_ne!(ours["digest_4001"], ours["digest_8001"]);
 }
+
+/// Engine v2 fork: the contract's vector for the two new inputs (durian.market
+/// docs/perp-engine-v2-node-interface.md §2), built with the ledger's own `PerpInput::words` and
+/// hashed with the real Poseidon2 — the block digest a node records for a fork block with an
+/// `Upgrade { pool: 0x12_3456_789a }`, a `RefundableDeposit` and its `Close`.
+#[test]
+fn the_engine_v2_contract_vector_is_the_ledgers_digest() {
+    use randprotocol_core::ledger::perps::{PerpInput, PerpPrice};
+    let account: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    let request: [u32; 8] = [11, 12, 13, 14, 15, 16, 17, 18];
+    let mut w = Vec::new();
+    PerpInput::Upgrade { pool: 0x12_3456_789a }.words(&mut w);
+    PerpInput::RefundableDeposit { account, amount: 500_000_000, request }.words(&mut w);
+    PerpInput::Close { height: 140_001, time_ms: 1_700_000_000_000, medians: vec![PerpPrice { market: 0, price: 2_000_000_000 }] }
+        .words(&mut w);
+    assert_eq!(
+        w,
+        vec![
+            6, 878082202, 18, //
+            7, 1, 2, 3, 4, 5, 6, 7, 8, 500000000, 0, 11, 12, 13, 14, 15, 16, 17, 18, //
+            5, 140001, 0, 3487918080, 395, 1, 0, 2000000000, 0,
+        ],
+        "the contract's words"
+    );
+    let zk = ZkExecutor::new(FriProfile::Test);
+    let d = perp_digest(&zk, domain::BLOCK, &w);
+    assert_eq!(randprotocol_core::notes::word8_to_hex(&d), "b35e84bb30f7de08e66f734853d86b434242af338e95b9480b9e386385abb8e8");
+}

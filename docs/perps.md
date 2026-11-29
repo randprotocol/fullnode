@@ -369,6 +369,107 @@ proved_height`, `blocks` = those heights and words. `rand perp prove` checks the
 chain (`check_window`) and refuses one that skips or adds a height before proving. The client
 library's `next_window_heights` is the reference for the selection.
 
+### Engine v2 fork
+
+The perps engine moves from rule set V1 to V2 (durian.market `docs/perp-engine-v2.md`; monorepo
+#103, #104, #105 solvency, #107 caps and slots, #110 circuit breaker) on a live chain at one
+height `F`. The contract this implements is durian.market
+`docs/perp-engine-v2-node-interface.md`; the image is `artifacts/perp-engine-v2.image.bin`, hc
+`b993c960369e99b5b2529818ce96dda99bdf2f4881100f158e857e179973950d`, program log height 14.
+
+**Where it is set.** `ledger::perps::ENGINE_V2_ACTIVATIONS` (by genesis hash, the hardening
+fork's pattern) → `Ledger::perps_engine_v2` (set by `Genesis::build`, restored by
+`reload_ledger`, outside the state root and equality). A chain cut with the fork can carry it
+instead as the genesis `perps.engine_v2` object (`fork_height`, `hc`, `program_log_height`,
+`heartbeat_move_bps`, `heartbeat_min_heights`); the table wins when both name one. **Chain 22's
+entry is `CHAIN_22_ENGINE_V2_HEIGHT = None` in this build: no chain runs the fork.** The V2 pin and
+heartbeat values are `ENGINE_V2_HC`, `ENGINE_V2_PROGRAM_LOG_HEIGHT` (14),
+`ENGINE_V2_HEARTBEAT_MOVE_BPS` (62, half BTC-PERP's breaker step) and
+`ENGINE_V2_HEARTBEAT_MIN_HEIGHTS` (10).
+
+Below `F`, and on every chain without an entry, every rule, root and stored row is v0.8.9's byte
+for byte. From `F`:
+
+1. **The drain.** From block `F` until the upgrade is fixed, a withdrawal request is refused
+   `UpgradePending` (not permanent; the pool keeps it, and it is mined once the drain ends).
+   Deposits, orders, cancels, oracle prices and state proofs are unaffected.
+2. **The upgrade.** At the close of the first block at or past `F` that leaves no withdrawal
+   request pending, the ledger fixes the next block, `h`, to open with the input
+   `Upgrade { pool }` (tag 6, `[6, pool_lo, pool_hi]`), `pool = min(collateral_held, u64::MAX)` at
+   that close (which is the start of `h`). `h` is at least `F + 1`: block `F` is always in the drain.
+   It is recorded once (`upgraded_height = h`), first in its block, and counts toward
+   `max_block_inputs` (not toward the per-account cap). Withdrawal requests are taken again in `h`.
+   The drain lasts until a proof covers the last V1 request: one window.
+3. **The image by window end.** A state proof with `to_height >= F` is verified against the V2 hc
+   (and the CON-60 shape check against its program height); one with `to_height < F` against the
+   genesis `engine_hc`. A window ending in `F..h` holds only V1 blocks; the V2 image proves them
+   to the same roots. The chain-22 pinned state-proof keys are shape-only (built from the profile
+   and the shape; the verifier checks `hc` against the proof's public values) and the V2 image has
+   program height 14, so the same four key files serve it.
+4. **Refundable deposits.** From `h` on, a deposit must be `PerpDepositRefundable` (action tag 48:
+   `trading_key`, and a withdrawal's `recipient`, `r`, `time` and `envelope` for the refund note);
+   a plain `PerpDeposit` is refused `RefundableDepositRequired`. Before `h` (and on a chain without
+   the fork) a refundable deposit is refused `RefundableDepositEarly`. It is recorded as
+   `RefundableDeposit` (tag 7, `[7, account(8), amount_lo, amount_hi, request(8)]`, request = the
+   transaction hash), and held as a pending request beside the withdrawals: the two share the cap
+   of 8 (`TooManyWithdrawals`). The ledger's lifetime cap of 15 accounts is dropped from `h` (V2
+   frees empty slots and refunds a deposit it cannot seat). A proof that lists the request pays the
+   refund as a note, exactly like a withdrawal payout; a covered request it does not list was
+   seated, and is settled with nothing paid.
+5. **The heartbeat on move** (under `sparse_windows`). The ledger mirrors each market's applied
+   mark at every recorded close from `F` (the median before `h`, the circuit breaker's step from
+   it: `step = max(1, ⌊⌊last · maintenance_bps / 10 000⌋ / 2⌋)`, a never-priced market taking the
+   median). An input-less block's `Close` is also recorded when a fresh median moves more than
+   `heartbeat_move_bps` from the mirror, or a market turns priced or unpriced, at most once per
+   `heartbeat_min_heights` heights.
+6. **Outcomes.** The ledger's payout rules are unchanged: a payout at most its request, the sum at
+   most `collateral_held` (`PayoutExceedsCollateral`; never reached under V2's pool invariant),
+   `bound_payouts` as before; `collateral_in` counts every deposit and `collateral_out` every paid
+   withdrawal and refund, so `collateral_held` stays exact.
+
+**State.** The fork adds `Perps::v2` (`EngineV2State`: the upgrade height and pool, the mirrored
+marks, the last move heartbeat, the pending refunds). It exists from the first close at or past `F`
+and only then is it in the perps root (`rand-perps-2` over the v1 root and `rand-perps-v2-state-1`)
+and in the stored row (a fourth trailer, `rand-perps-ext-4`, which v0.8.9 cannot read — so a node
+can roll back to v0.8.9 only below `F`).
+
+**The mirror's one blind spot.** The mirror starts at `F`. If a market has no recorded priced
+close between `F` and the upgrade block, the mirror does not know V1's last mark and takes the
+upgrade block's median as it is, where the engine steps from its last mark. That moves only when a
+heartbeat on move is recorded (never a root a prover must match), and the next recorded closes
+converge.
+
+**Provers must size windows by cycles.** On the V2 image 64 recorded blocks never fit tier 18 —
+not even 64 empty closes (2²⁰ cycles and more) — while every single recorded block does (the worst
+24-input block is 208 682 cycles of the 222 821 gate). A window holds about 7 empty closes, or one
+or two full blocks (contract §10). `max_window_blocks` stays a ledger bound only; a prover picks
+its window by the cycles it measures, falling back to one block.
+
+**Operator steps to activate on chain 22** (in order):
+
+1. Pick `F` far enough ahead for the roll (the hardening fork's practice: about three days of
+   blocks). Set `CHAIN_22_ENGINE_V2_HEIGHT = Some(F)` in `crates/randprotocol-core/src/ledger/perps.rs`
+   and update `the_activation_table_leaves_chain_22_unset_and_pins_the_contract_constants` to pin it;
+   release, sign and tag.
+2. Roll every validator, observer and archive onto the release before `F` (a flag day: below `F`
+   the old and new builds agree on every block; past it a node without the entry forks off).
+3. Before `F`: deploy durian's perp-prover with both images (`PerpsInfo::image_for`: V2 for
+   `to_height >= F`) and window sizing by cycles; perp-api and perp-mm from the same durian build;
+   wallets and the site's deposit builder on the refundable form (`rand perp deposit` switches by
+   itself once `rand_getPerps.upgraded_height` is set).
+4. At `F`: `rand_getPerps.withdrawals_paused` turns true. The prover proves the window covering
+   the last V1 request (it ends at or past `F`, so with the V2 image).
+5. At the close that leaves nothing pending, `upgraded_height` appears; `rand_getPerpInputs [h]`
+   opens with `[6, pool_lo, pool_hi]`. Check `rand_getSupply` (the perps term and the invariant)
+   and that the next proof (V2) lands.
+
+Tests that pin it: `ledger::perps::tests::engine_v2::*` (the table, the entry, the walk below `F`,
+the drain and the upgrade, the input slot, refundable deposits and refunds, the account cap, the
+image by window end, the heartbeat and its rate limit, the breaker, restart in the drain and
+after the upgrade), `consensus::tests::four_validators_cross_the_engine_v2_fork_and_agree_on_every_state_root`,
+the node's `storage` restart test, the mempool test across the upgrade, the RPC contract test,
+`randprotocol-zkvm`'s contract vector (`perps_vectors.rs`) and the shape-only key test (`perp_vk.rs`).
+
 ### The supply audit
 
 A RAND deposit's `burn_r` is inside `burned`; a payout mints a note. The ledger keeps two counters

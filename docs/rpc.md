@@ -663,6 +663,29 @@ quorum of fresh oracle stake behind a price (`docs/perps.md`). `max_block_inputs
 inputs one block records and `min_deposit` (a decimal string, `"0"` for no floor) the smallest
 deposit. This is what `perp-prover` and the trading site poll. On the public listener.
 
+**Engine v2 fork** (`docs/perps.md`, "Engine v2 fork"). On a chain that runs the fork, and only
+there, five more fields follow (every other chain's answer is unchanged):
+
+```json
+{ "engine_v2": { "hc": "<64 hex>", "fork_height": 940000, "program_log_height": 14,
+                 "heartbeat_move_bps": 62, "heartbeat_min_heights": 10 },
+  "upgraded_height": 940012,
+  "withdrawals_paused": false,
+  "marks": [{ "market": 0, "mark": "64250000000", "priced": true }],
+  "pending_refunds": 0 }
+```
+
+`engine_v2.hc` is the V2 image's commitment: a state proof whose `to_height` is at or above
+`fork_height` is verified against it (and `program_log_height` is its pinned program height);
+below it, against `engine_hc`. `upgraded_height` is the block that records the `Upgrade` input,
+`null` until the ledger fixes it (it is fixed at the close of the block before); from it on a
+deposit must be `PerpDepositRefundable` (tag 48) and a plain `PerpDeposit` is refused.
+`withdrawals_paused` is `true` while the next block is in the drain (at or past `fork_height`,
+no upgrade yet), when withdrawal requests are refused `UpgradePending`. `marks` is the engine's
+applied mark per market as the ledger mirrors it (the median before the upgrade, the circuit
+breaker's mark after it; `"0"` / `false` before the fork height), a decimal string. `pending_refunds` is the count of refundable deposits no
+state proof has covered yet; together with `pending_withdrawals` they share the cap of 8.
+
 ### `rand_getPerpAccount`
 Params: `[account]`, the id as 64 hex (with or without `0x`). Result, one trading account:
 
@@ -2191,6 +2214,17 @@ inputs, fetches the anchor and the witnesses, proves the bundle, seals all four 
 the proof's published digest against the one it computed before it submits anything.
 
 ## Changelog
+
+### Unreleased — the perps engine-v2 fork (monorepo #103, #104, #105, #107, #110; genesis-gated, no chain activates it yet)
+
+- `rand_getPerps` adds `engine_v2`, `upgraded_height`, `withdrawals_paused`, `marks` and
+  `pending_refunds` on a chain that runs the fork; absent everywhere else (chain 22 in this build).
+- New transaction `PerpDepositRefundable` (action tag 48): `rand_sendTransaction` and
+  `rand_getTransaction` (`kind: "perp_deposit_refundable"`, with `trading_key`, `account`,
+  `recipient`, `time`; the envelope is not rendered).
+- New refusals, all non-permanent: `UpgradePending` (a withdrawal request in the drain),
+  `RefundableDepositRequired` (a plain deposit after the upgrade), `RefundableDepositEarly` (a
+  refundable deposit before it, or on a chain without the fork).
 
 ### v0.8.9 — chain 22's hardening fork at block 900 000; `rand_mint` answers direct loopback callers only; `bridge_attest` renders its source and sequence (monorepo #93, #94, #98, #100, #97)
 
