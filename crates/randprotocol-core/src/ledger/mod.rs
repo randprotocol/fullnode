@@ -854,7 +854,7 @@ pub struct Ledger {
     /// `perps.engine_v2`; monorepo #103, #104, #105, #107, #110): its height, the V2 image's pin
     /// and the heartbeat values. `hardening_from`'s twin — set by `Genesis::build` once the
     /// genesis hash exists, restored by `reload_ledger`, outside the state root and equality.
-    /// `None` on every chain without one; chain 22's is unset in this build.
+    /// `None` on every chain without one; chain 22's is block 1 000 000 (v0.8.10).
     perps_engine_v2: Option<perps::EngineV2Fork>,
     /// Issue #168: genesis `program_state.reference_block_window` — how many closed blocks an
     /// `InvokeAt` may name as its reference block; 0, chain 21 and every chain cut before the

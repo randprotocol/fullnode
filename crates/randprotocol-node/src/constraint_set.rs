@@ -517,4 +517,34 @@ mod tests {
             }
         }
     }
+
+    /// v0.8.10: the ledger the committed `deploy/genesis-chain22.json` builds — file and hash
+    /// unchanged — carries the engine-v2 fork at exactly block 1 000 000 (the contract's entry:
+    /// V2 hc, program height 14 = the chain's pin, 62 bps / 10 heights), the hardening fork at
+    /// 900 000 and open mint at 140 000. No other committed genesis has an engine-v2 entry.
+    #[test]
+    fn chain_22_forks_engine_v2_at_1_000_000_hardening_at_900_000_and_open_mint_at_140_000() {
+        use randprotocol_core::ledger::perps::{self, engine_v2_activation, ENGINE_V2_ACTIVATIONS};
+        for (chain, hash, _) in ENGINE_V2_ACTIVATIONS {
+            assert_eq!(listed(hash).map(|(c, _)| c), Some(chain), "the activation names chain {chain}'s listed genesis");
+        }
+        let deploy = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy");
+        let file = randprotocol_core::genesis::Genesis::from_json(&std::fs::read_to_string(format!("{deploy}/genesis-chain22.json")).unwrap()).unwrap();
+        let executor = crate::node::executor_for_profile(&file.fri_profile).unwrap();
+        let gs = file.build(executor.as_ref()).unwrap();
+        assert_eq!(gs.hash().to_hex(), "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0", "chain 22's genesis is unchanged");
+        let fork = gs.ledger.perps_engine_v2().copied().expect("chain 22 carries the engine-v2 fork");
+        assert_eq!(fork.fork_height, 1_000_000);
+        assert_eq!(fork, perps::EngineV2Fork::this_builds(1_000_000));
+        assert_eq!((fork.hc, fork.program_log_height, fork.heartbeat_move_bps, fork.heartbeat_min_heights), (perps::ENGINE_V2_HC, 14, 62, 10));
+        assert_eq!(gs.ledger.perps().unwrap().config.engine_program_log_height, 14, "the V2 image's height is the chain's pin");
+        assert_eq!(gs.ledger.hardening_from(), Some(900_000));
+        assert_eq!(gs.ledger.open_mint_from(), Some(140_000));
+        assert_eq!(gs.ledger.perps().unwrap().upgraded_height(), None, "the genesis ledger is below the fork");
+        for (chain, hash) in committed_genesis_files() {
+            if chain != 22 {
+                assert_eq!(engine_v2_activation(&hash), None, "chain {chain}");
+            }
+        }
+    }
 }

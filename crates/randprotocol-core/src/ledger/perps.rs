@@ -154,10 +154,12 @@ pub const ENGINE_V2_HEARTBEAT_MOVE_BPS: u32 = 62;
 /// The fewest heights between two heartbeat-on-move closes (§5's suggestion).
 pub const ENGINE_V2_HEARTBEAT_MIN_HEIGHTS: u64 = 10;
 
-/// Chain 22's engine-v2 fork height. **`None`: listed, not scheduled** — the fork is off on
-/// chain 22 until a release sets the height here (the one place it is set; the table below reads
-/// it). Every validator must run a build with the same height before the chain reaches it.
-pub const CHAIN_22_ENGINE_V2_HEIGHT: Option<u64> = None;
+/// Chain 22's engine-v2 fork height: **block 1 000 000**, set by v0.8.10 (the one place it is
+/// set; the table below reads it). Chain 22's head was about 620 000 at 2026-11-29 10:00Z at
+/// about 0.866 blocks/s, so the height is expected around 2026-12-04 12:00Z — after the hardening
+/// fork at 900 000 (`staking::CHAIN_22_HARDENING_HEIGHT`). Every validator must run a build with
+/// the same height before the chain reaches it.
+pub const CHAIN_22_ENGINE_V2_HEIGHT: Option<u64> = Some(1_000_000);
 
 /// The engine-v2 fork, by genesis hash (hex): `(chain id, genesis hash, height)` — the shape of
 /// `staking::HARDENING_ACTIVATIONS`. The rest of the entry is this build's constants
@@ -5518,15 +5520,29 @@ pub(crate) mod tests {
             word8_from_bytes(tx.hash().as_bytes()).unwrap()
         }
 
-        /// The table: chain 22's entry is unset in this build, nothing else is listed, and the
-        /// constants are the contract's (hc `21e4bb09…`, program log height 14, 62 bps, 10 heights).
+        /// The table (v0.8.10): chain 22's entry is block 1 000 000 with the contract's
+        /// parameters (hc `21e4bb09…`, program log height 14, 62 bps, 10 heights), nothing else is
+        /// listed, and the height is after the hardening fork's 900 000 and open mint's 140 000.
         #[test]
-        fn the_activation_table_leaves_chain_22_unset_and_pins_the_contract_constants() {
-            assert_eq!(CHAIN_22_ENGINE_V2_HEIGHT, None);
+        fn the_activation_table_sets_chain_22_at_block_1_000_000_and_pins_the_contract_constants() {
+            use crate::ledger::staking::{hardening_activation, open_mint_activation};
+            assert_eq!(CHAIN_22_ENGINE_V2_HEIGHT, Some(1_000_000));
             assert_eq!(ENGINE_V2_ACTIVATIONS.len(), 1);
             let (chain, genesis, height) = ENGINE_V2_ACTIVATIONS[0];
-            assert_eq!((chain, genesis, height), (22, "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0", None));
-            assert_eq!(engine_v2_activation(genesis), None, "unset: no fork on chain 22 in this build");
+            assert_eq!((chain, genesis, height), (22, "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0", Some(1_000_000)));
+            assert_eq!(
+                engine_v2_activation(genesis),
+                Some(EngineV2Fork {
+                    fork_height: 1_000_000,
+                    hc: ENGINE_V2_HC,
+                    program_log_height: 14,
+                    heartbeat_move_bps: 62,
+                    heartbeat_min_heights: 10,
+                })
+            );
+            assert_eq!(hardening_activation(genesis), Some(900_000), "the hardening fork comes first, unchanged");
+            assert_eq!(open_mint_activation(genesis), Some(140_000));
+            assert_eq!(engine_v2_activation("ca76c2766ed6090ac6ba5dad86b724dd5d2b80c0edfaed287cd8b129e663ca9a"), None, "chain 21");
             assert_eq!(engine_v2_activation(&"00".repeat(32)), None);
             assert_eq!(
                 word8_to_hex(&ENGINE_V2_HC),

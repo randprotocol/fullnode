@@ -6,16 +6,19 @@ invariants, and known traps.
 
 ## Project memory (state as of 2026-11-08)
 
-### Unreleased: the perps engine-v2 fork (monorepo #103 #104 #105 #107 #110; branch `feat/perps-engine-v2`; UNSCHEDULED)
+### v0.8.10: the perps engine-v2 fork, chain 22 block 1 000 000 (monorepo #103 #104 #105 #107 #110; PR #210, release branch `release/v0.8.10`; not tagged, signed or rolled as of this writing)
 
 The hardening fork's pattern again: `ledger::perps::ENGINE_V2_ACTIVATIONS` (by genesis hash) →
 `Ledger::perps_engine_v2` (set by `Genesis::build`, else the genesis `perps.engine_v2`; restored by
 `reload_ledger`; outside the root and equality) → `perps::fork_of` / `in_drain` /
-`engine_for_window`. **Chain 22's height is `CHAIN_22_ENGINE_V2_HEIGHT = None`** (perps.rs, beside
+`engine_for_window`. **Chain 22's height is `CHAIN_22_ENGINE_V2_HEIGHT = Some(1_000_000)`**, set by v0.8.10 (about
+2026-12-04 12:00Z; after the hardening fork at 900 000; release notes `docs/releases/v0.8.10.md`)
+(perps.rs, beside
 `ENGINE_V2_HC`, `ENGINE_V2_PROGRAM_LOG_HEIGHT` 14, `ENGINE_V2_HEARTBEAT_MOVE_BPS` 62,
 `ENGINE_V2_HEARTBEAT_MIN_HEIGHTS` 10). Setting it is a flag day; the test
-`the_activation_table_leaves_chain_22_unset_and_pins_the_contract_constants` pins the table and
-must move with it. Contract: durian.market `docs/perp-engine-v2-node-interface.md`.
+`the_activation_table_sets_chain_22_at_block_1_000_000_and_pins_the_contract_constants` and the
+node's `chain_22_forks_engine_v2_at_1_000_000_hardening_at_900_000_and_open_mint_at_140_000` pin
+the table and must move with it. Contract: durian.market `docs/perp-engine-v2-node-interface.md`.
 
 - New consensus state `Perps::v2` (`EngineV2State`) exists **only from the first close at or past
   the height**; the perps root wraps it (`rand-perps-2`) and the row gets trailer

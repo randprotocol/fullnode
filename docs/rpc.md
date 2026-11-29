@@ -2219,16 +2219,18 @@ the proof's published digest against the one it computed before it submits anyth
 
 ## Changelog
 
-### Unreleased — the perps engine-v2 fork (monorepo #103, #104, #105, #107, #110; genesis-gated, no chain activates it yet)
+### v0.8.10 — chain 22's perps engine-v2 fork at block 1 000 000 (monorepo #103, #104, #105, #107, #110)
 
 - `rand_getPerps` adds `engine_v2`, `upgraded_height`, `withdrawals_paused`, `marks` and
-  `pending_refunds` on a chain that runs the fork; absent everywhere else (chain 22 in this build).
+  `pending_refunds` on a chain that runs the fork (chain 22, from v0.8.10: present from the
+  release on, with `fork_height` 1 000 000); absent everywhere else.
 - New transaction `PerpDepositRefundable` (action tag 48): `rand_sendTransaction` and
   `rand_getTransaction` (`kind: "perp_deposit_refundable"`, with `trading_key`, `account`,
   `recipient`, `time`; the envelope is not rendered).
 - New refusals, all non-permanent: `UpgradePending` (a withdrawal request in the drain),
   `RefundableDepositRequired` (a plain deposit after the upgrade), `RefundableDepositEarly` (a
-  refundable deposit before it, or on a chain without the fork).
+  refundable deposit before it, or on a chain without the fork), `TooManyRefunds` (4 refunds
+  already pending), `RefundPending` (the account already has one pending).
 
 ### v0.8.9 — chain 22's hardening fork at block 900 000; `rand_mint` answers direct loopback callers only; `bridge_attest` renders its source and sequence (monorepo #93, #94, #98, #100, #97)
 

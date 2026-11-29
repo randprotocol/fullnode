@@ -382,7 +382,8 @@ fork's pattern) → `Ledger::perps_engine_v2` (set by `Genesis::build`, restored
 `reload_ledger`, outside the state root and equality). A chain cut with the fork can carry it
 instead as the genesis `perps.engine_v2` object (`fork_height`, `hc`, `program_log_height`,
 `heartbeat_move_bps`, `heartbeat_min_heights`); the table wins when both name one. **Chain 22's
-entry is `CHAIN_22_ENGINE_V2_HEIGHT = None` in this build: no chain runs the fork.** The V2 pin and
+entry is `CHAIN_22_ENGINE_V2_HEIGHT = Some(1_000_000)`, set by v0.8.10** (expected around
+2026-12-04 12:00Z; after the hardening fork at block 900 000; `docs/releases/v0.8.10.md`). The V2 pin and
 heartbeat values are `ENGINE_V2_HC`, `ENGINE_V2_PROGRAM_LOG_HEIGHT` (14),
 `ENGINE_V2_HEARTBEAT_MOVE_BPS` (62, half BTC-PERP's breaker step) and
 `ENGINE_V2_HEARTBEAT_MIN_HEIGHTS` (10).
@@ -490,8 +491,9 @@ included. The pre-flight above is what keeps that from being needed.
 
 1. Pick `F` far enough ahead for the roll (the hardening fork's practice: about three days of
    blocks). Set `CHAIN_22_ENGINE_V2_HEIGHT = Some(F)` in `crates/randprotocol-core/src/ledger/perps.rs`
-   and update `the_activation_table_leaves_chain_22_unset_and_pins_the_contract_constants` to pin it;
-   release, sign and tag.
+   and update `the_activation_table_sets_chain_22_at_block_1_000_000_and_pins_the_contract_constants`
+   (and the node's `constraint_set` test) to pin it; release, sign and tag. **Done in v0.8.10:
+   `F` = 1 000 000.**
 2. Roll every validator, observer and archive onto the release before `F` (a flag day: below `F`
    the old and new builds agree on every block; past it a node without the entry forks off).
 3. Before `F`: deploy durian's perp-prover with both images (`PerpsInfo::image_for`: V2 for

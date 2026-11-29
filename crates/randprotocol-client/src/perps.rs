@@ -164,6 +164,15 @@ impl PerpsState {
         }
     }
 
+    /// The engine program-height pin a window ending at `to_height` is checked against (CON-60):
+    /// the V2 image's from the fork height on, the genesis `engine_program_log_height` before it.
+    pub fn program_log_height_for(&self, to_height: u64) -> u8 {
+        match self.engine_v2 {
+            Some((_, fork_height, plh)) if to_height >= fork_height => plh,
+            _ => self.engine_program_log_height,
+        }
+    }
+
     /// Whether the chain has fixed its engine-v2 upgrade: every deposit is then refundable.
     pub fn upgraded(&self) -> bool {
         self.upgraded_height.is_some()
@@ -1012,8 +1021,11 @@ pub async fn verify_state_proof_tx(
         bail!("the proof's new root is not the job's R_to");
     }
     let shape = executor.perp_proof_shape(proof).ok_or_else(|| anyhow!("the proof's header does not decode"))?;
-    executor.set_perp_config(state.max_tier, state.engine_program_log_height);
-    if !executor.perp_proof_admissible(proof, &state.engine_hc, state.max_tier, &segment, state.engine_program_log_height) {
+    // Engine v2 fork: a window is verified against the image pinned for its end, as a node does
+    // (`ledger::perps::engine_for_window`): V2's hc and program height from the fork height on.
+    let (engine_hc, engine_plh) = (state.hc_for(*to_height), state.program_log_height_for(*to_height));
+    executor.set_perp_config(state.max_tier, engine_plh);
+    if !executor.perp_proof_admissible(proof, &engine_hc, state.max_tier, &segment, engine_plh) {
         bail!("refused before any key: the header ({shape:?}) or the segment digest is not what this chain admits");
     }
     if !pins.is_empty() {
@@ -1033,7 +1045,7 @@ pub async fn verify_state_proof_tx(
     }
     let started = Instant::now();
     let outcome = executor
-        .verify_perp(&state.engine_hc, state.max_tier, &segment, proof)
+        .verify_perp(&engine_hc, state.max_tier, &segment, proof)
         .map_err(|e| anyhow!("the STARK does not verify: {e}"))?;
     let n_blocks = job.blocks.len() as u64;
     if outcome.outputs[0] != randprotocol_core::ledger::perps::PERP_VERSION || u64::from(outcome.outputs[1]) != n_blocks {
@@ -1299,6 +1311,25 @@ mod tests {
             engine_v2: None,
             upgraded_height: None,
         }
+    }
+
+    /// Engine v2 fork: `perp prove` (with or without `--out` / `--cuda`) and `perp verify-proof`
+    /// pick the image by the window's end, as a node does — V1's hc and program height below the
+    /// fork height, V2's from it — and a chain without the fork is held to its genesis pin.
+    #[test]
+    fn the_image_pin_is_chosen_by_the_windows_end() {
+        let mut state = sparse_state(0, vec![]);
+        state.engine_program_log_height = 13;
+        assert_eq!((state.hc_for(5_000_000), state.program_log_height_for(5_000_000)), ([9; 8], 13));
+        state.engine_v2 = Some(([7; 8], 1_000_000, 14));
+        assert_eq!((state.hc_for(999_999), state.program_log_height_for(999_999)), ([9; 8], 13));
+        assert_eq!((state.hc_for(1_000_000), state.program_log_height_for(1_000_000)), ([7; 8], 14));
+        // An image for the wrong side of the fork is refused before any proving.
+        let program = randprotocol_zkvm::isa::Program::new(0, vec![0x13; 4]);
+        let hc = image_hc(&program);
+        state.engine_v2 = Some((hc, 1_000_000, 14));
+        assert!(check_image_hc(&program, &state.hc_for(1_000_000)).is_ok());
+        assert!(check_image_hc(&program, &state.hc_for(999_999)).is_err());
     }
 
     /// CON-60 (round 5 ruling): `rand_getPerps.engine_program_log_height` decodes (absent, `null`

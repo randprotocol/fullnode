@@ -10,17 +10,23 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
 `git tag` and the GitHub release list (audit v6, DOC-6). There is no tag v0.5.2, v0.5.3 or v0.6.5.
 "Assets" says what the GitHub release carries, as read on 2026-09-30.
 
-## Unreleased
+## v0.8.10 — 2026-11-29 (chain 22, **fork at block 1 000 000**: the perps engine v2; same genesis, rolled host by host before the height)
 
-- **The perps engine-v2 fork, built and unscheduled** (monorepo #103, #104, #105, #107, #110;
-  [`docs/perps.md`](docs/perps.md#engine-v2-fork)). One activation height moves the exchange from
-  engine V1 to V2 (hc `21e4bb09…64a7`, program height 14): from it withdrawal requests drain, the
-  next block with none pending opens with `Upgrade { pool = collateral_held }` (tag 6), deposits
-  become `PerpDepositRefundable` (action tag 48, recorded as tag 7) with no 15-account cap, state
-  proofs ending at or past the height verify against the V2 hc, and sparse chains record a close
-  when the median moves 62 bps from the engine's mark (at most every 10 heights). **The height is
-  set in `ledger::perps::ENGINE_V2_ACTIVATIONS` and is `CHAIN_22_ENGINE_V2_HEIGHT = None`: no chain
-  runs it in this build**, and below the height every root and row is v0.8.9's. Wire changes:
+The release notes — the fork, the drain-then-upgrade sequence, the operator steps and the
+rollback — are [`docs/releases/v0.8.10.md`](docs/releases/v0.8.10.md).
+
+- **Chain 22: the perps engine-v2 fork, height-activated** (monorepo #103, #104, #105, #107, #110;
+  [`docs/perps.md`](docs/perps.md#engine-v2-fork)). A consensus rule change on the live chain and a
+  flag-day roll. One activation height moves the exchange from engine V1 to V2 (hc
+  `21e4bb09…64a7`, program height 14): from it withdrawal requests drain, the next block with none
+  pending opens with `Upgrade { pool = collateral_held }` (tag 6), deposits become
+  `PerpDepositRefundable` (action tag 48, recorded as tag 7) with no 15-account cap, state proofs
+  ending at or past the height verify against the V2 hc, and sparse chains record a close when the
+  median moves 62 bps from the engine's mark (at most every 10 heights).
+  **`CHAIN_22_ENGINE_V2_HEIGHT` is block 1 000 000**: the head was about 620 000 at 2026-11-29
+  10:00Z at about 0.866 blocks/s, so the height is expected around 2026-12-04 12:00Z, after the
+  hardening fork at 900 000 (unchanged). Below the height every root and row is v0.8.9's; a node
+  past it cannot roll back to v0.8.9 on the same database. Wire changes:
   action tag 48; `rand_getPerps` gains `engine_v2`, `upgraded_height`, `withdrawals_paused`,
   `marks`, `pending_refunds` (only on a chain with the fork); stored perps row trailer
   `rand-perps-ext-4` (written only from the height on); genesis `perps.engine_v2` (optional).
@@ -28,6 +34,8 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
   requests stay capped at 8; of them at most 4 are refundable deposits (`TooManyRefunds`) and an
   account has at most one pending (`RefundPending`). A refundable deposit pays the plain
   deposit's floor, the bundle base. New read-only `deploy/check-perps-v2-preflight.sh <rpc>`.
+  `rand perp prove` (with `--out` and `--cuda`) and `rand perp verify-proof` pick the image's hc
+  and program height by the window's end, as a node does.
 - **Prover tooling: state proofs made ahead** (`rand` only; no node or consensus change).
   `rand perp prove --out <FILE>` proves a window that starts past the chain's proved height and
   writes the complete `PerpStateProof` transaction instead of submitting it; `rand perp
@@ -42,6 +50,11 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
   wall-time breakdown ([`docs/perps-gpu-proving.md`](docs/perps-gpu-proving.md)). Fixed: a
   `-p randprotocol-client --features cuda` build refused every `--cuda` as built without CUDA
   support (the feature did not reach `randprotocol-prover`).
+- **v0.8.9 roll records** (`deploy/roll-records/v0.8.9-*.record`): three passes (17 validators;
+  the six guardian hosts, which `roll-fleet.sh` dropped from the first pass because their `NODE_`
+  lines were bare IPs; then host E). Both archives re-verify the whole chain at startup after a
+  binary change: about 50 minutes each at about 616 000 blocks (4 minutes at v0.8.8), and the
+  public RPC on host E was down from 08:07Z to 08:57Z while it did.
 
 ## v0.8.9 — 2026-11-29 (chain 22, **fork at block 900 000**: the hardening fork; same genesis, rolled host by host before the height)
 
