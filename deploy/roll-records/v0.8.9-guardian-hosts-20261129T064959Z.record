@@ -1,0 +1,24 @@
+# Roll record — v0.8.9-guardian-hosts, one host at a time (a node-only, same-chain roll; no genesis, no cut).
+#
+# Written by deploy/roll-fleet.sh as the roll ran (audit v14, PROC-751); not written by hand.
+# Every value on a host: line was read from that host by the gate at the time given. Names
+# only: the fleet's addresses are the operator's (the private configuration repository).
+
+release: v0.8.9-guardian-hosts
+tool: deploy/roll-fleet.sh (7c797926, deploy/ modified) calling deploy/update-droplet.sh per host
+binary: rand-node sha256 6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586; rand sha256 d02c74c5530810f86c1b76e2b8373df93adb634e0bf4819ddc46b143437c3f71
+authenticated: signed: SHA256SUMS sha256 06130a20f359509832507e5f702d2c0690532e077bce8b4a93f5a66ad2869570, /Users/dendisuhubdy/.rand-chain22/rel-v0.8.9/SHA256SUMS is signed by dendi@randprotocol (1 of the required 1)
+gate: height within 5 of the reference, at least 10 peers, service active, installed rand-node is the release's, reference past its height before the host was stopped; timeout 900 s, poll 10 s
+order: G1 G2 G3 G4 G5 G6
+skipped: E (--skip; not contacted)
+started: 2026-11-29T06:49:59Z
+host: G1 started=2026-11-29T06:50:04Z updated=2026-11-29T06:51:05Z rejoined=2026-11-29T06:51:12Z polls=1 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=609921 peers=14 ref=G2 ref-height=609925 ref-height-before=609869
+host: G2 started=2026-11-29T06:51:16Z updated=2026-11-29T06:52:31Z rejoined=2026-11-29T06:52:39Z polls=1 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=609991 peers=15 ref=G1 ref-height=609995 ref-height-before=609928
+host: G3 started=2026-11-29T06:52:41Z updated=2026-11-29T06:53:28Z rejoined=2026-11-29T06:53:49Z polls=2 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=610048 peers=24 ref=G1 ref-height=610052 ref-height-before=609997
+host: G4 started=2026-11-29T06:53:52Z updated=2026-11-29T06:54:47Z rejoined=2026-11-29T06:54:53Z polls=1 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=610100 peers=10 ref=G1 ref-height=610101 ref-height-before=610053
+host: G5 started=2026-11-29T06:54:56Z updated=2026-11-29T06:55:40Z rejoined=2026-11-29T06:55:45Z polls=1 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=610142 peers=16 ref=G1 ref-height=610145 ref-height-before=610102
+host: G6 started=2026-11-29T06:55:48Z updated=2026-11-29T06:56:28Z rejoined=2026-11-29T06:56:48Z polls=2 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=610191 peers=24 ref=G1 ref-height=610193 ref-height-before=610147
+result: complete — every host in the order rolled and rejoined
+rolled: 6 of 6
+not-rolled: none
+finished: 2026-11-29T06:56:48Z
