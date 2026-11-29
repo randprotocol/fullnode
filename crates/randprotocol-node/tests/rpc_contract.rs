@@ -1174,7 +1174,7 @@ async fn perps_reads_under_the_engine_v2_fork() {
     check(addr, &rows).await;
     let perps = call(addr, "rand_getPerps", json!([])).await;
     let r = &perps["result"];
-    assert_eq!(r["engine_v2"]["hc"], json!("b993c960369e99b5b2529818ce96dda99bdf2f4881100f158e857e179973950d"));
+    assert_eq!(r["engine_v2"]["hc"], json!("21e4bb09671077167f586b1ab39699b423af3e715d8b50188158ce0448a564a7"));
     assert_eq!((r["engine_v2"]["fork_height"].clone(), r["engine_v2"]["program_log_height"].clone()), (json!(40), json!(14)));
     assert_eq!(r["engine_hc"], json!(randprotocol_core::notes::word8_to_hex(&[31; 8])), "the genesis pin is unchanged");
     assert_eq!(r["withdrawals_paused"], json!(false), "the head is far below the fork height");

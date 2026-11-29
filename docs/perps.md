@@ -375,7 +375,7 @@ The perps engine moves from rule set V1 to V2 (durian.market `docs/perp-engine-v
 #103, #104, #105 solvency, #107 caps and slots, #110 circuit breaker) on a live chain at one
 height `F`. The contract this implements is durian.market
 `docs/perp-engine-v2-node-interface.md`; the image is `artifacts/perp-engine-v2.image.bin`, hc
-`b993c960369e99b5b2529818ce96dda99bdf2f4881100f158e857e179973950d`, program log height 14.
+`21e4bb09671077167f586b1ab39699b423af3e715d8b50188158ce0448a564a7`, program log height 14.
 
 **Where it is set.** `ledger::perps::ENGINE_V2_ACTIVATIONS` (by genesis hash, the hardening
 fork's pattern) → `Ledger::perps_engine_v2` (set by `Genesis::build`, restored by
@@ -454,10 +454,11 @@ converge.
 
 **Provers must size windows by cycles.** On the V2 image 64 recorded blocks never fit tier 18 —
 not even 64 empty closes (2²⁰ cycles and more) — while every single recorded block does. The
-governing figure is the worst single block under **V1 rules on the V2 image**, 221 349 cycles of
-the 222 821 gate (0.7 % under it): the windows between `F` and the upgrade block hold V1 blocks
-and are proved with the V2 image (point 3), whose V1 path costs more than its V2 path (the worst
-24-input V2 block, 208 682 cycles). Size a window that ends in `F..h` against the first figure. A window holds about 7 empty closes, or one
+governing figure is the worst gated single block under **V1 rules on the V2 image**, 221 402
+cycles of the 222 821 gate (15 % headroom left against tier 18's 2¹⁸; durian
+`artifacts/perp-engine-v2.tier`, `block-24-14liq`): the windows between `F` and the upgrade block
+hold V1 blocks and are proved with the V2 image (point 3), whose V1 path costs more than its V2
+path (the worst 24-input V2 block, `v2-block-24-14liq`, is 209 190 cycles). Size a window that ends in `F..h` against the first figure. A window holds about 7 empty closes, or one
 or two full blocks (contract §10). `max_window_blocks` stays a ledger bound only; a prover picks
 its window by the cycles it measures, falling back to one block.
 

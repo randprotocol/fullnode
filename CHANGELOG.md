@@ -14,7 +14,7 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
 
 - **The perps engine-v2 fork, built and unscheduled** (monorepo #103, #104, #105, #107, #110;
   [`docs/perps.md`](docs/perps.md#engine-v2-fork)). One activation height moves the exchange from
-  engine V1 to V2 (hc `b993c960…950d`, program height 14): from it withdrawal requests drain, the
+  engine V1 to V2 (hc `21e4bb09…64a7`, program height 14): from it withdrawal requests drain, the
   next block with none pending opens with `Upgrade { pool = collateral_held }` (tag 6), deposits
   become `PerpDepositRefundable` (action tag 48, recorded as tag 7) with no 15-account cap, state
   proofs ending at or past the height verify against the V2 hc, and sparse chains record a close

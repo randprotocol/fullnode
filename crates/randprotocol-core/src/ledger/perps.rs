@@ -141,10 +141,10 @@ pub fn account_id(trading_key: &PublicKey) -> AccountId {
 // and the state root, the persisted row and every rule are v0.8.9's byte for byte.
 
 /// The engine V2 image's program commitment (durian.market `artifacts/perp-engine-v2.image.bin`,
-/// sha256 `eec3fb1a…9a54`): `b993c960369e99b5b2529818ce96dda99bdf2f4881100f158e857e179973950d` in
+/// sha256 `ccfa0b8d…3781`): `21e4bb09671077167f586b1ab39699b423af3e715d8b50188158ce0448a564a7` in
 /// the chain's spelling (`word8_to_hex`). A test pins the two.
 pub const ENGINE_V2_HC: Word8 =
-    [0x60c993b9, 0xb5999e36, 0x189852b2, 0xa9dd96ce, 0x482fdf9b, 0x150f1081, 0x177e858e, 0x0d957399];
+    [0x09bbe421, 0x16771067, 0x1a6b587f, 0xb49996b3, 0x713eaf23, 0x18508b5d, 0x04ce5881, 0xa764a548];
 /// The V2 image's program-table height: 14, the live image's, so its proofs are of the shapes
 /// chain 22 already pins keys for (the keys are shape-only: `docs/perps.md`, "Engine v2 fork").
 pub const ENGINE_V2_PROGRAM_LOG_HEIGHT: u8 = 14;
@@ -5519,7 +5519,7 @@ pub(crate) mod tests {
         }
 
         /// The table: chain 22's entry is unset in this build, nothing else is listed, and the
-        /// constants are the contract's (hc `b993c960…`, program log height 14, 62 bps, 10 heights).
+        /// constants are the contract's (hc `21e4bb09…`, program log height 14, 62 bps, 10 heights).
         #[test]
         fn the_activation_table_leaves_chain_22_unset_and_pins_the_contract_constants() {
             assert_eq!(CHAIN_22_ENGINE_V2_HEIGHT, None);
@@ -5530,7 +5530,7 @@ pub(crate) mod tests {
             assert_eq!(engine_v2_activation(&"00".repeat(32)), None);
             assert_eq!(
                 word8_to_hex(&ENGINE_V2_HC),
-                "b993c960369e99b5b2529818ce96dda99bdf2f4881100f158e857e179973950d",
+                "21e4bb09671077167f586b1ab39699b423af3e715d8b50188158ce0448a564a7",
                 "the V2 image's hc, in the chain's hex format"
             );
             assert_eq!((ENGINE_V2_PROGRAM_LOG_HEIGHT, ENGINE_V2_HEARTBEAT_MOVE_BPS, ENGINE_V2_HEARTBEAT_MIN_HEIGHTS), (14, 62, 10));
@@ -5568,7 +5568,7 @@ pub(crate) mod tests {
                 .collect();
             assert!(fork(40).check(&pinned).is_err(), "14 against a pin of 13");
             let text = serde_json::to_string(&fork(40)).unwrap();
-            assert!(text.contains("b993c960369e99b5"), "{text}");
+            assert!(text.contains("21e4bb0967107716"), "{text}");
             assert_eq!(serde_json::from_str::<EngineV2Fork>(&text).unwrap(), fork(40));
             // A config without the entry keeps its bytes; with it, they are tagged on.
             let mut on = c.clone();
