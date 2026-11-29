@@ -850,6 +850,25 @@ enum PerpCmd {
         /// program height (`rand_getPerps.engine_program_log_height`, chain 22 on).
         #[arg(long)]
         canonical: bool,
+        /// Prove on an attached NVIDIA GPU (requires a build with `--features cuda`): the LDEs
+        /// and Merkle commits on the device, the same proof at the same shape. No CPU fallback.
+        #[arg(long)]
+        cuda: bool,
+    },
+    /// Verify a state proof `rand perp prove --out` wrote, here, as a node does: against the job
+    /// it was proved from and under the chain's pinned state-proof keys (never built). Submits
+    /// nothing; exits non-zero unless it verifies.
+    VerifyProof {
+        file: PathBuf,
+        /// The `perp-prover` job the proof was made from.
+        #[arg(long)]
+        job: PathBuf,
+        /// Where the pinned `perp-vk-*.bin` files are (default: beside this binary).
+        #[arg(long)]
+        keys_dir: Option<PathBuf>,
+        /// production or test (default: the node's `rand_status.fri_profile`).
+        #[arg(long)]
+        fri: Option<String>,
     },
     /// Print the engine state root (hex) of a JSON array of u32 state words.
     GenesisRoot {
@@ -2080,7 +2099,11 @@ async fn perp(
             no_wait,
             smallest,
             canonical,
+            cuda,
         } => {
+            // Before the RPC and the job: a `--cuda` the build cannot honour is refused first, with
+            // the message every other `--cuda` command gives.
+            let backend = backend_for(cuda, cpu)?;
             let job = perps::ProveJob::load(&job)?;
             let profile = match fri {
                 Some(f) => executor::ZkExecutor::profile_from_str(&f)
@@ -2101,6 +2124,7 @@ async fn perp(
                         _ => None,
                     },
                     true,
+                    backend,
                 )
                 .await?;
                 perps::write_state_proof_tx(&out, &tx)?;
@@ -2114,6 +2138,7 @@ async fn perp(
                     (_, true) => Some(false),
                     _ => None,
                 },
+                backend,
             )
             .await?;
             println!("tier {tier}\nproof {bytes} bytes");
@@ -2122,6 +2147,27 @@ async fn perp(
                 (false, true) => println!("submitted {hash}"),
                 (false, false) => println!("committed {hash}"),
             }
+        }
+        PerpCmd::VerifyProof { file, job, keys_dir, fri } => {
+            let tx = perps::read_state_proof_tx(&file)?;
+            let job = perps::ProveJob::load(&job)?;
+            let profile = match fri {
+                Some(f) => executor::ZkExecutor::profile_from_str(&f).ok_or_else(|| anyhow!("--fri {f}: production or test"))?,
+                None => profile_of(rpc).await?,
+            };
+            let dir = match keys_dir {
+                Some(d) => d,
+                None => std::env::current_exe()
+                    .context("locating this binary for the key files (pass --keys-dir)")?
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from(".")),
+            };
+            let shape = perps::verify_state_proof_tx(rpc, &tx, &job, &dir, profile).await?;
+            println!("verified {} ({} bytes, tier {})", tx.hash(), match &tx.action {
+                Action::PerpStateProof { proof, .. } => proof.len(),
+                _ => 0,
+            }, shape.tier);
         }
         PerpCmd::SubmitProof { file, no_wait } => {
             let tx = perps::read_state_proof_tx(&file)?;
@@ -3878,10 +3924,12 @@ mod tests {
             no_wait,
             smallest,
             canonical,
+            cuda,
         }) = cli.cmd
         else {
             panic!("perp prove")
         };
+        assert!(!cuda, "the CPU unless asked (or a CUDA build that sees a GPU)");
         assert_eq!(out, None, "nothing is written unless asked");
         assert!(!smallest && !canonical, "neither shape flag by default: the chain's pin decides");
         assert_eq!(
@@ -3894,6 +3942,14 @@ mod tests {
         let ahead = parse(&["perp", "prove", "--image", "e.bin", "--job", "j.json", "--out", "p.tx"]).unwrap();
         assert!(matches!(ahead.cmd, Cmd::Perp(PerpCmd::Prove { out: Some(ref o), no_submit: false, .. }) if o == Path::new("p.tx")));
         assert!(parse(&["perp", "prove", "--image", "e.bin", "--job", "j.json", "--out", "p.tx", "--no-submit"]).is_err());
+        // `--cuda` on both paths: submitting, and proving ahead into a file.
+        let gpu = parse(&["perp", "prove", "--image", "e.bin", "--job", "j.json", "--cuda"]).unwrap();
+        assert!(matches!(gpu.cmd, Cmd::Perp(PerpCmd::Prove { cuda: true, out: None, .. })));
+        let gpu_ahead = parse(&["perp", "prove", "--image", "e.bin", "--job", "j.json", "--cuda", "--out", "p.tx"]).unwrap();
+        assert!(matches!(gpu_ahead.cmd, Cmd::Perp(PerpCmd::Prove { cuda: true, out: Some(ref o), .. }) if o == Path::new("p.tx")));
+        let verify = parse(&["perp", "verify-proof", "p.tx", "--job", "j.json"]).unwrap();
+        assert!(matches!(verify.cmd, Cmd::Perp(PerpCmd::VerifyProof { ref file, ref job, keys_dir: None, fri: None }) if file == Path::new("p.tx") && job == Path::new("j.json")));
+        assert!(parse(&["perp", "verify-proof", "p.tx"]).is_err(), "the job is required");
         let submit = parse(&["perp", "submit-proof", "p.tx"]).unwrap();
         assert!(matches!(submit.cmd, Cmd::Perp(PerpCmd::SubmitProof { ref file, no_wait: false }) if file == Path::new("p.tx")));
         let argv = [
@@ -4638,6 +4694,38 @@ mod tests {
         assert_eq!(resolve_recipient(&stranger.to_string(), &c).unwrap().2, None);
     }
 
+    /// `rand perp prove --cuda` on a build without the backend is refused with the message every
+    /// other `--cuda` command gives, before the job is read or the node asked anything (the job
+    /// path does not exist and the RPC port is closed). `--cuda --cpu` is refused on any build.
+    #[tokio::test]
+    async fn perp_prove_cuda_is_refused_before_any_work_on_a_build_without_it() {
+        let prove = |cuda: bool, out: Option<PathBuf>| PerpCmd::Prove {
+            image: "missing.image".into(),
+            job: "missing.json".into(),
+            tier: None,
+            fri: Some("test".into()),
+            no_submit: false,
+            out,
+            no_wait: false,
+            smallest: false,
+            canonical: false,
+            cuda,
+        };
+        let rpc = RpcClient::new("http://127.0.0.1:9".to_string());
+        for out in [None, Some(PathBuf::from("never-written.tx"))] {
+            let both = perp(&rpc, Path::new("k"), prove(true, out.clone()), false, true, "0").await.unwrap_err().to_string();
+            assert!(both.contains("--cuda and --cpu"), "{both}");
+            #[cfg(not(any(feature = "cuda", feature = "mock-cuda")))]
+            {
+                let e = perp(&rpc, Path::new("k"), prove(true, out.clone()), false, false, "0").await.unwrap_err().to_string();
+                assert!(e.contains("built without CUDA support; rebuild with --features cuda"), "{e}");
+            }
+            // Without `--cuda` the same call gets as far as the job file.
+            let e = perp(&rpc, Path::new("k"), prove(false, out), false, true, "0").await.unwrap_err();
+            assert!(format!("{e:#}").contains("missing.json"), "{e:#}");
+        }
+    }
+
     /// [`merge_uri`]: a `--flag` and a link's own field agree if both are given, either alone if
     /// only one is, and a differing pair is refused rather than silently preferring one.
     #[test]
@@ -4683,6 +4771,11 @@ mod tests {
         let e = backend_for(true, true).unwrap_err().to_string();
         assert!(e.contains("--cuda and --cpu"), "{e}");
         assert_eq!(backend_for(false, true).unwrap(), Backend::Cpu);
+        #[cfg(not(any(feature = "cuda", feature = "mock-cuda")))]
+        {
+            let e = backend_for(true, false).unwrap_err().to_string();
+            assert!(e.contains("built without CUDA support"), "{e}");
+        }
         // The global `--threads` and `--cpu` parse on every subcommand.
         let cli = Cli::try_parse_from(["rand", "--threads", "3", "--cpu", "address"]).unwrap();
         assert_eq!((cli.threads, cli.cpu), (Some(3), true));

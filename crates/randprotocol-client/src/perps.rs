@@ -33,7 +33,7 @@ use randprotocol_core::notes::{word8_from_hex, EnvelopeFormat, Word8};
 use randprotocol_core::{Action, BindingDomain, Hash, Keypair, PublicKey, Signature, Transaction};
 use randprotocol_zkvm::address::seal_note_as;
 use randprotocol_zkvm::executor::ZkExecutor;
-use randprotocol_zkvm::machine::{FriProfile, Tier, TIERS};
+use randprotocol_zkvm::machine::{Backend, FriProfile, Tier, TIERS};
 use randprotocol_zkvm::notes::Note;
 use randprotocol_zkvm::viewing::TxKey;
 use serde::{Deserialize, Serialize};
@@ -631,7 +631,7 @@ pub async fn prove_and_submit_state_proof(
     submit: bool,
     wait: bool,
 ) -> Result<(Hash, u8, usize)> {
-    prove_and_submit_state_proof_shaped(rpc, chain_id, image, job, tier, profile, submit, wait, Some(false)).await
+    prove_and_submit_state_proof_shaped(rpc, chain_id, image, job, tier, profile, submit, wait, Some(false), Backend::Cpu).await
 }
 
 /// CON-60: whether `rand perp prove` proves at the canonical state-proof shape — `canonical` when
@@ -662,7 +662,8 @@ pub fn pad_witness_canonical(witness: &mut Vec<u32>, max_tier: u8) -> Result<()>
 /// [`prove_and_submit_state_proof`], and at the chain's canonical state-proof shape when
 /// [`proves_canonical`]`(canonical, ..)` (CON-60, `docs/perps.md`): tier `max_tier` and the
 /// witness padded by [`pad_witness_canonical`], the shape every node keeps a key for. A `--tier`
-/// other than `max_tier` is refused then. `canonical` is `None` for the chain's default.
+/// other than `max_tier` is refused then. `canonical` is `None` for the chain's default. `backend`
+/// is where the proof is made (`--cuda`): the same proof, the same checks.
 #[allow(clippy::too_many_arguments)]
 pub async fn prove_and_submit_state_proof_shaped(
     rpc: &RpcClient,
@@ -674,8 +675,9 @@ pub async fn prove_and_submit_state_proof_shaped(
     submit: bool,
     wait: bool,
     canonical: Option<bool>,
+    backend: Backend,
 ) -> Result<(Hash, u8, usize)> {
-    let (tx, tier, bytes) = prove_state_proof(rpc, chain_id, image, job, tier, profile, canonical, false).await?;
+    let (tx, tier, bytes) = prove_state_proof(rpc, chain_id, image, job, tier, profile, canonical, false, backend).await?;
     let hash = if submit { submit_perp_signed(rpc, chain_id, tx.action, wait).await? } else { tx.hash() };
     Ok((hash, tier, bytes))
 }
@@ -696,6 +698,10 @@ pub async fn prove_and_submit_state_proof_shaped(
 /// the payouts digest, the fees and the block digests, and the transaction carries no bundle and
 /// no signature. One made ahead stays valid for as long as the chain's proved root is the root
 /// it starts from.
+///
+/// `backend` is where the STARK is made (`rand perp prove --cuda`: `Backend::Cuda`, the LDEs and
+/// Merkle commits on the GPU). Every check above and below is the same on every backend, and the
+/// proof is the same statement at the same shape ([`randprotocol_zkvm::executor::prove_perp_on`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn prove_state_proof(
     rpc: &RpcClient,
@@ -706,6 +712,7 @@ pub async fn prove_state_proof(
     profile: FriProfile,
     canonical: Option<bool>,
     ahead: bool,
+    backend: Backend,
 ) -> Result<(Transaction, u8, usize)> {
     let state = PerpsState::fetch(rpc).await?;
     let canonical = proves_canonical(canonical, &state);
@@ -803,16 +810,20 @@ pub async fn prove_state_proof(
         .tier;
     let tier = pick_tier(tier, needed, state.max_tier)?;
     let started = Instant::now();
+    let profiling = crate::stage_profile::start();
     let (proof, _, proved_tier) =
-        randprotocol_zkvm::executor::prove_perp(profile, &program, &witness, &segment, Some(tier))
+        randprotocol_zkvm::executor::prove_perp_on(profile, &program, &witness, &segment, Some(tier), backend)
             .map_err(|e| anyhow!("proving the window: {e}"))?;
     let secs = started.elapsed().as_secs_f64();
     eprintln!(
-        "proved {}..={} at tier {proved_tier}: {} bytes in {secs:.1} s",
+        "proved {}..={} at tier {proved_tier} on {backend:?}: {} bytes in {secs:.1} s",
         job.from_height + 1,
         job.to_height,
         proof.len()
     );
+    if let Some(p) = profiling {
+        eprint!("{}", p.report());
+    }
     if proved_tier > state.max_tier {
         bail!(
             "the proof is tier {proved_tier}, over this chain's max_tier {}: nothing submitted",
@@ -864,6 +875,86 @@ pub fn read_state_proof_tx(path: &Path) -> Result<Transaction> {
         bail!("{} is not a perp state proof", path.display());
     }
     Ok(tx)
+}
+
+/// `rand perp verify-proof`: verify a state proof `rand perp prove --out` wrote, here, the way a
+/// node verifies it — against the job it was proved from and under the chain's pinned keys —
+/// without submitting anything. A check of a proof made on another backend (`--cuda`) or another
+/// machine before it is sent; it needs only the job, the file, the key files and an RPC.
+///
+/// The transaction's heights, payouts, fees and new root must be the job's; the segment is the
+/// job's ([`job_segment`]: `R_from` from its `state_before`, each `D_h` from its blocks — the
+/// same words `rand perp prove` checked against `rand_getPerpInputs`). Then the ledger's own
+/// steps, through the node's executor ([`ZkExecutor`]): under the chain's engine program-height
+/// pin, the header's shape (`perp_proof_admissible`); under its `state_proof_keys`, the declared
+/// shape must be pinned, every pinned key file in `key_dir` must have its pinned SHA-256 and
+/// install (`install_perp_vk`), and the STARK is verified under the installed key only — no key
+/// is built, as on a node; then `verify_perp` and the engine's two output words (its version and
+/// the window's block count). Returns the shape the proof declares.
+pub async fn verify_state_proof_tx(
+    rpc: &RpcClient,
+    tx: &Transaction,
+    job: &ProveJob,
+    key_dir: &Path,
+    profile: FriProfile,
+) -> Result<randprotocol_core::confidential::ProofShape> {
+    let Action::PerpStateProof { from_height, to_height, new_root, payouts, fees, proof } = &tx.action else {
+        bail!("not a perp state proof");
+    };
+    if (*from_height, *to_height) != (job.from_height, job.to_height) {
+        bail!("the proof is for {from_height}..{to_height}; the job is {}..{}", job.from_height, job.to_height);
+    }
+    if payouts != &job.payouts || *fees != job.fees {
+        bail!("the proof's payouts or fees are not the job's");
+    }
+    let v = rpc.get_perps().await?;
+    let state = PerpsState::from_json(&v)?;
+    let pins: Vec<randprotocol_core::ledger::perps::StateProofKeyPin> = match v["state_proof_keys"].as_array() {
+        Some(a) => a
+            .iter()
+            .map(|k| serde_json::from_value(k.clone()).map_err(|e| anyhow!("rand_getPerps.state_proof_keys: {e}")))
+            .collect::<Result<_>>()?,
+        None => Vec::new(),
+    };
+    let executor = ZkExecutor::new(profile);
+    let (segment, _, r_to) = job_segment(job, &executor);
+    if &r_to != new_root {
+        bail!("the proof's new root is not the job's R_to");
+    }
+    let shape = executor.perp_proof_shape(proof).ok_or_else(|| anyhow!("the proof's header does not decode"))?;
+    executor.set_perp_config(state.max_tier, state.engine_program_log_height);
+    if !executor.perp_proof_admissible(proof, &state.engine_hc, state.max_tier, &segment, state.engine_program_log_height) {
+        bail!("refused before any key: the header ({shape:?}) or the segment digest is not what this chain admits");
+    }
+    if !pins.is_empty() {
+        if !pins.iter().any(|p| p.admits(&shape)) {
+            bail!("the proof declares {shape:?}, none of the chain's {} pinned state-proof key shapes", pins.len());
+        }
+        executor.set_perp_pinned_keys(&pins.iter().map(|p| (p.shape(), p.sha256)).collect::<Vec<_>>());
+        for pin in &pins {
+            let path = key_dir.join(randprotocol_zkvm::executor::perp_vk::file_name(profile, &pin.shape()));
+            let bytes = std::fs::read(&path).with_context(|| format!("reading the pinned key {} (--keys-dir)", path.display()))?;
+            let got = randprotocol_zkvm::executor::perp_vk::digest(&bytes);
+            if got != pin.sha256_hex() {
+                bail!("{} has sha256 {got}, not the {} the chain pins", path.display(), pin.sha256_hex());
+            }
+            executor.install_perp_vk(&bytes).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+        }
+    }
+    let started = Instant::now();
+    let outcome = executor
+        .verify_perp(&state.engine_hc, state.max_tier, &segment, proof)
+        .map_err(|e| anyhow!("the STARK does not verify: {e}"))?;
+    let n_blocks = job.blocks.len() as u64;
+    if outcome.outputs[0] != randprotocol_core::ledger::perps::PERP_VERSION || u64::from(outcome.outputs[1]) != n_blocks {
+        bail!("the engine's outputs {:?} are not version {} over {n_blocks} blocks", &outcome.outputs[..2], randprotocol_core::ledger::perps::PERP_VERSION);
+    }
+    eprintln!(
+        "verified in {:.2} s under {}",
+        started.elapsed().as_secs_f64(),
+        if pins.is_empty() { "a key built here (this chain pins none)".to_string() } else { format!("the pinned key for {shape:?}") }
+    );
+    Ok(shape)
 }
 
 /// `rand perp submit-proof`: submit a state proof made ahead, waiting for it to commit with
@@ -1517,7 +1608,7 @@ mod tests {
         let ahead = |url: String, ahead: bool| {
             let job = job.clone();
             async move {
-                let e = prove_state_proof(&RpcClient::new(url), 1, image, &job, None, FriProfile::Test, Some(false), ahead)
+                let e = prove_state_proof(&RpcClient::new(url), 1, image, &job, None, FriProfile::Test, Some(false), ahead, Backend::Cpu)
                     .await
                     .unwrap_err();
                 format!("{e:#}")

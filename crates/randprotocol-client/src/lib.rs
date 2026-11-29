@@ -32,6 +32,8 @@ pub mod msig_private;
 pub mod perps;
 pub mod prover;
 pub mod qr;
+/// `RAND_PROVE_PROFILE=1`: a proof's wall time by Plonky3 stage.
+pub mod stage_profile;
 pub mod tree;
 pub mod wallet;
 

@@ -710,3 +710,41 @@ mod zkv5_digest_row_gas_pin {
         );
     }
 }
+
+/// `rand perp prove --cuda`: the backend path takes `ProveOptions` like the CPU path does, so a
+/// state proof proved on the device declares the canonical shape (the tier's full `t + 2`
+/// poseidon2 height) the chain pins keys for, and verifies on the CPU verifier. Upstream's
+/// `prove_with` built the backend's traces under the default options, i.e. the smallest admitted
+/// poseidon2 height — a shape no pinned key covers. Runs on the mock driver
+/// (`cargo test -p randprotocol-zkvm --features mock-cuda --test executor backend_options`).
+#[cfg(feature = "mock-cuda")]
+#[test]
+fn backend_options_give_a_cuda_proof_the_canonical_poseidon2_height_and_the_cpu_proofs_shape() {
+    use randprotocol_zkvm::machine::{Machine, ProveOptions};
+    let dir = std::env::temp_dir().join("rand-zkvm-cuda-mock-executor");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ptx = dir.join("k.ptx");
+    std::fs::write(&ptx, "// mock").unwrap();
+    std::env::set_var("RAND_ZKVM_PTX", &ptx);
+
+    let m = Machine::new(FriProfile::Test);
+    let p = guests::fib(10);
+    let tier = m.prove(&p, &[], &[], None).unwrap().0.tier;
+    let canonical = tier.max_poseidon2_log_height();
+    let opts = ProveOptions { poseidon2_log_height: Some(canonical), ..Default::default() };
+
+    let (default_cuda, _) = m.prove_with(Backend::Cuda, &p, &[], &[], Some(tier)).unwrap();
+    assert!(default_cuda.poseidon2_log_height < canonical, "the default options must declare less than t + 2 for this test to show anything");
+
+    let (cuda, _) = m.prove_with_backend_options(Backend::Cuda, &p, &[], &[], Some(tier), opts).unwrap();
+    let (cpu, _) = m.prove_with_backend_options(Backend::Cpu, &p, &[], &[], Some(tier), opts).unwrap();
+    assert_eq!(cuda.poseidon2_log_height, canonical);
+    assert_eq!(cuda.poseidon2_log_height, cpu.poseidon2_log_height);
+    assert_eq!(cuda.tier, cpu.tier);
+    assert_eq!(
+        (cuda.program_log_height, cuda.input_log_height, cuda.keccak_log_height, cuda.sha256_log_height, cuda.modq_log_height, cuda.public_log_height),
+        (cpu.program_log_height, cpu.input_log_height, cpu.keccak_log_height, cpu.sha256_log_height, cpu.modq_log_height, cpu.public_log_height),
+    );
+    assert_eq!(cuda.batch.degree_bits, cpu.batch.degree_bits);
+    m.verify(&p.digest(), &cuda).unwrap();
+}

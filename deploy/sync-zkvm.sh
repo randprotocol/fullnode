@@ -523,6 +523,51 @@ PY
 grep -q 'pub fn set_key_build_gate' "$DST/src/machine.rs" && grep -q 'match self.build_gate.get()' "$DST/src/machine.rs" \
   && echo "anchors: key-build gate ok" \
   || { echo "sync-zkvm.sh: Machine or its key build moved; update the key-build gate patch" >&2; exit 1; }
+# `rand perp prove --cuda` (fullnode): `Machine::prove_with_backend_options`, `prove_with` under
+# explicit `ProveOptions`, threaded into `prove_on`'s `build_traces_salted_with`. Upstream's
+# backend path builds its traces under the default options, so a GPU proof could not declare the
+# canonical state-proof shape (the tier's full poseidon2 height, `executor::prove_perp`) and no
+# pinned key would verify it. `prove_with` keeps its signature and behaviour. Asserts its anchors
+# and aborts the sync when upstream's `prove_with`/`prove_on` moved.
+python3 - "$DST/src/machine.rs" <<'PY'
+import sys; p=sys.argv[1]; s=open(p).read()
+if "pub fn prove_with_backend_options" in s:
+    sys.exit(0)
+def rep(old, new, n=1):
+    global s
+    assert s.count(old) == n, "machine.rs: the backend-options anchor moved: " + old[:70]
+    s = s.replace(old, new)
+rep("    pub fn prove_with(&self, backend: Backend, program: &Program, inputs: &[u32], public: &[u32], tier: Option<Tier>) -> Result<(Proof, Execution), ProveError> {\n"
+    "        match backend {\n"
+    "            Backend::Cpu => self.prove(program, inputs, public, tier),\n",
+    "    pub fn prove_with(&self, backend: Backend, program: &Program, inputs: &[u32], public: &[u32], tier: Option<Tier>) -> Result<(Proof, Execution), ProveError> {\n"
+    "        self.prove_with_backend_options(backend, program, inputs, public, tier, ProveOptions::default())\n"
+    "    }\n\n"
+    "    /// [`Self::prove_with`] under explicit [`ProveOptions`] (fullnode: `rand perp prove --cuda`, whose\n"
+    "    /// canonical state-proof shape declares the tier's full poseidon2 height). `Backend::Cpu` is\n"
+    "    /// exactly [`Self::prove_with_options`]; the other backends build their traces with `opts` —\n"
+    "    /// the same `build_traces_salted_with` call the CPU prover makes — so a proof declares the same\n"
+    "    /// shape on every backend and verifies under the same key.\n"
+    "    pub fn prove_with_backend_options(&self, backend: Backend, program: &Program, inputs: &[u32], public: &[u32], tier: Option<Tier>, opts: ProveOptions) -> Result<(Proof, Execution), ProveError> {\n"
+    "        match backend {\n"
+    "            Backend::Cpu => self.prove_with_options(program, inputs, public, tier, opts),\n")
+rep("self.prove_on(&cfg, &key, program, inputs, public, tier)", "self.prove_on(&cfg, &key, program, inputs, public, tier, opts)", 2)
+rep("    fn prove_on<SC>(&self, cfg: &SC, key_cfg: &SC, program: &Program, inputs: &[u32], public: &[u32], tier: Option<Tier>) -> Result<(Proof, Execution), ProveError>\n",
+    "    #[allow(clippy::too_many_arguments)]\n"
+    "    fn prove_on<SC>(&self, cfg: &SC, key_cfg: &SC, program: &Program, inputs: &[u32], public: &[u32], tier: Option<Tier>, opts: ProveOptions) -> Result<(Proof, Execution), ProveError>\n")
+rep("        let traces = build_traces_salted_with(program, inputs, public, salt, &exec, tier, ProveOptions::default())?;\n",
+    "        let traces = build_traces_salted_with(program, inputs, public, salt, &exec, tier, opts)?;\n")
+# A device failure while the backend builds its preprocessed (key) commitment panicked the process
+# (exit 101): only `prove_batch` was inside `catch_unwind`. It is a `ProveError::Backend` now, as
+# a failure inside `prove_batch` already was.
+rep("        let prover_data = ProverData::from_airs_and_degrees(key_cfg, &airs, &self.log_ext_degrees_for(shape, traces.mem_log_height));\n",
+    "        let prover_data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ProverData::from_airs_and_degrees(key_cfg, &airs, &self.log_ext_degrees_for(shape, traces.mem_log_height))))\n"
+    "            .map_err(|p| ProveError::Backend(panic_message(p)))?;\n")
+open(p, "w").write(s)
+PY
+grep -q 'pub fn prove_with_backend_options' "$DST/src/machine.rs" && grep -q 'build_traces_salted_with(program, inputs, public, salt, &exec, tier, opts)?;' "$DST/src/machine.rs" \
+  && echo "anchors: backend options ok" \
+  || { echo "sync-zkvm.sh: Machine::prove_with or prove_on moved; update the backend-options patch" >&2; exit 1; }
 # CON-60 (fullnode review): `Machine::export_cached_verifier_key_with_modq`, the export of a key
 # that is cached now and `None` otherwise — never a build — so the chain executor's
 # `keep_perp_key`, which runs on the node loop, cannot rebuild a key evicted between its check
