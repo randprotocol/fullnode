@@ -808,6 +808,14 @@ enum PerpCmd {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Submit a state proof `rand perp prove --out` wrote. Refused, with nothing sent, unless
+    /// the chain's proved height is the height the proof starts from.
+    SubmitProof {
+        file: PathBuf,
+        /// Return once the node accepts the proof instead of waiting for it to commit.
+        #[arg(long)]
+        no_wait: bool,
+    },
     /// Prove a `perp-prover` job with the engine image and submit the state proof. Exits
     /// non-zero on any refusal.
     Prove {
@@ -824,6 +832,12 @@ enum PerpCmd {
         /// Prove and print, submit nothing.
         #[arg(long)]
         no_submit: bool,
+        /// Prove ahead: write the complete state-proof transaction to this file (never
+        /// overwritten) and submit nothing. The job may start past the chain's proved height —
+        /// every other check stands — so a backlog can be proved on several machines at once;
+        /// `rand perp submit-proof` sends the files, in order.
+        #[arg(long, conflicts_with_all = ["no_submit", "no_wait"])]
+        out: Option<PathBuf>,
         /// Return once the node accepts the proof instead of waiting for it to commit.
         #[arg(long)]
         no_wait: bool,
@@ -2062,6 +2076,7 @@ async fn perp(
             tier,
             fri,
             no_submit,
+            out,
             no_wait,
             smallest,
             canonical,
@@ -2073,6 +2088,25 @@ async fn perp(
                 None => profile_of(rpc).await?,
             };
             let chain_id = rpc.chain_id().await?;
+            if let Some(out) = out {
+                // Before the minutes of proving, not after.
+                if out.exists() {
+                    return Err(anyhow!("{} exists (--out never overwrites a file)", out.display()));
+                }
+                let (tx, tier, bytes) = perps::prove_state_proof(
+                    rpc, chain_id, &image, &job, tier, profile,
+                    match (canonical, smallest) {
+                        (true, _) => Some(true),
+                        (_, true) => Some(false),
+                        _ => None,
+                    },
+                    true,
+                )
+                .await?;
+                perps::write_state_proof_tx(&out, &tx)?;
+                println!("tier {tier}\nproof {bytes} bytes\nwrote {} ({})", out.display(), tx.hash());
+                return Ok(());
+            }
             let (hash, tier, bytes) = perps::prove_and_submit_state_proof_shaped(
                 rpc, chain_id, &image, &job, tier, profile, !no_submit, !no_wait,
                 match (canonical, smallest) {
@@ -2088,6 +2122,12 @@ async fn perp(
                 (false, true) => println!("submitted {hash}"),
                 (false, false) => println!("committed {hash}"),
             }
+        }
+        PerpCmd::SubmitProof { file, no_wait } => {
+            let tx = perps::read_state_proof_tx(&file)?;
+            let chain_id = rpc.chain_id().await?;
+            let hash = perps::submit_state_proof_tx(rpc, chain_id, tx, !no_wait).await?;
+            println!("{} {hash}", if no_wait { "submitted" } else { "committed" });
         }
         PerpCmd::GenesisRoot { state } => println!(
             "{}",
@@ -3834,6 +3874,7 @@ mod tests {
             tier,
             fri,
             no_submit,
+            out,
             no_wait,
             smallest,
             canonical,
@@ -3841,6 +3882,7 @@ mod tests {
         else {
             panic!("perp prove")
         };
+        assert_eq!(out, None, "nothing is written unless asked");
         assert!(!smallest && !canonical, "neither shape flag by default: the chain's pin decides");
         assert_eq!(
             (image, job),
@@ -3848,6 +3890,12 @@ mod tests {
         );
         assert_eq!((tier, fri.as_deref()), (None, Some("production")));
         assert!(!no_submit && !no_wait, "submits and waits by default");
+        // Proving ahead: `--out` writes the transaction instead of submitting it.
+        let ahead = parse(&["perp", "prove", "--image", "e.bin", "--job", "j.json", "--out", "p.tx"]).unwrap();
+        assert!(matches!(ahead.cmd, Cmd::Perp(PerpCmd::Prove { out: Some(ref o), no_submit: false, .. }) if o == Path::new("p.tx")));
+        assert!(parse(&["perp", "prove", "--image", "e.bin", "--job", "j.json", "--out", "p.tx", "--no-submit"]).is_err());
+        let submit = parse(&["perp", "submit-proof", "p.tx"]).unwrap();
+        assert!(matches!(submit.cmd, Cmd::Perp(PerpCmd::SubmitProof { ref file, no_wait: false }) if file == Path::new("p.tx")));
         let argv = [
             "perp",
             "order",
