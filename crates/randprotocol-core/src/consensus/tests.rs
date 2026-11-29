@@ -4457,3 +4457,184 @@ fn four_validators_cross_the_hardening_height_and_agree_on_every_state_root() {
         })
     });
 }
+
+// ── The perps engine-v2 fork (monorepo #103 #104 #105 #107 #110): four replicas across it ──────
+
+/// The height the engine-v2 fork activates at in the simulation below.
+const ENGINE_V2_H: u64 = 5;
+
+/// The fixture ledger with a perps market and the engine-v2 fork scheduled at [`ENGINE_V2_H`].
+fn engine_v2_fixture(l: &mut crate::ledger::Ledger) {
+    l.set_perps(Some(crate::ledger::perps::Perps::from_config(&crate::ledger::perps::tests::sample_config())));
+    l.set_perps_engine_v2(Some(crate::ledger::perps::EngineV2Fork {
+        fork_height: ENGINE_V2_H,
+        hc: crate::ledger::perps::ENGINE_V2_HC,
+        program_log_height: crate::ledger::perps::ENGINE_V2_PROGRAM_LOG_HEIGHT,
+        heartbeat_move_bps: crate::ledger::perps::ENGINE_V2_HEARTBEAT_MOVE_BPS,
+        heartbeat_min_heights: crate::ledger::perps::ENGINE_V2_HEARTBEAT_MIN_HEIGHTS,
+    }));
+}
+
+/// The trader in the simulation below.
+fn engine_v2_trader() -> Keypair {
+    Keypair::from_seed([77; 32]).unwrap()
+}
+
+/// What is offered to the block on top of `tip`: two oracle submissions, a plain deposit and a
+/// refundable one by the same trader, and (from the fork height on) its withdrawal request.
+fn engine_v2_candidates(keys: &[Keypair], tip: &crate::ledger::Ledger) -> Vec<Transaction> {
+    use crate::types::Action as TxAction;
+    let h = tip.height() + 1;
+    let n = h as u32;
+    let turn = |i: u64| &keys[(i % keys.len() as u64) as usize];
+    let trader = engine_v2_trader();
+    let sign = |unsigned: TxAction, key: &Keypair| {
+        let message = Transaction::perp_sign_message(tip.binding_domain(), 1, &unsigned).expect("a signed perp action");
+        let sig = key.sign(message.as_bytes());
+        let mut a = unsigned;
+        match &mut a {
+            TxAction::PerpOracle { signature, .. } | TxAction::PerpWithdraw { signature, .. } => *signature = sig,
+            _ => unreachable!(),
+        }
+        Transaction { chain_id: 1, bundle: None, action: a }
+    };
+    let oracle = |key: &Keypair, price: u64| {
+        let prices = vec![crate::ledger::perps::PerpPrice { market: 0, price }];
+        sign(TxAction::PerpOracle { validator: key.public_key().clone(), prices, nonce: h, signature: crate::crypto::Signature::empty() }, key)
+    };
+    let recipient = crate::notes::ShieldedAddress { pk: [4; 8], kem_ek: vec![6; crate::notes::KEM_EK_BYTES] };
+    let deposit = |action: TxAction, seed: u32| {
+        let mut b = crate::Bundle {
+            anchor: tip.root(),
+            nullifiers: crate::notes::pad4([[seed; 8], [seed + 1; 8]]),
+            commitments: crate::notes::pad4([[seed + 2; 8], [seed + 3; 8]]),
+            fee: crate::gas::fee_floor(&action),
+            burn_a: 0,
+            burn_r: 1_000_000,
+            burn_asset: 0,
+            time: tip.height() as u32,
+            envelopes: [env(), env(), env(), env()],
+            proof: vec![],
+            auth_commit: [0; 8],
+            auth_proof: Vec::new(),
+        };
+        let d = StubExecutor.bundle_digest(&b.digest_input());
+        b.proof = StubExecutor::make_bundle_proof(&tip.hc_bundle(), &d, &[0; 8]);
+        StubExecutor::bound(Transaction::shielded(1, b, action))
+    };
+    let plain = deposit(TxAction::PerpDeposit { trading_key: trader.public_key().clone() }, 60_000 + 10 * n);
+    let refundable = deposit(
+        TxAction::PerpDepositRefundable {
+            // A fresh key each block: a key holds at most one pending refund (H1), and nothing
+            // here proves a window.
+            trading_key: Keypair::from_seed([100 + n as u8; 32]).unwrap().public_key().clone(),
+            recipient: recipient.clone(),
+            r: [1_000 + n; 8],
+            time: tip.height() as u32,
+            envelope: env(),
+        },
+        70_000 + 10 * n,
+    );
+    let mut out = vec![oracle(turn(h), 100 + h), oracle(turn(h + 1), 200 + h), plain, refundable];
+    if h >= ENGINE_V2_H {
+        out.push(sign(
+            TxAction::PerpWithdraw {
+                account: crate::ledger::perps::account_id(trader.public_key()),
+                nonce: 1,
+                amount: 5,
+                recipient,
+                r: [9; 8],
+                time: tip.height() as u32,
+                envelope: env(),
+                signature: crate::crypto::Signature::empty(),
+            },
+            &trader,
+        ));
+    }
+    out
+}
+
+/// Four validators cross the engine-v2 fork height. Every block is offered both deposit forms,
+/// and from the height on a withdrawal request. Every replica commits the same chain, each
+/// replays from genesis to the header's state roots, and the roots agree on all four. The fork
+/// is visible in the chain: below the upgrade every block carries the plain deposit and none the
+/// refundable one, from the upgrade block (H + 1: nothing was pending at H) the reverse; block H
+/// (the drain) carries no withdrawal, the upgrade block does; the upgrade is recorded once. A
+/// replica without the fork follows the chain to H − 1 and refuses block H on the state root.
+#[test]
+fn four_validators_cross_the_engine_v2_fork_and_agree_on_every_state_root() {
+    with_ledger_patch(engine_v2_fixture, || {
+        let mut sim = setup(4, 4);
+        let want = ENGINE_V2_H + 4;
+        for _ in 0..120 {
+            if sim.committed.iter().all(|c| c.len() as u64 >= want) {
+                break;
+            }
+            let txs = match (0..sim.nodes.len()).find(|i| sim.pending_propose[*i].is_some()) {
+                Some(i) => {
+                    let tip = sim.nodes[i].tip_ledger().clone();
+                    engine_v2_candidates(&sim.keys, &tip)
+                }
+                None => Vec::new(),
+            };
+            sim.step(txs);
+        }
+        sim.assert_consistent();
+        assert!(sim.committed.iter().all(|c| c.len() as u64 >= want), "every replica committed past the height");
+        let has = |b: &Block, f: fn(&crate::types::Action) -> bool| b.transactions.iter().any(|t| f(&t.action));
+        let plain = |a: &crate::types::Action| matches!(a, crate::types::Action::PerpDeposit { .. });
+        let refundable = |a: &crate::types::Action| matches!(a, crate::types::Action::PerpDepositRefundable { .. });
+        let withdraw = |a: &crate::types::Action| matches!(a, crate::types::Action::PerpWithdraw { .. });
+        let upgrade = ENGINE_V2_H + 1;
+        let mut roots: Vec<BTreeMap<u64, Hash>> = Vec::new();
+        for (i, chain) in sim.committed.iter().enumerate() {
+            let mut l = sim.gs.ledger.clone();
+            let mut by_height = BTreeMap::new();
+            let mut upgrades = 0;
+            for cb in chain {
+                let h = cb.block.height();
+                l.apply_block(&cb.block, &StubExecutor).unwrap_or_else(|e| panic!("replica {i}: block {h} does not replay: {e}"));
+                assert_eq!(l.state_root(), cb.block.header.state_root, "replica {i}, block {h}");
+                by_height.insert(h, l.state_root());
+                let p = l.perps().unwrap();
+                assert_eq!(p.engine_v2_state().is_some(), h >= ENGINE_V2_H, "block {h}: the fork's state from H");
+                assert_eq!(has(&cb.block, plain), h < upgrade, "block {h}: the plain deposit until the upgrade");
+                assert_eq!(has(&cb.block, refundable), h >= upgrade, "block {h}: the refundable deposit from it");
+                if h <= ENGINE_V2_H {
+                    assert!(!has(&cb.block, withdraw), "block {h}: no withdrawal in the drain");
+                }
+                if h == upgrade {
+                    assert!(has(&cb.block, withdraw), "the upgrade block takes the withdrawal");
+                }
+                if let Some(words) = p.last_block_words().map(|(_, w)| w.to_vec()) {
+                    if words.first() == Some(&6) {
+                        upgrades += 1;
+                        assert_eq!(h, upgrade, "the Upgrade opens the upgrade block");
+                    }
+                }
+            }
+            assert_eq!(upgrades, 1, "replica {i}: the Upgrade recorded once");
+            assert_eq!(l.perps().unwrap().upgraded_height(), Some(upgrade));
+            assert_eq!(sim.nodes[i].committed_ledger().state_root(), l.state_root(), "replica {i}'s own committed state is the replay's");
+            roots.push(by_height);
+        }
+        for h in 1..=want {
+            for (i, r) in roots.iter().enumerate() {
+                assert_eq!(r[&h], roots[0][&h], "replica {i} at height {h}");
+            }
+        }
+        // A replica on a build without the fork: the same chain, up to and not including H.
+        let mut old = sim.gs.ledger.clone();
+        old.set_perps_engine_v2(None);
+        for cb in &sim.committed[0] {
+            let h = cb.block.height();
+            let applied = old.apply_block(&cb.block, &StubExecutor);
+            if h < ENGINE_V2_H {
+                applied.unwrap_or_else(|e| panic!("below the height the old rules agree: block {h}: {e}"));
+            } else {
+                assert!(matches!(applied, Err(crate::ledger::BlockError::StateRootMismatch { .. })), "block {h}: {applied:?}");
+                break;
+            }
+        }
+    });
+}

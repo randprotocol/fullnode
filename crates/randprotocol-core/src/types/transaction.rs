@@ -599,6 +599,15 @@ pub enum Action {
     /// fee-less: a registered validator's own signature and one nonce per commit. Refused
     /// `UnsupportedAction` on a chain without the section. Appended last: bincode is positional.
     BeaconCommit { validator: Address, commitment: [u8; 32], nonce: u64, signature: Signature },
+    /// RPL-3, engine v2 fork (48; genesis `perps`, from the exchange's upgrade on): a deposit —
+    /// [`Action::PerpDeposit`]'s credit of `trading_key`'s account with the bundle's burn of the
+    /// collateral — that also names the note it is paid back as when the engine cannot seat the
+    /// account (durian.market engine-v2 contract §4): `recipient`, `r`, `time` and `envelope`,
+    /// exactly a [`Action::PerpWithdraw`]'s, the amount the deposit's. From the upgrade on it is
+    /// the only deposit the ledger takes, and before it none is taken. Rides a bundle, like
+    /// `PerpDeposit`; its fields are inside the binding, so no copier can redirect the refund.
+    /// Appended last: bincode is positional.
+    PerpDepositRefundable { trading_key: PublicKey, recipient: ShieldedAddress, r: Word8, time: u32, envelope: Envelope },
 }
 
 /// The fields of an [`Action::Invoke`] or an [`Action::InvokeAt`], borrowed: what every rule
@@ -962,6 +971,7 @@ impl Action {
             // `PerpStateProof`'s proof is a call-style proof (checked against the engine's
             // words, not this transaction's bundle) and is kept for a `Call`'s reason.
             Action::PerpDeposit { .. }
+            | Action::PerpDepositRefundable { .. }
             | Action::PerpOrder { .. }
             | Action::PerpCancel { .. }
             | Action::PerpWithdraw { .. }
@@ -1017,6 +1027,7 @@ impl Action {
             | Action::Invoke { .. }
             | Action::InvokeAt { .. }
             | Action::PerpDeposit { .. }
+            | Action::PerpDepositRefundable { .. }
             | Action::PerpStateProof { .. }
             | Action::CreateMultisig { .. }
             | Action::MultisigDeposit { .. }
@@ -1149,6 +1160,7 @@ impl Transaction {
             | Action::Invoke { .. }
             | Action::InvokeAt { .. }
             | Action::PerpDeposit { .. }
+            | Action::PerpDepositRefundable { .. }
             | Action::PerpStateProof { .. }
             | Action::CreateMultisig { .. }
             | Action::MultisigDeposit { .. }
@@ -2151,7 +2163,7 @@ mod tests {
     /// The number of `Action` variants, and each one's position — an exhaustive match with no
     /// wildcard, so a new variant fails to compile here until [`sample`] has a row for it (and
     /// [`Action::blanked`] has an arm).
-    const VARIANTS: usize = 46;
+    const VARIANTS: usize = 49;
     fn variant_index(a: &Action) -> usize {
         match a {
             Action::None => 0,
@@ -2202,6 +2214,7 @@ mod tests {
             Action::InvokeAt { .. } => 45,
             Action::BeaconReveal { .. } => 46,
             Action::BeaconCommit { .. } => 47,
+            Action::PerpDepositRefundable { .. } => 48,
         }
     }
 
@@ -2530,6 +2543,13 @@ mod tests {
             }
             46 => Action::BeaconReveal { reveal: [0x5a; 32] },
             47 => Action::BeaconCommit { validator: pk().address(), commitment: [0x6b; 32], nonce: 1, signature: sig() },
+            48 => Action::PerpDepositRefundable {
+                trading_key: pk(),
+                recipient: ShieldedAddress { pk: [4; 8], kem_ek: vec![5; 32] },
+                r: [6; 8],
+                time: 7,
+                envelope: Envelope { kem_ct: vec![1; 4], to_receiver: vec![2; 4], to_sender: vec![3; 4], body: vec![4; 4] },
+            },
             _ => panic!("no variant {i}"),
         }
     }

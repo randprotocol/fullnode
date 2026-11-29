@@ -692,6 +692,9 @@ pub struct RpcState {
     /// default so those wallets keep working; `--disable-scan-leaves` turns it off, and the plan
     /// is to flip the default at the next minor (`docs/rpc.md`, `rand_getScanLeaves`).
     pub scan_leaves: bool,
+    /// The perps engine-v2 fork this chain runs (`perps::ENGINE_V2_ACTIVATIONS` or the genesis
+    /// section's), for `rand_getPerps.engine_v2`; `None` on every chain without one.
+    pub perps_engine_v2: Option<randprotocol_core::ledger::perps::EngineV2Fork>,
 }
 
 impl RpcState {
@@ -2804,6 +2807,12 @@ fn tx_json_with(
             "kind": "perp_deposit", "trading_key": trading_key.to_hex(),
             "account": word8_to_hex(&randprotocol_core::ledger::perps::account_id(trading_key)),
         }),
+        // Engine v2 fork: the deposit, and where its refund would be paid (a withdrawal's fields).
+        Action::PerpDepositRefundable { trading_key, recipient, time, .. } => json!({
+            "kind": "perp_deposit_refundable", "trading_key": trading_key.to_hex(),
+            "account": word8_to_hex(&randprotocol_core::ledger::perps::account_id(trading_key)),
+            "recipient": recipient.to_string(), "time": time,
+        }),
         // The order as signed, nested under `body`: its own `kind` (0 limit, 1 market) would
         // collide with the action's. Price and size are u64 amounts, so decimal strings.
         Action::PerpOrder { account, body, .. } => json!({
@@ -3495,7 +3504,8 @@ async fn dispatch(st: &RpcState, req: &Request) -> Result<Value, RpcError> {
             let storage = st.storage.clone();
             let (pending_heights, pending_more) = blocking(st, move || storage.perp_pending_heights(shown)).await?;
             let c = &p.config;
-            Ok(json!({
+            let fork = st.perps_engine_v2;
+            let mut out = json!({
                 "enabled": true,
                 "collateral_asset": c.collateral_asset,
                 "max_tier": c.max_tier,
@@ -3535,7 +3545,38 @@ async fn dispatch(st: &RpcState, req: &Request) -> Result<Value, RpcError> {
                 "collateral_in": p.collateral_in.to_string(),
                 "collateral_out": p.collateral_out.to_string(),
                 "collateral_held": p.collateral_held().to_string(),
-            }))
+            });
+            // Engine v2 fork (durian.market engine-v2 contract §9), only on a chain that runs one
+            // — every other chain's answer is unchanged: the V2 pin and its height (a window with
+            // `to_height` at or above it is proved by the V2 image), the block that records the
+            // `Upgrade` (from the close of the block before it; null during the drain), whether
+            // the next block takes withdrawal requests, the engine's applied mark per market as
+            // the ledger mirrors it, and the refundable deposits waiting on a proof.
+            if let (Some(f), Value::Object(o)) = (fork, &mut out) {
+                o.insert(
+                    "engine_v2".into(),
+                    json!({
+                        "hc": word8_to_hex(&f.hc),
+                        "fork_height": f.fork_height,
+                        "program_log_height": f.program_log_height,
+                        "heartbeat_move_bps": f.heartbeat_move_bps,
+                        "heartbeat_min_heights": f.heartbeat_min_heights,
+                    }),
+                );
+                o.insert("upgraded_height".into(), json!(p.upgraded_height()));
+                o.insert("withdrawals_paused".into(), json!(head.saturating_add(1) >= f.fork_height && !p.upgraded()));
+                let marks: Vec<Value> = c
+                    .markets
+                    .iter()
+                    .map(|m| {
+                        let a = p.engine_v2_state().and_then(|v| v.marks.get(&m.id)).copied().unwrap_or_default();
+                        json!({ "market": m.id, "mark": a.mark.to_string(), "priced": a.priced })
+                    })
+                    .collect();
+                o.insert("marks".into(), json!(marks));
+                o.insert("pending_refunds".into(), json!(p.refunds().count()));
+            }
+            Ok(out)
         }
         // One trading account by id (`[hex64]`): its key, its nonce window and the withdrawals
         // it has pending; `null` for an id the exchange does not hold — and on a chain without
@@ -4838,6 +4879,7 @@ pub(crate) mod tests {
             viewing: Arc::new(RwLock::new(crate::viewing::Registry::default())),
             admission: crate::admission::AdmissionBudget::new(crate::admission::AdmissionBudget::DEFAULT_MAX),
             scan_leaves: true,
+            perps_engine_v2: gs.ledger.perps_engine_v2().copied(),
         }
     }
 

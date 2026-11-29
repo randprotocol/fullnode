@@ -1956,6 +1956,13 @@ impl Genesis {
         // And the hardening fork's height (monorepo #93, #94, #98, #100), the same way: this
         // build's table by genesis hash, `None` while the chain's height is not chosen.
         ledger.set_hardening_from(crate::ledger::staking::hardening_activation(&block.hash().to_hex()));
+        // And the perps engine-v2 fork: this build's table by genesis hash first (a running
+        // chain's), else the section's own `engine_v2` (a chain cut with the fork, which its hash
+        // already binds). Only under the section — the fork is the exchange's.
+        let engine_v2 = ledger.perps().and_then(|p| {
+            crate::ledger::perps::engine_v2_activation(&block.hash().to_hex()).or(p.config.engine_v2)
+        });
+        ledger.set_perps_engine_v2(engine_v2);
         Ok(GenesisState {
             chain_id: self.chain_id,
             faucet: self.faucet,
@@ -4859,6 +4866,7 @@ mod tests {
             engine_program_log_height: 0,
             max_pending_digests: 0,
             state_proof_keys: Vec::new(),
+            engine_v2: None,
             markets: vec![MarketSpec {
                 id: 0,
                 symbol: "BTC-PERP".into(),

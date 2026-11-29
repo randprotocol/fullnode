@@ -1926,28 +1926,45 @@ async fn perp(
                 let (decimals, _) = wallet::asset_units(rpc, asset).await?;
                 wallet::parse_decimal(&amount, decimals)?
             };
-            let action = Action::PerpDeposit {
-                trading_key: pk.clone(),
+            let (w, path, mut store) = open_wallet(key)?;
+            let chain_id = rpc.chain_id().await?;
+            // Engine v2 fork: once the chain reports its upgrade, a deposit names the note it is
+            // paid back as when the engine cannot seat the account (to this wallet, like a
+            // withdrawal); before it, the plain form.
+            let (action, refund) = if state.upgraded() {
+                let time = u32::try_from(rpc.head().await?["height"].as_u64().context("head height")?)
+                    .context("chain height does not fit a note's time field")?;
+                let format = rpc.envelope_format(chain_id).await?;
+                let (action, note) = perps::refundable_deposit_action(&w, &pk, amount, asset, time, format)?;
+                (action, Some((time, note)))
+            } else {
+                (Action::PerpDeposit { trading_key: pk.clone() }, None)
             };
             let fee = match fee {
                 Some(f) => parse_amount(&f)?,
                 // The schedule floor plus the chain's `fees.prove_base`, as every default fee.
                 None => wallet::schedule_floor(rpc, &action).await?,
             };
-            let (w, path, mut store) = open_wallet(key)?;
-            let chain_id = rpc.chain_id().await?;
             let profile = profile_of(rpc).await?;
             eprintln!(
-                "depositing {amount} units of asset {asset} into account {}",
-                word8_to_hex(&account_id(&pk))
+                "depositing {amount} units of asset {asset} into account {}{}",
+                word8_to_hex(&account_id(&pk)),
+                if refund.is_some() { " (refundable: engine v2)" } else { "" }
             );
             let proving = proving_for(use_prover, cuda, cpu, key, max_prover_fee)?;
-            let s = perps::submit_perp_deposit(
-                rpc, &w, &mut store, &pk, amount, asset, fee, profile, &proving, chain_id, !no_wait,
+            let s = perps::submit_perp_deposit_action(
+                rpc, &w, &mut store, action, amount, asset, fee, profile, &proving, chain_id, !no_wait,
             )
             .await;
             store.save(&path)?;
             report(&s?, "perp deposit");
+            if let Some((time, note)) = refund {
+                println!(
+                    "refund (paid only if the engine cannot seat the account): time {time} r {} note {}",
+                    word8_to_hex(&note.r),
+                    word8_to_hex(&note.commitment())
+                );
+            }
         }
         PerpCmd::Order {
             trading_key,

@@ -1043,6 +1043,7 @@ async fn perps_reads_under_a_perps_section() {
                 engine_program_log_height: 14,
                 max_pending_digests: 0,
                 state_proof_keys: Vec::new(),
+                engine_v2: None,
                 markets: vec![randprotocol_core::ledger::perps::MarketSpec {
                     id: 0,
                     symbol: "BTC-PERP".into(),
@@ -1088,4 +1089,99 @@ async fn perps_reads_under_a_perps_section() {
     assert_eq!(perps["result"]["engine_hc"], json!(randprotocol_core::notes::word8_to_hex(&[31; 8])));
     // CON-60: the genesis pin, under the name durian's perp-prover reads.
     assert_eq!(perps["result"]["engine_program_log_height"], json!(14));
+    // Without the engine-v2 fork the answer has none of its fields (every chain today).
+    for k in ["engine_v2", "upgraded_height", "withdrawals_paused", "marks", "pending_refunds"] {
+        assert!(perps["result"].get(k).is_none(), "{k} on a chain without the fork");
+    }
+}
+
+/// Engine v2 fork (durian.market docs/perp-engine-v2-node-interface.md §9): on a chain that runs
+/// the fork, `rand_getPerps` adds `engine_v2 {hc, fork_height, program_log_height, ...}` — what
+/// durian's perp-prover `PerpsInfo` reads to pick the image by window end — `upgraded_height`
+/// (null until the upgrade is fixed; perp-mm waits on it), `withdrawals_paused`, the mirrored
+/// applied mark per market and the count of refundable deposits waiting on a proof. The fork
+/// here is the genesis section's `engine_v2` (a devnet's route; a running chain's is the
+/// activation table, restored the same way).
+#[tokio::test]
+async fn perps_reads_under_the_engine_v2_fork() {
+    let fork = randprotocol_core::ledger::perps::EngineV2Fork {
+        fork_height: 40,
+        hc: randprotocol_core::ledger::perps::ENGINE_V2_HC,
+        program_log_height: 14,
+        heartbeat_move_bps: 62,
+        heartbeat_min_heights: 10,
+    };
+    let (addr, _served) = common::serve_genesis_seeded(
+        move |g| {
+            g.tokens = Some(TokensConfig {
+                registration_fee: 1_000_000_000,
+                tokens: vec![],
+                mint_cap_per_day: 100_000 * 100_000_000,
+                max_tokens: None,
+                burn_registration_fee: None,
+                bound_note_value: None,
+                incremental_root: None,
+            });
+            g.gas = Some(randprotocol_core::gas::GasConfig {
+                gas_price: 100,
+                byte_price: randprotocol_core::gas::BYTE_PRICE_DEFAULT,
+                bundle_gas_limit: randprotocol_core::gas::bundle_gas_limit_pin(),
+                metering: randprotocol_core::gas::GasMetering::Circuit,
+                dynamic: None,
+            });
+            g.hardening_v6 = Some(true);
+            g.hc_auth = Some("11".repeat(32));
+            g.max_block_bytes = Some(20 << 20);
+            g.perps = Some(randprotocol_core::ledger::perps::PerpsConfig {
+                collateral_asset: 0,
+                max_tier: 16,
+                max_window_blocks: 8,
+                max_block_inputs: 8,
+                min_deposit: 1_000,
+                engine_hc: [31; 8],
+                genesis_root: [32; 8],
+                bound_payouts: false,
+                initial_collateral: 0,
+                sparse_windows: false,
+                max_window_heights: 0,
+                engine_program_log_height: 14,
+                max_pending_digests: 0,
+                state_proof_keys: Vec::new(),
+                engine_v2: Some(fork),
+                markets: vec![randprotocol_core::ledger::perps::MarketSpec {
+                    id: 0,
+                    symbol: "BTC-PERP".into(),
+                    lot: 1_000_000,
+                    tick: 1_000,
+                    max_leverage: 10,
+                    maintenance_bps: 500,
+                    taker_fee_bps: 5,
+                    maker_fee_bps: 2,
+                }],
+            });
+        },
+        |_| {},
+    )
+    .await;
+    let rows = [row("rand_getPerps", json!([]), "durian.market crates/perp-prover/src/rpc.rs `PerpsInfo` (engine_v2, upgraded_height), crates/perp-mm", &[
+        ("enabled", Bool), ("engine_hc", Hex), ("engine_program_log_height", Int),
+        ("engine_v2", Obj), ("engine_v2.hc", Hex64), ("engine_v2.fork_height", Int), ("engine_v2.program_log_height", Int),
+        ("engine_v2.heartbeat_move_bps", Int), ("engine_v2.heartbeat_min_heights", Int),
+        ("upgraded_height", Null), ("withdrawals_paused", Bool),
+        ("marks", Arr), ("marks.0.market", Int), ("marks.0.mark", Dec), ("marks.0.priced", Bool),
+        ("pending_refunds", Int),
+    ])];
+    check(addr, &rows).await;
+    let perps = call(addr, "rand_getPerps", json!([])).await;
+    let r = &perps["result"];
+    assert_eq!(r["engine_v2"]["hc"], json!("21e4bb09671077167f586b1ab39699b423af3e715d8b50188158ce0448a564a7"));
+    assert_eq!((r["engine_v2"]["fork_height"].clone(), r["engine_v2"]["program_log_height"].clone()), (json!(40), json!(14)));
+    assert_eq!(r["engine_hc"], json!(randprotocol_core::notes::word8_to_hex(&[31; 8])), "the genesis pin is unchanged");
+    assert_eq!(r["withdrawals_paused"], json!(false), "the head is far below the fork height");
+    // The client reads it the same way.
+    let state = randprotocol_client::perps::PerpsState::from_json(r).unwrap();
+    assert_eq!(state.engine_v2, Some((randprotocol_core::ledger::perps::ENGINE_V2_HC, 40, 14)));
+    assert_eq!(state.upgraded_height, None);
+    assert_eq!(state.hc_for(39), [31; 8]);
+    assert_eq!(state.hc_for(40), randprotocol_core::ledger::perps::ENGINE_V2_HC);
 }

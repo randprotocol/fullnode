@@ -6,6 +6,35 @@ invariants, and known traps.
 
 ## Project memory (state as of 2026-11-08)
 
+### Unreleased: the perps engine-v2 fork (monorepo #103 #104 #105 #107 #110; branch `feat/perps-engine-v2`; UNSCHEDULED)
+
+The hardening fork's pattern again: `ledger::perps::ENGINE_V2_ACTIVATIONS` (by genesis hash) →
+`Ledger::perps_engine_v2` (set by `Genesis::build`, else the genesis `perps.engine_v2`; restored by
+`reload_ledger`; outside the root and equality) → `perps::fork_of` / `in_drain` /
+`engine_for_window`. **Chain 22's height is `CHAIN_22_ENGINE_V2_HEIGHT = None`** (perps.rs, beside
+`ENGINE_V2_HC`, `ENGINE_V2_PROGRAM_LOG_HEIGHT` 14, `ENGINE_V2_HEARTBEAT_MOVE_BPS` 62,
+`ENGINE_V2_HEARTBEAT_MIN_HEIGHTS` 10). Setting it is a flag day; the test
+`the_activation_table_leaves_chain_22_unset_and_pins_the_contract_constants` pins the table and
+must move with it. Contract: durian.market `docs/perp-engine-v2-node-interface.md`.
+
+- New consensus state `Perps::v2` (`EngineV2State`) exists **only from the first close at or past
+  the height**; the perps root wraps it (`rand-perps-2`) and the row gets trailer
+  `rand-perps-ext-4` only then. That, not the height, keeps pre-fork roots and rows byte-identical
+  (and v0.8.9 able to read every pre-fork row). Do not create it earlier.
+- The upgrade is fixed at the close of a block (`upgrade = (height + 1, pool)`), so the upgrade
+  block is at least `F + 1` (the contract allows `F`); its `Upgrade` words are prefixed at that
+  block's close and count toward `max_block_inputs` via `check_block_room`.
+- The pool validates at the tip; the drain and the deposit form are state rules, so a
+  withdrawal pooled at tip F − 1 is left out of block F by the trial apply and stays pooled
+  (`UpgradePending` is not permanent); a plain deposit is pruned once the upgrade is fixed.
+- Keys are shape-only (`perp_vk::blob(profile, shape)`), so the four chain-22 key files serve V2.
+- Tests: `ledger::perps::tests::engine_v2::*`, `consensus::tests::four_validators_cross_the_engine_v2_fork_*`,
+  `storage` `the_engine_v2_fork_and_its_state_survive_a_restart_and_replay`, mempool
+  `across_the_engine_v2_upgrade_*`, `rpc_contract` `perps_reads_under_the_engine_v2_fork`,
+  zkvm `perps_vectors` (contract vector) and `perp_vk` (shape-only).
+- Prover pay (monorepo #109) is not in the fork: fees must be deducted by the engine or the pool
+  invariant breaks.
+
 ### v0.8.9: the hardening fork, chain 22 block 900 000 (monorepo #93, #94, #98, #100; 2026-11-29, branch `fix/atk-consensus-hardening`, PR #206; not tagged, signed or rolled as of this writing)
 
 Seven rule changes behind ONE activation height, the open-mint fork's twin:

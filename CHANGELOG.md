@@ -12,6 +12,22 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
 
 ## Unreleased
 
+- **The perps engine-v2 fork, built and unscheduled** (monorepo #103, #104, #105, #107, #110;
+  [`docs/perps.md`](docs/perps.md#engine-v2-fork)). One activation height moves the exchange from
+  engine V1 to V2 (hc `21e4bb09…64a7`, program height 14): from it withdrawal requests drain, the
+  next block with none pending opens with `Upgrade { pool = collateral_held }` (tag 6), deposits
+  become `PerpDepositRefundable` (action tag 48, recorded as tag 7) with no 15-account cap, state
+  proofs ending at or past the height verify against the V2 hc, and sparse chains record a close
+  when the median moves 62 bps from the engine's mark (at most every 10 heights). **The height is
+  set in `ledger::perps::ENGINE_V2_ACTIVATIONS` and is `CHAIN_22_ENGINE_V2_HEIGHT = None`: no chain
+  runs it in this build**, and below the height every root and row is v0.8.9's. Wire changes:
+  action tag 48; `rand_getPerps` gains `engine_v2`, `upgraded_height`, `withdrawals_paused`,
+  `marks`, `pending_refunds` (only on a chain with the fork); stored perps row trailer
+  `rand-perps-ext-4` (written only from the height on); genesis `perps.engine_v2` (optional).
+  `rand perp deposit` builds the refundable form once the chain reports the upgrade. Pending
+  requests stay capped at 8; of them at most 4 are refundable deposits (`TooManyRefunds`) and an
+  account has at most one pending (`RefundPending`). A refundable deposit pays the plain
+  deposit's floor, the bundle base. New read-only `deploy/check-perps-v2-preflight.sh <rpc>`.
 - **Prover tooling: state proofs made ahead** (`rand` only; no node or consensus change).
   `rand perp prove --out <FILE>` proves a window that starts past the chain's proved height and
   writes the complete `PerpStateProof` transaction instead of submitting it; `rand perp
