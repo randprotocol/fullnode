@@ -19,7 +19,7 @@
 #   DURIAN=../durian.market  PROVER_BIN, API_BIN from $DURIAN/target/release
 #   IMAGE=$DURIAN/artifacts/perp-engine.image.bin  IMAGE_V2=$DURIAN/artifacts/perp-engine-v2.image.bin
 #   FRI=production  D=/tmp/rand-perps-v2-devnet  RPC_ADDR=127.0.0.1:18645  VIEW_ADDR=127.0.0.1:18787
-#   API_ADDR=127.0.0.1:18788  P2P_PORT=31399  CHAIN_ID=1930  BLOCK_MS=2000  FORK=110  WINDOW=2
+#   API_ADDR=127.0.0.1:18788  P2P_PORT=31399  CHAIN_ID=1930  BLOCK_MS=2000  FORK=260  WINDOW=2
 #   MAX_TIER=18  DEPOSIT=500 (RAND)
 # Nothing outside $D is written; every process started is killed on exit.
 set -euo pipefail
@@ -41,7 +41,7 @@ API_ADDR=${API_ADDR:-127.0.0.1:18788}
 P2P_PORT=${P2P_PORT:-31399}
 CHAIN_ID=${CHAIN_ID:-1930}
 BLOCK_MS=${BLOCK_MS:-2000}
-FORK=${FORK:-110}
+FORK=${FORK:-260}
 WINDOW=${WINDOW:-2}
 MAX_TIER=${MAX_TIER:-18}
 DEPOSIT=${DEPOSIT:-500}
@@ -148,8 +148,10 @@ prove_once() {
     "$PROVER_BIN" run --rpc "$RPC" --image "$IMAGE" --image-v2 "$IMAGE_V2" --rand-bin "$RAND_BIN" --data "$D/prover" \
         --window "$WINDOW" --fri "$FRI" --once >> prove.log 2>&1 &
     wait $! || rc=$?
-    local line; line=$(grep -E '^proving [0-9]+\.\.=' prove.log | tail -1 || true)
-    say "   prover pass rc=$rc in $(($(date +%s) - s)) s: ${line:0:160} -> proved_height $(perps | num .proved_height)"
+    local job res
+    job=$(grep -Eo 'proving [0-9]+\.\.=[0-9]+ \([^)]*\)' prove.log | tail -1 | sed 's|image [^)]*/|image |' || true)
+    res=$(grep -E '^proved [0-9]+\.\.=[0-9]+ at tier' prove.log | tail -1 || true)
+    say "   pass rc=$rc in $(($(date +%s) - s)) s: $job; $res -> proved_height $(perps | num .proved_height)"
     [ $rc -eq 0 ] && WINDOWS=$((WINDOWS + 1))
     return $rc
 }
@@ -212,10 +214,10 @@ for _ in $(seq 30); do [ "$(perps | jq '.pending_withdrawals | tonumber')" = 0 ]
 rand --key a.key.json notes > notes-a.log 2>&1 || true
 rand --key a.key.json balance > balance-a1.log 2>&1 || true
 say "   A balance before the V1 request: $(head -1 balance-a0.log); now: $(head -1 balance-a1.log)"
-say "   A's 1 RAND notes: $(awk 'NR>1 && $3 ~ /^1(\.0+)?$/' notes-a.log | tr '\n' ';')"
+say "   A's notes: $(awk 'NR>1' notes-a.log | tr -s ' ' | tr '\n' ';')"
 for _ in $(seq 60); do curl -sf "http://$API_ADDR/v1/status" > api-status.json 2>/dev/null && [ "$(jq '.indexed // 0 | tonumber' api-status.json)" -ge "$W2" ] && break; sleep 2; done
 curl -sf "http://$API_ADDR/v1/accounts/$ACCT_A/orders" > api-orders-a.json || true
-say "   perp-api status $(jq -c '{indexed, engine}' api-status.json 2>/dev/null); A's refused orders: $(jq -c '[.. | objects | select(has("refusal") or has("refused")) ] | .[0:3]' api-orders-a.json 2>/dev/null)"
+say "   perp-api status $(jq -c '{indexed, engine}' api-status.json 2>/dev/null); A's refused orders: $(jq -c '[.[] | select(.status == "refused") | {nonce, price, reason}]' api-orders-a.json 2>/dev/null)"
 
 # --- 4. the supply audit ---------------------------------------------------------------------------
 S=$(rpc rand_getSupply)
@@ -224,7 +226,7 @@ say "4. supply: invariant_holds $(jq .invariant_holds <<< "$S"), perps_rand_held
 say "   rand_getPerps: $(jq -c '{head_height, proved_height, upgraded_height, withdrawals_paused, marks, pending_withdrawals, pending_refunds}' <<< "$P")"
 [ "$(jq .invariant_holds <<< "$S")" = true ] || die "the supply invariant does not hold"
 TIERS=$(grep -Eo 'at tier [0-9]+' prove.log | awk '{print $3}' | sort -n | uniq -c | awk '{printf "%s%sx t%s", (NR>1?", ":""), $1, $2}')
-IMAGES=$(grep -Eo 'image [^)]*\.bin' prove.log | sed 's/.*\///' | sort | uniq -c | tr '\n' ' ')
+IMAGES=$(grep -Eo 'image [^)]*\.bin\)' prove.log | sed 's/.*\///' | sort | uniq -c | tr '\n' ' ')
 PSECS=$(grep -Eo 'bytes in [0-9.]+ s' prove.log | awk '{t+=$3; if($3>m)m=$3} END{printf "%.1f total, %.1f max", t, m}')
 say "summary: fork $FORK, V1 request $W1, upgrade $UP, V2 withdrawal $W2, proved $(perps | num .proved_height) in $WINDOWS windows; tiers $TIERS; images $IMAGES; prove s $PSECS"
 say "done in $(($(date +%s) - T0)) s; logs in $D"
