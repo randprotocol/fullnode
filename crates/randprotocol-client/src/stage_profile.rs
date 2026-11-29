@@ -143,7 +143,7 @@ fn union(mut iv: Vec<(Instant, Instant)>) -> Duration {
 fn class(name: &str) -> Option<&'static str> {
     Some(match name {
         "build merkle tree" | "first digest layer" => "merkle",
-        n if n.contains("lde") || n.contains("dft") || n.contains("idft") => "lde/dft",
+        n if n.contains("lde") || n.contains("dft") || n.starts_with("first_half") || n.starts_with("second_half") => "lde/dft",
         "compute quotient" | "compute quotient polynomial" | "Compute Selectors" => "quotient",
         "randomize polys" => "randomize polys",
         "FRI prover" | "commit phase" | "query phase" | "fold_matrix" => "fri",
@@ -167,30 +167,37 @@ impl Profile {
         let _ = writeln!(out, "--- {ENV}: {} spans over {:.1} s ---", recs.len(), secs(total));
 
         // Span paths to depth 3, in order of first start.
-        let mut paths: Vec<(String, Instant, usize, Duration, Vec<(Instant, Instant)>)> = Vec::new();
+        struct PathRow {
+            path: String,
+            first: Instant,
+            count: usize,
+            sum: Duration,
+            spans: Vec<(Instant, Instant)>,
+        }
+        let mut paths: Vec<PathRow> = Vec::new();
         for r in &recs {
             if r.path.len() > 3 {
                 continue;
             }
             let p = r.path.join(" > ");
-            match paths.iter_mut().find(|e| e.0 == p) {
+            match paths.iter_mut().find(|e| e.path == p) {
                 Some(e) => {
-                    e.1 = e.1.min(r.start);
-                    e.2 += 1;
-                    e.3 += r.end - r.start;
-                    e.4.push((r.start, r.end));
+                    e.first = e.first.min(r.start);
+                    e.count += 1;
+                    e.sum += r.end - r.start;
+                    e.spans.push((r.start, r.end));
                 }
-                None => paths.push((p, r.start, 1, r.end - r.start, vec![(r.start, r.end)])),
+                None => paths.push(PathRow { path: p, first: r.start, count: 1, sum: r.end - r.start, spans: vec![(r.start, r.end)] }),
             }
         }
-        paths.sort_by_key(|e| e.1);
+        paths.sort_by_key(|e| e.first);
         let _ = writeln!(out, "{:>8} {:>10} {:>10} {:>6}  span path (depth <= 3)", "count", "sum s", "wall s", "wall%");
-        for (p, _, n, sum, iv) in paths {
-            let w = union(iv);
+        for row in paths {
+            let w = union(row.spans);
             if pct(w) < 0.2 {
                 continue;
             }
-            let _ = writeln!(out, "{n:>8} {:>10.2} {:>10.2} {:>5.1}%  {p}", secs(sum), secs(w), pct(w));
+            let _ = writeln!(out, "{:>8} {:>10.2} {:>10.2} {:>5.1}%  {}", row.count, secs(row.sum), secs(w), pct(w), row.path);
         }
 
         // Stage classes, by any span on the path (outermost class wins for nested spans of the same
@@ -263,6 +270,7 @@ mod tests {
     fn plonky3s_stage_spans_have_a_class() {
         assert_eq!(class("build merkle tree"), Some("merkle"));
         assert_eq!(class("coset_lde_batch_with_transform"), Some("lde/dft"));
+        assert_eq!(class("second_half_general"), Some("lde/dft"), "Radix2DitParallel's own stages");
         assert_eq!(class("compute quotient"), Some("quotient"));
         assert_eq!(class("randomize polys"), Some("randomize polys"));
         assert_eq!(class("FRI prover"), Some("fri"));

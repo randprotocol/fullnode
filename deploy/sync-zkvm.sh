@@ -557,6 +557,12 @@ rep("    fn prove_on<SC>(&self, cfg: &SC, key_cfg: &SC, program: &Program, input
     "    fn prove_on<SC>(&self, cfg: &SC, key_cfg: &SC, program: &Program, inputs: &[u32], public: &[u32], tier: Option<Tier>, opts: ProveOptions) -> Result<(Proof, Execution), ProveError>\n")
 rep("        let traces = build_traces_salted_with(program, inputs, public, salt, &exec, tier, ProveOptions::default())?;\n",
     "        let traces = build_traces_salted_with(program, inputs, public, salt, &exec, tier, opts)?;\n")
+# A device failure while the backend builds its preprocessed (key) commitment panicked the process
+# (exit 101): only `prove_batch` was inside `catch_unwind`. It is a `ProveError::Backend` now, as
+# a failure inside `prove_batch` already was.
+rep("        let prover_data = ProverData::from_airs_and_degrees(key_cfg, &airs, &self.log_ext_degrees_for(shape, traces.mem_log_height));\n",
+    "        let prover_data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ProverData::from_airs_and_degrees(key_cfg, &airs, &self.log_ext_degrees_for(shape, traces.mem_log_height))))\n"
+    "            .map_err(|p| ProveError::Backend(panic_message(p)))?;\n")
 open(p, "w").write(s)
 PY
 grep -q 'pub fn prove_with_backend_options' "$DST/src/machine.rs" && grep -q 'build_traces_salted_with(program, inputs, public, salt, &exec, tier, opts)?;' "$DST/src/machine.rs" \

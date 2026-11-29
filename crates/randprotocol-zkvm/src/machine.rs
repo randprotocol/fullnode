@@ -2716,7 +2716,8 @@ impl Machine {
         // ZKVM-110: this path still builds its preprocessed data on every prove. `Machine`'s prover
         // cache holds the CPU `Config`'s `ProverData`; a backend's is a different type (its own
         // Merkle tree and, on CUDA, device handles), so caching it is that backend's own work.
-        let prover_data = ProverData::from_airs_and_degrees(key_cfg, &airs, &self.log_ext_degrees_for(shape, traces.mem_log_height));
+        let prover_data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ProverData::from_airs_and_degrees(key_cfg, &airs, &self.log_ext_degrees_for(shape, traces.mem_log_height))))
+            .map_err(|p| ProveError::Backend(panic_message(p)))?;
         // The engines panic (rather than return) on a device failure — `CudaHashEngine::ok`
         // and friends — so a backend fault must not take the caller's process down with it.
         // Constraint set 11 (ZKVM-111): the live quotient layout, as `prove_live` on the CPU.
