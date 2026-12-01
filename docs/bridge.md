@@ -1061,6 +1061,12 @@ M_rotate_pause = b"rand-bridge-pq-rotate-pause-1" ‖ chain_id u64 ‖ rotation_
   in hex), concatenated in the order the new set will have — index `i` of the new set is the PQ
   key of the operator of guardian `i` of the current ECDSA set.
 - `M_rotate_pq` is `46 + 1312 × count` bytes long; `M_rotate_pause` is `45 + 1312 = 1357` bytes.
+- **Scheme-tagged keys (issue #213, not active):** a new PQ set holding any key that is not
+  1 312 bytes is signed as `b"rand-bridge-pq-rotate-pq-3" ‖ chain_id ‖ rotation_nonce ‖ count u32
+  ‖ (len u32 ‖ key)*` (genesis-bound: `…-4`, the genesis hash after the tag), because tagged keys
+  of different lengths back to back could be split two ways. `M_rotate_pause` is unchanged for
+  any key: its key is the last field. See `docs/pq-schemes.md`, "Key lists in hashed and signed
+  bytes".
   The node rebuilds them in `bridge/gov.rs`'s `rotate_pq_message`/`rotate_pause_message` and
   verifies with the same `verify_pq_message` every other governance quorum goes through.
   **The signer is `rand-node bridge-gov` in this repository** (audit v6, BRG-14; this page used

@@ -13,7 +13,7 @@
 //! This file holds the config, the id, the register and its root, then the rules of the four
 //! actions (create, deposit, pay, rotate) and `still_applies`, the pool's selection-time re-check.
 
-use crate::crypto::{merkle_root, Hash, PublicKey, PUBLIC_KEY_LEN};
+use crate::crypto::{merkle_root, Hash, KeyLayout, PublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -117,16 +117,22 @@ pub fn check_signers(signers: &[PublicKey], threshold: u8) -> Result<(), String>
 
 /// `blake3("rand-multisig-id-1", chain_id ‖ salt ‖ threshold ‖ n ‖ keys)`. Order of the signers
 /// matters: a signature names its signer by position.
+///
+/// Every key 1 312 bytes (chain 22): the keys back to back, as always. Any other key (a
+/// scheme-tagged one, issue #213): each key as `u32 BE length ‖ bytes` under
+/// `rand-multisig-id-2` ([`KeyLayout`]), so two signer lists of the same total length cannot
+/// give one id, and no such id is ever a legacy one.
 pub fn account_id(chain_id: u64, salt: &[u8; 32], threshold: u8, signers: &[PublicKey]) -> [u8; 32] {
-    let mut b = Vec::with_capacity(42 + signers.len() * PUBLIC_KEY_LEN);
+    let layout = KeyLayout::of(signers);
+    let mut b = Vec::with_capacity(42 + signers.iter().map(|k| layout.len_of(k)).sum::<usize>());
     b.extend_from_slice(&chain_id.to_be_bytes());
     b.extend_from_slice(salt);
     b.push(threshold);
     b.push(signers.len() as u8);
     for k in signers {
-        b.extend_from_slice(k.as_bytes());
+        layout.put(&mut b, k);
     }
-    Hash::digest_domain(b"rand-multisig-id-1", &b).0
+    Hash::digest_domain(layout.domain(b"rand-multisig-id-1", b"rand-multisig-id-2"), &b).0
 }
 
 /// One live account.
@@ -147,16 +153,20 @@ impl Account {
 
     /// `id ‖ threshold ‖ n ‖ keys ‖ nonce ‖ rows ‖ (asset, amount)*` under `rand-multisig-leaf-1`,
     /// every field fixed-width. Hashes up to 10 × 1 312 bytes of keys, so the register caches it
-    /// per account ([`MultisigRegister::root`] reads the cache; audit v10, MSA-4).
+    /// per account ([`MultisigRegister::root`] reads the cache; audit v10, MSA-4). A signer set
+    /// holding any key that is not 1 312 bytes (issue #213) writes each key as `u32 BE length ‖
+    /// bytes` under `rand-multisig-leaf-2` instead ([`KeyLayout`]).
     pub fn leaf(&self, id: &[u8; 32]) -> Hash {
         #[cfg(test)]
         LEAF_HASHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut b = Vec::with_capacity(32 + 2 + self.signers.len() * PUBLIC_KEY_LEN + 12 + self.vault.len() * 12);
+        let layout = KeyLayout::of(&self.signers);
+        let keys: usize = self.signers.iter().map(|k| layout.len_of(k)).sum();
+        let mut b = Vec::with_capacity(32 + 2 + keys + 12 + self.vault.len() * 12);
         b.extend_from_slice(id);
         b.push(self.threshold);
         b.push(self.signers.len() as u8);
         for k in &self.signers {
-            b.extend_from_slice(k.as_bytes());
+            layout.put(&mut b, k);
         }
         b.extend_from_slice(&self.nonce.to_be_bytes());
         b.extend_from_slice(&(self.vault.len() as u32).to_be_bytes());
@@ -164,7 +174,7 @@ impl Account {
             b.extend_from_slice(&asset.to_be_bytes());
             b.extend_from_slice(&amount.to_be_bytes());
         }
-        Hash::digest_domain(b"rand-multisig-leaf-1", &b)
+        Hash::digest_domain(layout.domain(b"rand-multisig-leaf-1", b"rand-multisig-leaf-2"), &b)
     }
 
     pub(super) fn set_balance(&mut self, asset: u32, amount: u64) {
@@ -379,7 +389,7 @@ pub enum MultisigError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::Keypair;
+    use crate::crypto::{Keypair, PUBLIC_KEY_LEN};
     use crate::notes::{Envelope, ShieldedAddress};
     use crate::types::actions::{multisig_pay_message, multisig_rotate_message};
 
@@ -437,6 +447,50 @@ mod tests {
         // Known-answer vector. A consensus encoding: the CLI's `multisig id` and every node must
         // reproduce these bytes exactly.
         assert_eq!(hex::encode(account_id(20, &[7; 32], 2, &[key(1), key(2), key(3)])), "fedc03921236f89e18ffe73a692892e18fb1d7198db3d19e2d9ce31828f4da7c");
+    }
+
+    /// Issue #213: two signer lists of the same count whose keys are the same bytes back to back,
+    /// split differently, are two ids and two leaves — the old back-to-back layout gave one. A
+    /// legacy set keeps its `-1` preimage byte for byte (the vectors above pin the bytes).
+    #[test]
+    fn a_signer_list_split_differently_is_another_id_and_leaf() {
+        let (a, b) = crate::crypto::split_collision_pair();
+        assert_ne!(account_id(22, &[7; 32], 1, &a), account_id(22, &[7; 32], 1, &b));
+        let acct = |signers: Vec<PublicKey>| Account { signers, threshold: 1, nonce: 0, vault: BTreeMap::new() };
+        assert_ne!(acct(a.clone()).leaf(&[1; 32]), acct(b.clone()).leaf(&[1; 32]));
+        // What the old layout hashed for both lists: one preimage.
+        let old = |l: &[PublicKey]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&22u64.to_be_bytes());
+            v.extend_from_slice(&[7; 32]);
+            v.extend_from_slice(&[1, l.len() as u8]);
+            l.iter().for_each(|k| v.extend_from_slice(k.as_bytes()));
+            Hash::digest_domain(b"rand-multisig-id-1", &v).0
+        };
+        assert_eq!(old(&a), old(&b), "the ambiguity this fixes");
+        // A legacy set: the `-1` preimage exactly.
+        let legacy = [key(1), key(2), key(3)];
+        assert_eq!(account_id(22, &[7; 32], 2, &legacy), {
+            let mut v = Vec::new();
+            v.extend_from_slice(&22u64.to_be_bytes());
+            v.extend_from_slice(&[7; 32]);
+            v.extend_from_slice(&[2, 3]);
+            legacy.iter().for_each(|k| v.extend_from_slice(k.as_bytes()));
+            Hash::digest_domain(b"rand-multisig-id-1", &v).0
+        });
+        // A tagged set: `-2`, every key behind its u32 length.
+        let tagged = [key(1), crate::crypto::Keypair::from_seed_with(crate::crypto::SigScheme::MlDsa65, [2; 32]).unwrap().public_key().clone()];
+        assert_eq!(account_id(22, &[7; 32], 2, &tagged), {
+            let mut v = Vec::new();
+            v.extend_from_slice(&22u64.to_be_bytes());
+            v.extend_from_slice(&[7; 32]);
+            v.extend_from_slice(&[2, 2]);
+            for k in &tagged {
+                v.extend_from_slice(&(k.as_bytes().len() as u32).to_be_bytes());
+                v.extend_from_slice(k.as_bytes());
+            }
+            Hash::digest_domain(b"rand-multisig-id-2", &v).0
+        });
     }
 
     #[test]

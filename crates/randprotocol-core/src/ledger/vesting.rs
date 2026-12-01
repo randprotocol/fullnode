@@ -15,7 +15,7 @@
 
 use super::{staking, Ledger, TxError};
 use crate::confidential::ConfidentialExecutor;
-use crate::crypto::{merkle_root, Address, Hash, PublicKey, Signature, PUBLIC_KEY_LEN};
+use crate::crypto::{merkle_root, Address, Hash, KeyLayout, PublicKey, Signature};
 use crate::gas;
 use crate::notes::{Envelope, ShieldedAddress, Word8, KEM_EK_BYTES};
 use crate::types::actions::{
@@ -302,17 +302,23 @@ impl Entry {
     }
 
     fn leaf(&self) -> Hash {
-        let mut b = Vec::with_capacity(32 + 1 + (1 + self.revokers.len()) * PUBLIC_KEY_LEN + 32 + KEM_EK_BYTES + 8 * 12);
+        // Issue #213: the beneficiary and revokers are written back to back, then more fields.
+        // Every key 1 312 bytes (chain 22): exactly as before, under `rand-vesting-leaf-2`. Any
+        // other key: each key as `u32 BE length ‖ bytes` under `rand-vesting-leaf-3`
+        // ([`crate::crypto::KeyLayout`]), so a key's bytes cannot be read as the next field's.
+        let layout = KeyLayout::of(std::iter::once(&self.beneficiary).chain(&self.revokers));
+        let keys: usize = std::iter::once(&self.beneficiary).chain(&self.revokers).map(|k| layout.len_of(k)).sum();
+        let mut b = Vec::with_capacity(32 + 1 + keys + 32 + KEM_EK_BYTES + 8 * 12);
         b.extend_from_slice(&self.id);
         b.push(self.class.byte());
-        b.extend_from_slice(self.beneficiary.as_bytes());
+        layout.put(&mut b, &self.beneficiary);
         // Audit v6, STAKE-3: who may revoke and where a revoke pays are the entry's terms, so
         // they are in its leaf — the count, the threshold, each key in list order (a revoke
         // names its signers by position), then the treasury behind a presence byte.
         b.push(self.revokers.len() as u8);
         b.push(self.threshold);
         for r in &self.revokers {
-            b.extend_from_slice(r.as_bytes());
+            layout.put(&mut b, r);
         }
         match &self.treasury {
             Some(t) => {
@@ -349,7 +355,7 @@ impl Entry {
         b.extend_from_slice(&self.revoke_nonce.to_be_bytes());
         // `-2` since audit v6 (STAKE-3, STAKE-4): the leaf's layout moved, and no chain ever
         // committed to a `-1` leaf (no genesis has carried a `vesting` section).
-        Hash::digest_domain(b"rand-vesting-leaf-2", &b)
+        Hash::digest_domain(layout.domain(b"rand-vesting-leaf-2", b"rand-vesting-leaf-3"), &b)
     }
 }
 
@@ -1045,6 +1051,23 @@ mod tests {
             m(&mut x);
             assert_ne!(x.root(), base, "mutation {i} must move the root");
         }
+        // Known-answer vector: the legacy (all 1 312-byte keys) leaf layout, `rand-vesting-leaf-2`,
+        // byte for byte what it was before the key layout (issue #213) existed.
+        assert_eq!(base.to_hex(), "ccbccf993dc7e29acf99d62db221ec86e9aef2930b03c00257fe2f9b41211968");
+    }
+
+    /// Issue #213: revoker lists with the same bytes back to back, split differently, are two
+    /// leaves (each key behind its `u32` length under `rand-vesting-leaf-3`).
+    #[test]
+    fn revoker_lists_split_differently_are_two_leaves() {
+        let (a, b) = crate::crypto::split_collision_pair();
+        let leaf = |revokers: Vec<PublicKey>| {
+            let mut e = entry(10, 0, 0, 5);
+            e.revokers = revokers;
+            e.leaf()
+        };
+        assert_ne!(leaf(a.clone()), leaf(b));
+        assert_ne!(leaf(a), leaf(vec![key(2)]));
     }
 
     #[test]

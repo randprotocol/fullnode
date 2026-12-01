@@ -295,12 +295,57 @@ varied by up to 2× between runs on a loaded machine.
   transaction's binding. The binding keeps every key and signature of the action in its encoded,
   tagged form. Test: `verify_cache::tests::a_keys_scheme_is_in_the_auth_key`.
 
-### Still open before any activation
+## Key lists in hashed and signed bytes
 
-The fixed-layout preimages noted under issue #213 are still open. They concatenate keys without
-lengths: `bridge::gov` rotation messages, `multisig::account_id`, and the vesting and multisig
-state bytes. They stay unambiguous only while every key is 1 312 bytes. With mixed tagged lengths,
-two multisets of key lengths can have the same count and total. For example, two ML-DSA-65 keys
-(2 × 1 953) and one ML-DSA-87 key plus one ML-DSA-44 key (2 593 + 1 313) both make 3 906 bytes. These
-preimages should be length-prefixed from the activation height before either height is
-scheduled.
+Several preimages were laid out by hand when every key was 1 312 bytes. They write public keys
+back to back with no length, some followed by more variable data. With keys of several lengths,
+two different lists could give the same bytes. `crypto::split_collision_pair` (tests) builds two
+lists of the same count and the same 2 625 bytes: a Dilithium2 key whose first byte is `0x02`
+followed by an ML-DSA-44 key, and the same bytes split as a 1 313-byte "ML-DSA-44 key" and a
+1 312-byte "legacy key". Under the old layout both lists gave one multisig id. A collision like
+this would let the same guardian signatures authorise a different key set, or make two signer
+sets share one account.
+
+`crypto::KeyLayout` fixes every such site the same way:
+
+- **Every key in the list is exactly 1 312 bytes:** the keys are written raw, back to back,
+  under the old domain tag. The bytes are the same as before, so every chain-22 id, leaf, state
+  root, genesis hash and signed message is unchanged. Fixed-width keys can be split only one way.
+- **Any other key in the list** (a tagged key, or bytes of no scheme): every key of the list is
+  written `u32 BE length ‖ bytes`, and the site switches to a **new domain tag of the same length
+  that differs from the old one in its last byte**. A length-prefixed list can be parsed only one
+  way. Because the tag differs at a fixed position before any key, a length-prefixed preimage
+  never equals a legacy one. That holds even against a crafted 1 312-byte "key" that spells out
+  a length-prefixed list, since the leading tag still differs. A single marker byte inside the
+  layout would not give this, because a legacy key's bytes are arbitrary.
+
+| site | legacy tag (unchanged) | tag with a non-legacy key |
+|---|---|---|
+| `multisig::account_id` | `rand-multisig-id-1` | `rand-multisig-id-2` |
+| multisig register leaf (`Account::leaf`) | `rand-multisig-leaf-1` | `rand-multisig-leaf-2` |
+| vesting register leaf (beneficiary, revokers) | `rand-vesting-leaf-2` | `rand-vesting-leaf-3` |
+| genesis commit (vesting and multisig sections) | `rand-genesis-2` | `rand-genesis-3` |
+| `bridge::gov` `M_rotate_pq` | `rand-bridge-pq-rotate-pq-1` / `-2` (genesis-bound) | `rand-bridge-pq-rotate-pq-3` / `-4` |
+
+The genesis switch is one decision for the file: a non-legacy key anywhere in the vesting or
+multisig sections length-prefixes every key of both sections and hashes the commit under
+`rand-genesis-3`.
+
+These sites need no change, because the key is the last and only variable field, so the
+message's length fixes it: `M_rotate_pause`, and the perps account leaf (`rand-perp-account-1`,
+trading key last). Every other key list is serialized with bincode, which writes a `u64` length
+before each key. That covers the bridge state root, the token registry, `multisig_rotate_message`,
+the genesis validators and bridge sections, and every transaction id.
+
+Only lists holding a non-legacy key are encoded differently. The scheme policy refuses such lists
+until `PQ_AGILITY_HEIGHT`, which is unset, so no chain-22 byte moves. Tests:
+`crypto::tests::key_layout_is_legacy_exactly_for_1312_byte_keys`,
+`multisig::tests::a_signer_list_split_differently_is_another_id_and_leaf`,
+`vesting::tests::revoker_lists_split_differently_are_two_leaves`,
+`genesis::tests::genesis_key_lists_split_differently_are_two_chains`,
+`bridge::gov::tests::a_tagged_pq_set_is_length_prefixed_under_its_own_tag`. The legacy bytes are
+pinned by the multisig id and root vectors, a vesting root vector, the bridge vectors and
+`tests/fixtures/pq-cosignatures.json`.
+
+The bridge repository's guardian daemons build `M_rotate_pq` too. They must adopt the `-3`/`-4`
+form before a tagged guardian set is rotated in.

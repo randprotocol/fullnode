@@ -29,10 +29,13 @@ validated under `PqPolicy::unscheduled()` (no hash exists yet). Tests use
   rotations, possession, PQ rule 3, `genesis::check_bridge`) now accept any scheme's encoding.
   The policy, which runs first in `validate_inner` and at the head of `Mempool::precheck`, is
   what keeps tagged keys out before activation.
-- Variable-length tagged keys make several **fixed-layout preimages** ambiguous in principle:
-  `bridge::gov` rotate messages, `multisig::account_id` and vesting/multisig state bytes
-  concatenate keys without lengths. This is harmless while every key is 1 312 bytes. Fix it
-  before any activation (length-prefix tagged keys from the height).
+- **Fixed-layout preimages with key lists** (`multisig::account_id`, the multisig and vesting
+  leaves, the genesis commit's vesting/multisig sections, `bridge::gov` `M_rotate_pq`) go through
+  `crypto::KeyLayout`: all keys 1 312 bytes → raw, back to back, old tag (chain 22 byte for byte);
+  any other key → every key `u32 len ‖ bytes` under a same-length tag differing in its last byte
+  (`…id-2`, `…leaf-2`, `rand-vesting-leaf-3`, `rand-genesis-3`, `…rotate-pq-3/-4`). A new site
+  that writes keys by hand must use it. `M_rotate_pause` and the perps account leaf need nothing
+  (key last). Table in `docs/pq-schemes.md`, "Key lists in hashed and signed bytes".
 - `SlashEquivocation`'s cap is `staking::max_evidence_bytes(pq_active)`: 1 MiB, or 2 MiB from
   the height.
 - **Admission height and peer scoring.** Block apply judges the policy at the block's height
@@ -74,9 +77,6 @@ its `KeysInState`. A key already **active** in its role is never refused. `docs/
   builds its key with `NodeConfig::keypair()`; never `Keypair::from_seed(cfg.seed)`. The wallet's
   `load_authority_key` follows the file. The msauth signer refuses a non-Dilithium2 file.
 - `rand-node bench sig` measures sign/verify and QC sizes per scheme.
-- Still open from #213: the length-ambiguous preimages (`bridge::gov` rotations,
-  `multisig::account_id`, vesting and multisig state bytes) must be length-prefixed before either
-  height is scheduled.
 
 ### v0.8.9: the hardening fork, chain 22 block 900 000 (monorepo #93, #94, #98, #100; 2026-11-29, branch `fix/atk-consensus-hardening`, PR #206; not tagged, signed or rolled as of this writing)
 

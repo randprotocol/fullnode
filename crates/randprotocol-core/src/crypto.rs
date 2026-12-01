@@ -631,6 +631,106 @@ impl fmt::Debug for Keypair {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Keys in fixed-layout preimages
+// ---------------------------------------------------------------------------
+
+/// How a list of public keys is written into a **fixed-layout preimage** — a hand-built byte
+/// string that is hashed or signed (`multisig::account_id`, the multisig and vesting leaves, the
+/// genesis commit's vesting and multisig sections, `bridge::gov`'s `M_rotate_pq`).
+///
+/// Those layouts were written when every key was 1 312 bytes, so they concatenate keys with no
+/// length, sometimes followed by more variable data. With scheme-tagged keys of other lengths
+/// (issue #213) two different key lists could give the same bytes: three keys of 1 953 + 1 953
+/// bytes split differently from 2 593 + 1 313, or a key's last bytes read as the next field.
+///
+/// - [`KeyLayout::Legacy`] — every key exactly [`PUBLIC_KEY_LEN`] bytes: keys written raw, back to
+///   back, exactly as before, so every chain-22 id, leaf, root, genesis hash and signed message is
+///   byte for byte what it was. Fixed-width fields cannot be split two ways.
+/// - [`KeyLayout::LengthPrefixed`] — any other key in the list (a tagged key, or bytes of no
+///   scheme): each key written as `u32 BE length ‖ bytes`, which is unambiguous for any lengths.
+///   Every site that uses this layout **also switches its domain tag** to one that is new, of the
+///   same length as the legacy tag and different from it in its last byte (`…-1` → `…-2`, …). The
+///   two layouts therefore never meet: a legacy preimage and a length-prefixed one differ at a
+///   fixed position before any key, whatever keys either holds — including a crafted
+///   1 312-byte "key" that spells out a length-prefixed list.
+///
+/// Changing these bytes is consensus-visible only for lists holding a non-legacy key, which the
+/// scheme policy refuses until `pq_policy::PQ_AGILITY_HEIGHT` (unset). `docs/pq-schemes.md`,
+/// "Key lists in hashed and signed bytes".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyLayout {
+    Legacy,
+    LengthPrefixed,
+}
+
+impl KeyLayout {
+    /// The layout for `keys`: [`KeyLayout::Legacy`] exactly when every key is [`PUBLIC_KEY_LEN`]
+    /// bytes (an empty list included).
+    pub fn of<'a>(keys: impl IntoIterator<Item = &'a PublicKey>) -> KeyLayout {
+        if keys.into_iter().all(|k| k.as_bytes().len() == PUBLIC_KEY_LEN) {
+            KeyLayout::Legacy
+        } else {
+            KeyLayout::LengthPrefixed
+        }
+    }
+
+    /// Append `key` in this layout: its raw bytes, or `u32 BE length ‖ bytes`.
+    pub fn put(self, buf: &mut Vec<u8>, key: &PublicKey) {
+        match self {
+            KeyLayout::Legacy => {}
+            KeyLayout::LengthPrefixed => buf.extend_from_slice(&(key.as_bytes().len() as u32).to_be_bytes()),
+        }
+        buf.extend_from_slice(key.as_bytes());
+    }
+
+    /// `legacy` or `prefixed`: the domain tag the site uses under this layout. The two must be of
+    /// equal length and differ (checked in debug builds), so neither is a prefix of the other.
+    pub fn domain(self, legacy: &'static [u8], prefixed: &'static [u8]) -> &'static [u8] {
+        debug_assert!(legacy.len() == prefixed.len() && legacy != prefixed, "same-length, distinct domain tags");
+        match self {
+            KeyLayout::Legacy => legacy,
+            KeyLayout::LengthPrefixed => prefixed,
+        }
+    }
+
+    /// The bytes a key takes in this layout (capacity hints).
+    pub fn len_of(self, key: &PublicKey) -> usize {
+        match self {
+            KeyLayout::Legacy => key.as_bytes().len(),
+            KeyLayout::LengthPrefixed => 4 + key.as_bytes().len(),
+        }
+    }
+}
+
+/// Two different lists of well-formed keys whose bytes, back to back, are the same (tests):
+/// `[D, T]` — a legacy Dilithium2 key `D` whose first byte happens to be ML-DSA-44's tag, then an
+/// ML-DSA-44 key `T` — and `[D ‖ T[0], T[1..]]`, an "ML-DSA-44 key" of 1 313 bytes and a "legacy
+/// key" of 1 312. Same count, same total length (2 625), different split: exactly what the old
+/// back-to-back layout could not tell apart.
+#[cfg(test)]
+pub(crate) fn split_collision_pair() -> (Vec<PublicKey>, Vec<PublicKey>) {
+    let d = (0u32..)
+        .map(|i| {
+            let mut seed = [0x5Cu8; SEED_LEN];
+            seed[..4].copy_from_slice(&i.to_be_bytes());
+            Keypair::from_seed(seed).unwrap().public_key().clone()
+        })
+        .find(|k| k.as_bytes()[0] == SigScheme::MlDsa44.id())
+        .expect("one in 256 Dilithium2 keys starts with 0x02");
+    let t = Keypair::from_seed_with(SigScheme::MlDsa44, [0x5D; SEED_LEN]).unwrap().public_key().clone();
+    let mut first = d.as_bytes().to_vec();
+    first.push(t.as_bytes()[0]);
+    let a = vec![d, t.clone()];
+    let b = vec![PublicKey::from_bytes(&first).unwrap(), PublicKey::from_bytes(&t.as_bytes()[1..]).unwrap()];
+    assert_eq!(b[0].scheme(), Some(SigScheme::MlDsa44));
+    assert_eq!(b[1].scheme(), Some(SigScheme::Dilithium2));
+    let cat = |l: &[PublicKey]| l.iter().flat_map(|k| k.as_bytes().to_vec()).collect::<Vec<u8>>();
+    assert_eq!(cat(&a), cat(&b), "the same bytes back to back");
+    assert_ne!(a, b);
+    (a, b)
+}
+
 /// Serialize Vec<u8> as bytes for bincode and as hex for JSON.
 /// `#[serde(with = "crate::crypto::wire_bytes")]` for the large byte-vector fields of the
 /// transaction types (proofs, envelope parts, attestations) — what the `serde_bytes` crate does,
@@ -971,6 +1071,36 @@ mod tests {
         assert!(!junk.verify(b"m", &kp.sign(b"m")));
         assert!(Signature::from_bytes(&[0x02; 3310]).is_err(), "ML-DSA-65's length under ML-DSA-44's tag");
         assert!(Signature::from_bytes(&[0x01; 2421]).is_err(), "the legacy id is never written as a tag");
+    }
+
+    /// [`KeyLayout`]: an all-legacy list (empty included) is written raw under the legacy tag; any
+    /// other key switches every key to `u32 length ‖ bytes` and the tag to its twin; the two lists
+    /// of [`split_collision_pair`] — one byte string back to back — are told apart.
+    #[test]
+    fn key_layout_is_legacy_exactly_for_1312_byte_keys() {
+        let d = Keypair::from_seed([1; 32]).unwrap().public_key().clone();
+        let t = Keypair::from_seed_with(SigScheme::MlDsa65, [1; 32]).unwrap().public_key().clone();
+        assert_eq!(KeyLayout::of(&[] as &[PublicKey]), KeyLayout::Legacy);
+        assert_eq!(KeyLayout::of(&[d.clone(), d.clone()]), KeyLayout::Legacy);
+        assert_eq!(KeyLayout::of(&[d.clone(), t.clone()]), KeyLayout::LengthPrefixed);
+        let mut legacy = Vec::new();
+        KeyLayout::Legacy.put(&mut legacy, &d);
+        assert_eq!(legacy, d.as_bytes(), "raw, as before");
+        let mut lp = Vec::new();
+        KeyLayout::LengthPrefixed.put(&mut lp, &t);
+        assert_eq!(&lp[..4], &1953u32.to_be_bytes());
+        assert_eq!(&lp[4..], t.as_bytes());
+        assert_eq!((KeyLayout::Legacy.len_of(&t), KeyLayout::LengthPrefixed.len_of(&t)), (1953, 1957));
+        assert_eq!(KeyLayout::Legacy.domain(b"x-1", b"x-2"), b"x-1");
+        assert_eq!(KeyLayout::LengthPrefixed.domain(b"x-1", b"x-2"), b"x-2");
+        let (a, b) = split_collision_pair();
+        assert_eq!((KeyLayout::of(&a), KeyLayout::of(&b)), (KeyLayout::LengthPrefixed, KeyLayout::LengthPrefixed));
+        let put = |l: &[PublicKey]| {
+            let mut v = Vec::new();
+            l.iter().for_each(|k| KeyLayout::of(l).put(&mut v, k));
+            v
+        };
+        assert_ne!(put(&a), put(&b));
     }
 
     #[test]

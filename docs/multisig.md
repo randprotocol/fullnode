@@ -82,7 +82,10 @@ id = blake3("rand-multisig-id-1", chain_id (u64 BE) ‖ salt ‖ threshold (u8) 
 ```
 
 The chain id is in it, so one creation file cannot name the same account on two chains; the signers'
-order is in it, so a reordered set is another account. `rand-node genesis … --multisig multisig.json`
+order is in it, so a reordered set is another account. A signer set holding any key that is not
+1 312 bytes (a scheme-tagged key, issue #213, refused until `PQ_AGILITY_HEIGHT`) is hashed under
+`rand-multisig-id-2` with each key as `len (u32 BE) ‖ pk_i`, and its register leaf under
+`rand-multisig-leaf-2` the same way (`docs/pq-schemes.md`, "Key lists in hashed and signed bytes"). `rand-node genesis … --multisig multisig.json`
 prints, after the genesis hash:
 
 ```

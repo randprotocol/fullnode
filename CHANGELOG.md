@@ -44,6 +44,14 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
   that loads a key file — the node itself, rotations, `bridge-gov`, multisig, and the wallet's
   authority and trading keys — signs with its scheme. `rand-node bench sig` measures sign/verify
   time and QC size per scheme. With both heights unset nothing on chain 22 changes.
+- **Unambiguous key lists in hashed and signed bytes** (issue #213 follow-up;
+  [`docs/pq-schemes.md`](docs/pq-schemes.md#key-lists-in-hashed-and-signed-bytes)). The multisig
+  id and leaf, the vesting leaf, the genesis commit's vesting and multisig sections and the
+  bridge's `M_rotate_pq` wrote keys back to back, which two lists of tagged keys could share.
+  A list holding any key that is not 1 312 bytes is now written `u32 length ‖ key` per key under
+  a new domain tag (`rand-multisig-id-2`, `rand-multisig-leaf-2`, `rand-vesting-leaf-3`,
+  `rand-genesis-3`, `rand-bridge-pq-rotate-pq-3`/`-4`). All-legacy lists are unchanged byte for
+  byte.
 
 ## v0.8.9 — 2026-11-29 (chain 22, **fork at block 900 000**: the hardening fork; same genesis, rolled host by host before the height)
 

@@ -1578,6 +1578,19 @@ impl Genesis {
         // The genesis block is unsigned and has a self-referential placeholder justify; its hash
         // commits to chain id, validators, the chain switches, the bundle guest and every note.
         let proposer = validators.iter().next().expect("non-empty").public_key.clone();
+        // Issue #213: the vesting and multisig sections below write public keys back to back, a
+        // layout that is unambiguous only while every key is 1 312 bytes. When any of their keys
+        // is not (a scheme-tagged key, allowed at genesis only under a policy active at block 0),
+        // every key of both sections is written `u32 BE length ‖ bytes` and the whole commit is
+        // hashed under `rand-genesis-3` instead of `rand-genesis-2` ([`crate::crypto::KeyLayout`]).
+        // Every legacy file hashes exactly as before.
+        let key_layout = crate::crypto::KeyLayout::of(
+            self.vesting
+                .iter()
+                .flat_map(|v| v.entries.iter())
+                .flat_map(|e| std::iter::once(&e.beneficiary).chain(&e.revokers))
+                .chain(self.multisig.iter().flat_map(|m| m.accounts.iter()).flat_map(|a| a.signers.iter())),
+        );
         let mut commit = Vec::new();
         commit.extend_from_slice(&self.chain_id.to_be_bytes());
         commit.extend_from_slice(&bincode::serialize(&validators).expect("serializes"));
@@ -1762,7 +1775,7 @@ impl Genesis {
                 commit.extend_from_slice(&e.id);
                 commit.extend_from_slice(e.class.as_str().as_bytes());
                 commit.push(0);
-                commit.extend_from_slice(e.beneficiary.as_bytes());
+                key_layout.put(&mut commit, &e.beneficiary);
                 // Audit v6, STAKE-3: the revokers' count (0 = irrevocable, and then nothing
                 // more), the threshold, each key in file order — a revoke names its signers by
                 // position, so the order is a term — and the treasury's two fields. `validate`
@@ -1772,7 +1785,7 @@ impl Genesis {
                 if !e.revokers.is_empty() {
                     commit.push(e.threshold.unwrap_or(0));
                     for r in &e.revokers {
-                        commit.extend_from_slice(r.as_bytes());
+                        key_layout.put(&mut commit, r);
                     }
                     if let Some(t) = e.treasury_address() {
                         commit.extend_from_slice(&word8_to_bytes(&t.pk));
@@ -1920,7 +1933,7 @@ impl Genesis {
                 commit.extend_from_slice(&a.salt);
                 commit.push(a.threshold);
                 commit.push(a.signers.len() as u8);
-                for k in &a.signers { commit.extend_from_slice(k.as_bytes()); }
+                for k in &a.signers { key_layout.put(&mut commit, k); }
                 commit.extend_from_slice(&a.balance.to_be_bytes());
             }
             // `max_accounts` (audit v10, MSA-4): tagged and present-only, after the accounts, so
@@ -1970,7 +1983,7 @@ impl Genesis {
         }
         #[cfg(test)]
         tests::LAST_GENESIS_COMMIT.with(|c| *c.borrow_mut() = commit.clone());
-        let genesis_binding = Hash::digest_domain(b"rand-genesis-2", &commit);
+        let genesis_binding = Hash::digest_domain(key_layout.domain(b"rand-genesis-2", b"rand-genesis-3"), &commit);
         let header = BlockHeader {
             height: 0,
             view: 0,
@@ -6468,6 +6481,46 @@ mod tests {
             Err(GenesisError::SchemeNotAllowed(PqPolicyError::NotAllowed { role: KeyRole::PauseKey, .. }))
         ));
         assert!(bridged.validate_with_policy(&active).is_ok(), "{:?}", bridged.validate_with_policy(&active));
+    }
+
+    /// Issue #213, the key layout of the genesis commit: a multisig section (or vesting) holding a
+    /// key that is not 1 312 bytes writes every such key behind a `u32` length and is hashed under
+    /// `rand-genesis-3`, so two signer lists with the same bytes back to back are two chains; a
+    /// legacy file is still `rand-genesis-2` over the same bytes as before.
+    #[test]
+    fn genesis_key_lists_split_differently_are_two_chains() {
+        use crate::pq_policy::PqPolicy;
+        let active = PqPolicy::with_activation(Some(0));
+        let (a, b) = crate::crypto::split_collision_pair();
+        let with = |signers: Vec<PublicKey>| {
+            let mut g = genesis(3);
+            g.multisig = Some(crate::ledger::multisig::MultisigConfig {
+                create_fee: 0,
+                accounts: vec![crate::ledger::multisig::MultisigAccountConfig { salt: [9; 32], signers, threshold: 1, balance: 0 }],
+                max_accounts: None,
+            });
+            g
+        };
+        let ga = with(a.clone()).build_with_policy(&StubExecutor, active).unwrap();
+        let ca = last_genesis_commit();
+        let gb = with(b.clone()).build_with_policy(&StubExecutor, active).unwrap();
+        let cb = last_genesis_commit();
+        assert_ne!(ga.hash(), gb.hash());
+        assert_ne!(ca, cb);
+        assert_eq!(ga.block.header.parent, Hash::digest_domain(b"rand-genesis-3", &ca));
+        let mut lp = Vec::new();
+        for k in &a {
+            lp.extend_from_slice(&(k.as_bytes().len() as u32).to_be_bytes());
+            lp.extend_from_slice(k.as_bytes());
+        }
+        assert!(ca.windows(lp.len()).any(|w| w == lp.as_slice()), "every signer behind its length");
+        // A legacy signer list: `rand-genesis-2`, the keys back to back.
+        let legacy: Vec<PublicKey> = (0..6u8).map(|i| Keypair::from_seed([0x40 + i; 32]).unwrap().public_key().clone()).collect();
+        let gl = build(&with(legacy.clone()));
+        let cl = last_genesis_commit();
+        assert_eq!(gl.block.header.parent, Hash::digest_domain(b"rand-genesis-2", &cl));
+        let raw: Vec<u8> = legacy.iter().flat_map(|k| k.as_bytes().to_vec()).collect();
+        assert!(cl.windows(raw.len()).any(|w| w == raw.as_slice()), "legacy keys back to back, as before");
     }
 
     /// Level 3 (issue #214) at genesis: under a policy at level 3 from block 0 a legacy validator
