@@ -388,16 +388,16 @@ mod tests {
         let mut b = PeerBindings::new(genesis(), HashSet::new());
 
         let foreign = PeerBinding::sign(&v, &Hash::digest(b"chain 17"), &peer, NOW);
-        assert_eq!(b.offer(&foreign, &knows, &PqPolicy::current(), 1, NOW), BindingVerdict::report(Acceptance::Reject), "another chain's binding");
+        assert_eq!(b.offer(&foreign, &knows, &PqPolicy::unscheduled(), 1, NOW), BindingVerdict::report(Acceptance::Reject), "another chain's binding");
         let mut swapped = PeerBinding::sign(&v, &genesis(), &peer, NOW);
         swapped.peer_id = PeerId::random().to_bytes();
-        assert_eq!(b.offer(&swapped, &knows, &PqPolicy::current(), 1, NOW), BindingVerdict::report(Acceptance::Reject), "another identity under the signature");
+        assert_eq!(b.offer(&swapped, &knows, &PqPolicy::unscheduled(), 1, NOW), BindingVerdict::report(Acceptance::Reject), "another identity under the signature");
         let unknown = PeerBinding::sign(&stranger, &genesis(), &peer, NOW);
-        assert_eq!(b.offer(&unknown, &knows, &PqPolicy::current(), 1, NOW), BindingVerdict::report(Acceptance::Ignore), "a key in no known set");
+        assert_eq!(b.offer(&unknown, &knows, &PqPolicy::unscheduled(), 1, NOW), BindingVerdict::report(Acceptance::Ignore), "a key in no known set");
         assert!(b.is_empty() && !b.is_validator_peer(&peer), "nothing recorded");
 
         let good = PeerBinding::sign(&v, &genesis(), &peer, NOW);
-        assert_eq!(b.offer(&good, &knows, &PqPolicy::current(), 1, NOW), accept_new(peer));
+        assert_eq!(b.offer(&good, &knows, &PqPolicy::unscheduled(), 1, NOW), accept_new(peer));
         assert_eq!(b.get(&v.address()), Some(Bound { peer, issued_ms: NOW }));
         assert!(b.is_validator_peer(&peer));
         assert_eq!(b.bound_peers(), vec![peer]);
@@ -416,7 +416,7 @@ mod tests {
         let mut b = PeerBindings::new(genesis(), HashSet::new());
         let t = Instant::now();
         let peer = PeerId::random();
-        let mut arm = |b: &mut PeerBindings, m: &PeerBinding| on_binding_gossip(b, &mut bucket, &limiter, &knows, &PqPolicy::current(), 1, m, t, NOW);
+        let mut arm = |b: &mut PeerBindings, m: &PeerBinding| on_binding_gossip(b, &mut bucket, &limiter, &knows, &PqPolicy::unscheduled(), 1, m, t, NOW);
 
         let good = PeerBinding::sign(&v, &genesis(), &peer, NOW);
         let mut malformed = good.clone();
@@ -441,14 +441,14 @@ mod tests {
         }
         // The newer announcement of the same identity moved `issued_ms` and asked for nothing.
         assert_eq!(b.get(&v.address()), Some(Bound { peer, issued_ms: NOW + 5 }));
-        assert_eq!(b.offer(&PeerBinding::sign(&v, &genesis(), &peer, NOW + 9), &knows, &PqPolicy::current(), 1, NOW).change, None);
+        assert_eq!(b.offer(&PeerBinding::sign(&v, &genesis(), &peer, NOW + 9), &knows, &PqPolicy::unscheduled(), 1, NOW).change, None);
 
         // Over the forwarder's budget: ignored, and the record does not move.
         let mut spent = TokenBucket::default();
         let tight = PeerLimiter::new(1, 0.0);
         assert!(tight.allow(&mut spent, t));
         let newer = PeerBinding::sign(&v, &genesis(), &PeerId::random(), NOW + 20);
-        assert_eq!(on_binding_gossip(&mut b, &mut spent, &tight, &knows, &PqPolicy::current(), 1, &newer, t, NOW), BindingVerdict::report(Acceptance::Ignore));
+        assert_eq!(on_binding_gossip(&mut b, &mut spent, &tight, &knows, &PqPolicy::unscheduled(), 1, &newer, t, NOW), BindingVerdict::report(Acceptance::Ignore));
         assert_eq!(b.get(&v.address()).unwrap().peer, peer);
     }
 
@@ -461,18 +461,18 @@ mod tests {
         let (p1, p2, pinned) = (PeerId::random(), PeerId::random(), PeerId::random());
         let mut b = PeerBindings::new(genesis(), [pinned].into_iter().collect());
 
-        assert_eq!(b.offer(&PeerBinding::sign(&v, &genesis(), &p1, NOW), &knows, &PqPolicy::current(), 1, NOW), accept_new(p1));
-        let moved = b.offer(&PeerBinding::sign(&v, &genesis(), &p2, NOW + 1), &knows, &PqPolicy::current(), 1, NOW);
+        assert_eq!(b.offer(&PeerBinding::sign(&v, &genesis(), &p1, NOW), &knows, &PqPolicy::unscheduled(), 1, NOW), accept_new(p1));
+        let moved = b.offer(&PeerBinding::sign(&v, &genesis(), &p2, NOW + 1), &knows, &PqPolicy::unscheduled(), 1, NOW);
         assert_eq!(moved.change, Some(BindingChange { reserve: Some(p2), unreserve: vec![p1], persist: true }));
 
         // Two validators claiming one identity: moving one leaves it reserved for the other.
-        b.offer(&PeerBinding::sign(&w, &genesis(), &p2, NOW), &knows, &PqPolicy::current(), 1, NOW);
-        let left = b.offer(&PeerBinding::sign(&v, &genesis(), &p1, NOW + 2), &knows, &PqPolicy::current(), 1, NOW);
+        b.offer(&PeerBinding::sign(&w, &genesis(), &p2, NOW), &knows, &PqPolicy::unscheduled(), 1, NOW);
+        let left = b.offer(&PeerBinding::sign(&v, &genesis(), &p1, NOW + 2), &knows, &PqPolicy::unscheduled(), 1, NOW);
         assert_eq!(left.change, Some(BindingChange { reserve: Some(p1), unreserve: vec![], persist: true }));
 
         // A pinned identity is never un-reserved.
-        b.offer(&PeerBinding::sign(&w, &genesis(), &pinned, NOW + 1), &knows, &PqPolicy::current(), 1, NOW);
-        let off_pinned = b.offer(&PeerBinding::sign(&w, &genesis(), &p2, NOW + 2), &knows, &PqPolicy::current(), 1, NOW);
+        b.offer(&PeerBinding::sign(&w, &genesis(), &pinned, NOW + 1), &knows, &PqPolicy::unscheduled(), 1, NOW);
+        let off_pinned = b.offer(&PeerBinding::sign(&w, &genesis(), &p2, NOW + 2), &knows, &PqPolicy::unscheduled(), 1, NOW);
         assert_eq!(off_pinned.change, Some(BindingChange { reserve: Some(p2), unreserve: vec![], persist: true }));
         assert!(b.is_validator_peer(&pinned), "pinned peers are validator peers whatever the bindings say");
         assert_eq!(b.reserved_count(), 3);
@@ -498,11 +498,11 @@ mod tests {
         let binding = PeerBinding::sign(&v, &genesis(), &peer, NOW);
 
         let everyone_known = |_: &Address| true;
-        assert_eq!(b.offer(&binding, everyone_known, &PqPolicy::current(), 1, NOW), BindingVerdict::report(Acceptance::Ignore), "full of known validators");
+        assert_eq!(b.offer(&binding, everyone_known, &PqPolicy::unscheduled(), 1, NOW), BindingVerdict::report(Acceptance::Ignore), "full of known validators");
         assert_eq!(b.len(), MAX_PEER_BINDINGS);
 
         let all_but_departed = |a: &Address| *a != departed;
-        let v2 = b.offer(&binding, all_but_departed, &PqPolicy::current(), 1, NOW);
+        let v2 = b.offer(&binding, all_but_departed, &PqPolicy::unscheduled(), 1, NOW);
         assert_eq!(v2.report, Acceptance::Accept);
         assert_eq!(v2.change, Some(BindingChange { reserve: Some(peer), unreserve: vec![departed_peer], persist: true }));
         assert_eq!(b.len(), MAX_PEER_BINDINGS);
@@ -519,7 +519,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut b = PeerBindings::new(genesis(), HashSet::new());
         for (k, p) in [(&v, p1), (&w, p2)] {
-            let verdict = b.offer(&PeerBinding::sign(k, &genesis(), &p, NOW), &knows, &PqPolicy::current(), 1, NOW);
+            let verdict = b.offer(&PeerBinding::sign(k, &genesis(), &p, NOW), &knows, &PqPolicy::unscheduled(), 1, NOW);
             assert!(verdict.change.is_some_and(|c| c.persist));
         }
         {
@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(back.bound_peers(), want);
         // The recorded `issued_ms` came back too: a replay of what was recorded is still stale.
         let mut reloaded = back;
-        assert_eq!(reloaded.offer(&PeerBinding::sign(&v, &genesis(), &p2, NOW), &knows, &PqPolicy::current(), 1, NOW).report, Acceptance::Ignore);
+        assert_eq!(reloaded.offer(&PeerBinding::sign(&v, &genesis(), &p2, NOW), &knows, &PqPolicy::unscheduled(), 1, NOW).report, Acceptance::Ignore);
 
         // An unreadable row is skipped, not fatal.
         let mut rows = storage.peer_bindings().unwrap();

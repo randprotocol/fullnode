@@ -855,8 +855,8 @@ pub struct Ledger {
     /// whose height is not set; chain 22's is block 900 000 (v0.8.9).
     hardening_from: Option<u64>,
     /// Crypto agility (issue #213): the scheme policy — which signature scheme each key role may
-    /// use from which height ([`crate::pq_policy`]). `hardening_from`'s twin: this build's
-    /// [`crate::pq_policy::PQ_AGILITY_HEIGHT`], set by `Genesis::build`, restored by
+    /// use from which height ([`crate::pq_policy`]). `hardening_from`'s twin: this build's row
+    /// for the genesis hash ([`crate::pq_policy::PQ_AGILITY_ACTIVATIONS`]), set by `Genesis::build`, restored by
     /// `reload_ledger`, outside the state root and equality. Unscheduled on every chain today:
     /// Dilithium2 only.
     pq_policy: crate::pq_policy::PqPolicy,
@@ -1059,7 +1059,7 @@ impl Ledger {
             refuse_panicked_invokes: false,
             open_mint_from: None,
             hardening_from: None,
-            pq_policy: crate::pq_policy::PqPolicy::current(),
+            pq_policy: crate::pq_policy::PqPolicy::unscheduled(),
             reference_block_window: 0,
             block_facts: VecDeque::new(),
             proof_window_blocks: None,
@@ -1140,7 +1140,7 @@ impl Ledger {
             refuse_panicked_invokes: false,
             open_mint_from: None,
             hardening_from: None,
-            pq_policy: crate::pq_policy::PqPolicy::current(),
+            pq_policy: crate::pq_policy::PqPolicy::unscheduled(),
             reference_block_window: 0,
             block_facts: VecDeque::new(),
             proof_window_blocks: None,
@@ -2088,7 +2088,7 @@ impl Ledger {
         self.pq_policy
     }
 
-    /// Set by `Genesis::build` from [`crate::pq_policy::PqPolicy::current`], and by
+    /// Set by `Genesis::build` from [`crate::pq_policy::PqPolicy::for_genesis`], and by
     /// `reload_ledger` on every restart; a devnet or a test sets its own activation.
     pub fn set_pq_policy(&mut self, policy: crate::pq_policy::PqPolicy) {
         self.pq_policy = policy;
@@ -2828,8 +2828,24 @@ impl Ledger {
 
     /// Check a transaction against the current state without applying it. This is admission's
     /// full check — every proof verifies, as it does at apply.
+    ///
+    /// Every height-dependent rule is judged at [`Self::height`], the block being applied — what
+    /// block apply sees. Admission, which runs on the tip's ledger, uses
+    /// [`Self::validate_for_admission`].
     pub fn validate(&self, tx: &Transaction, executor: &dyn ConfidentialExecutor) -> Result<(), TxError> {
-        self.validate_inner(tx, executor).map(|_| ())
+        self.validate_inner(tx, executor, self.height).map(|_| ())
+    }
+
+    /// [`Self::validate`] on the tip's ledger for a transaction that would be included in the
+    /// **next** block: the scheme policy (issue #213, [`crate::pq_policy::check_transaction`]
+    /// and the `SlashEquivocation` cap it sizes) is judged at `height + 1`, the height the
+    /// transaction can land at — the height `HotStuff` judges votes and new-views at and the
+    /// node judges peer bindings at, and the height the next proposal's trial apply uses. So a
+    /// transaction offered in the block before an activation that is valid in the activation
+    /// block is admitted, not ignored for one block. Every other rule is judged as
+    /// [`Self::validate`] judges it (the hardening fork's at the tip, `AGENTS.md`).
+    pub fn validate_for_admission(&self, tx: &Transaction, executor: &dyn ConfidentialExecutor) -> Result<(), TxError> {
+        self.validate_inner(tx, executor, self.height.saturating_add(1)).map(|_| ())
     }
 
     /// Spec §7, in order: cheap before expensive. Returns what it verified so `apply_tx`
@@ -2840,7 +2856,10 @@ impl Ledger {
     /// B5 verified set). A proof admission already verified costs a node no second verify at
     /// apply: its executor is `randprotocol-node`'s `CachingExecutor`, which answers the same
     /// arguments from admission's verdict.
-    fn validate_inner(&self, tx: &Transaction, executor: &dyn ConfidentialExecutor) -> Result<Verified, TxError> {
+    ///
+    /// `pq_height` is the height the scheme policy is judged at: the block's own at apply, the
+    /// next block's at admission ([`Self::validate_for_admission`]).
+    fn validate_inner(&self, tx: &Transaction, executor: &dyn ConfidentialExecutor, pq_height: u64) -> Result<Verified, TxError> {
         // RPL-3: the `perps` gate comes before any other check of a state proof — every size cap
         // included — so a chain without the section refuses each one as `Disabled`, whatever it
         // carries. (Its other rules are `perps::validate`'s, at step 7.)
@@ -2861,7 +2880,7 @@ impl Ledger {
         // a scheme its role may use at this height — before any signature or proof work. Under
         // an unscheduled policy this refuses only what a verify or a length rule below refused
         // anyway (every key in state is Dilithium2), so no chain-22 verdict moves.
-        crate::pq_policy::check_transaction(&self.pq_policy, tx, self.height)?;
+        crate::pq_policy::check_transaction(&self.pq_policy, tx, pq_height)?;
         // HB-3: room in the commitment tree for every leaf this transaction may append — a
         // bundle's four, plus the one note the ledger derives for a withdraw, an attestation, a
         // mint, a claim or an aggregate payout ([`MAX_LEAVES_PER_TX`]) — before anything is
@@ -2958,8 +2977,8 @@ impl Ledger {
             // before either signature is looked at).
             // Issue #213: from the crypto-agility height the cap is sized for ML-DSA-87 votes
             // (`staking::max_evidence_bytes`); below it, 1 MiB as ever.
-            Action::SlashEquivocation { .. } if encoded_len > staking::max_evidence_bytes(self.pq_policy.is_active(self.height)) => {
-                let max = staking::max_evidence_bytes(self.pq_policy.is_active(self.height));
+            Action::SlashEquivocation { .. } if encoded_len > staking::max_evidence_bytes(self.pq_policy.is_active(pq_height)) => {
+                let max = staking::max_evidence_bytes(self.pq_policy.is_active(pq_height));
                 return Err(StakingError::EvidenceTooLarge { size: encoded_len, max }.into())
             }
             _ => {}
@@ -3339,7 +3358,7 @@ impl Ledger {
         proposer: &Address,
         executor: &dyn ConfidentialExecutor,
     ) -> Result<Option<CallReceiptData>, ApplyFailure> {
-        let verified = self.validate_inner(tx, executor).map_err(ApplyFailure::Refused)?;
+        let verified = self.validate_inner(tx, executor, self.height).map_err(ApplyFailure::Refused)?;
         let split = match &tx.bundle {
             Some(b) => Some(self.bundle_fee_split(tx, b, proposer, verified.call.as_ref()).map_err(ApplyFailure::Refused)?),
             None => None,

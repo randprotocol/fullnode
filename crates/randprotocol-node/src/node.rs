@@ -281,7 +281,7 @@ pub fn reload_ledger_from(
     // And the hardening fork's height (`staking::HARDENING_ACTIVATIONS`, the same table shape):
     // a node that came back without it would apply, from that height, what its peers refuse.
     ledger.set_hardening_from(gs.ledger.hardening_from());
-    // And the scheme policy (issue #213; `pq_policy::PQ_AGILITY_HEIGHT`): a node that came back
+    // And the scheme policy (issue #213; `pq_policy::PQ_AGILITY_ACTIVATIONS`, by genesis hash): a node that came back
     // without it would refuse, from the activation height, every ML-DSA key its peers admit.
     ledger.set_pq_policy(gs.ledger.pq_policy());
     // And the proof window (issue #118; genesis `proof_window_blocks`), with the anchor rows past
@@ -939,7 +939,7 @@ fn validate_for_pool_with(
     assemble: impl FnOnce(u64, &[Hash]) -> Result<Vec<randprotocol_core::types::CoveredBundle>, randprotocol_core::TxError>,
 ) -> Result<(), randprotocol_core::TxError> {
     let randprotocol_core::types::Action::Aggregate { covers, .. } = &tx.action else {
-        return ledger.validate(tx, executor);
+        return ledger.validate_for_admission(tx, executor);
     };
     ledger.preflight_aggregate(tx)?;
     let window = ledger.aggregation().expect("preflight checked the gate").window;

@@ -189,7 +189,8 @@ checked at its block's height, and a vote, a new-view or a QC's votes at the nex
 the certified block's height when the replica holds that block). The gossip precheck rejects a
 key or signature that is malformed, uses two different schemes, or uses a scheme this build never
 allows validators. It ignores one that is allowed only from a later height.
-`pq_policy::PQ_AGILITY_HEIGHT` is unset, so only Dilithium2 is accepted, which is the rule as it
+The activation is keyed by genesis hash (`pq_policy::PQ_AGILITY_ACTIVATIONS`); chain 22's row is
+unset and every other chain has none, so only Dilithium2 is accepted, which is the rule as it
 was. Once a devnet activates the policy, a validator set that mixes Dilithium2 and ML-DSA-65 keys
 forms valid QCs. `consensus::tests::a_mixed_dilithium2_and_ml_dsa_65_set_forms_valid_qcs_when_activated`
 covers this.

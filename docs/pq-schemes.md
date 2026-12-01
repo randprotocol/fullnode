@@ -6,7 +6,7 @@ each role may use, and the height from which the ML-DSA schemes are allowed. Not
 active on any chain: the activation height is unset, so chain 22 runs exactly as before.
 
 Code: `crates/randprotocol-core/src/crypto.rs` (`SigScheme`, `PublicKey`, `Signature`,
-`Keypair`) and `crates/randprotocol-core/src/pq_policy.rs` (`PQ_AGILITY_HEIGHT`, `KeyRole`,
+`Keypair`) and `crates/randprotocol-core/src/pq_policy.rs` (`PQ_AGILITY_ACTIVATIONS`, `KeyRole`,
 `PqPolicy`, `check_transaction`, `check_genesis`).
 
 ## Scheme ids
@@ -74,10 +74,15 @@ its keys and signatures are given a role.
 
 ## Policy and activation
 
-`pq_policy::PQ_AGILITY_HEIGHT: Option<u64> = None` is the only place the height is set. The
-hardening fork's `CHAIN_22_HARDENING_HEIGHT` works the same way. `Genesis::build` copies it into
-the ledger (`Ledger::pq_policy`), and the node's `reload_ledger` restores it. Like the hardening
-height, it is not part of the state root, the ledger's equality or the genesis hash.
+The activation height is keyed by genesis hash, like the hardening fork's
+`staking::HARDENING_ACTIVATIONS`: `pq_policy::PQ_AGILITY_ACTIVATIONS: [(chain id, genesis hash,
+Option<u64>)]`. Chain 22's row reads `CHAIN_22_PQ_AGILITY_HEIGHT: Option<u64> = None`, the only
+place its height is set. A chain without a row — a devnet, a replay, a test chain reusing an id —
+is unscheduled. `Genesis::build` looks the row up once the genesis hash exists
+(`PqPolicy::for_genesis`) and puts it in the ledger (`Ledger::pq_policy`); the node's
+`reload_ledger` restores it. Like the hardening height, it is not part of the state root, the
+ledger's equality or the genesis hash. The genesis file itself is validated under
+`PqPolicy::unscheduled()` (Dilithium2 only), since no row can name a hash that does not exist yet.
 
 - **Before activation** (unset, or below the height): only Dilithium2, for every role.
 - **From the activation height** (that block included): Dilithium2, ML-DSA-44, ML-DSA-65 and
@@ -91,12 +96,20 @@ A devnet or a test sets its own activation with
 ### Where the policy is enforced
 
 - **Ledger validity (consensus).** `Ledger::validate_inner` calls `check_transaction` at the
-  block's height, right after the whole-transaction size cap and before any signature or proof
+  block's height (`Ledger::validate`, and block apply), right after the whole-transaction size cap and before any signature or proof
   work. Bytes that belong to no scheme are not the policy's to refuse. The rule that has always
   refused them (a length check or a failed verify) still does, with the same error.
-- **Admission.** `Mempool::precheck` runs the same check at the tip before any other gate. The
-  refusal (`TxError::SchemeNotAllowed`) is not cached, because an activation height makes the
-  same bytes valid later.
+- **Admission.** `Mempool::precheck` runs the same check before any other gate, and
+  `Ledger::validate_for_admission` (the mempool's `insert`, the verify worker) runs the ledger's,
+  both at the **next** block's height (tip + 1), where the transaction would land — the height
+  HotStuff judges votes and new-views at and the node judges peer bindings at. With the
+  activation at tip + 1, a tagged key is admitted at the tip. A refusal
+  (`TxError::SchemeNotAllowed`) carries `never`: whether the chain's policy allows that scheme
+  for that role at no height. `admission::is_permanent` caches exactly those (`Reject`, the peer
+  penalised). On chain 22 that is every tagged key or signature, which keeps the verdict the
+  builds before the policy gave the same bytes (a cached length or verify refusal, e.g.
+  `Staking::BadCandidateKey`, `Beacon::BadSignature`, `Price::BadVote`). A refusal only because
+  the height is short of a scheduled activation is `Ignore`, not cached: the bytes become valid.
 - **Genesis.** `Genesis::validate` calls `check_genesis` at height 0. It covers validators, PQ
   guardians, the pause key, vesting beneficiaries and revokers, and multisig signers.
 - **HotStuff.** Proposals (at the block's height), votes and new-views (at the next height), and

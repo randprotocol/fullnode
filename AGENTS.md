@@ -13,9 +13,13 @@ exactly 1 312 / 2 420-byte value is legacy round-3 Dilithium2 (id `0x01`, never 
 other scheme is `id ‖ raw`: ML-DSA-44/65/87 are `0x02`/`0x03`/`0x04`, FIPS 204 pure mode,
 `ctx = "randprotocol"`, deterministic. `0x20` is reserved for the hybrid (Task 3). A signature
 verifies only under its own scheme. The role policy is `pq_policy` (`KeyRole`, `PqPolicy`,
-`check_transaction`, `check_genesis`), behind **`PQ_AGILITY_HEIGHT = None`**. It is held in
-`Ledger::pq_policy` (set by `Genesis::build[_with_policy]`, restored by `reload_ledger`, outside
-the root and equality).
+`check_transaction`, `check_genesis`), behind an activation keyed by genesis hash:
+**`pq_policy::PQ_AGILITY_ACTIVATIONS`**, chain 22's row **`CHAIN_22_PQ_AGILITY_HEIGHT = None`**,
+every chain without a row unscheduled (the `HARDENING_ACTIVATIONS` shape). It is held in
+`Ledger::pq_policy` (`PqPolicy::for_genesis` in `Genesis::build`, or the caller's in
+`build_with_policy`; restored by `reload_ledger`; outside the root and equality). Genesis keys are
+validated under `PqPolicy::unscheduled()` (no hash exists yet). Tests use
+`PqPolicy::with_activation`.
 
 - With the height unset, nothing consensus-visible moves. The policy refuses only tagged keys and
   signatures, which a length rule or a verify refused anyway. Bytes that belong to no scheme are
@@ -31,6 +35,14 @@ the root and equality).
   before any activation (length-prefix tagged keys from the height).
 - `SlashEquivocation`'s cap is `staking::max_evidence_bytes(pq_active)`: 1 MiB, or 2 MiB from
   the height.
+- **Admission height and peer scoring.** Block apply judges the policy at the block's height
+  (`Ledger::validate`, the ledger's own height). Admission judges it at the tip's next height —
+  `Mempool::precheck` and `Ledger::validate_for_admission` (mempool `insert`, the verify worker)
+  — as HotStuff judges votes and the node judges peer bindings. `PqPolicyError::NotAllowed` has
+  `never` (the policy allows the scheme for the role at no height); `admission::is_permanent`
+  caches exactly those, so on chain 22 a tagged key or signature is a cached `Reject`, as the
+  length/verify verdict on the same bytes was before the policy. Waiting for a scheduled height
+  is `Ignore`, uncached.
 
 ### v0.8.9: the hardening fork, chain 22 block 900 000 (monorepo #93, #94, #98, #100; 2026-11-29, branch `fix/atk-consensus-hardening`, PR #206; not tagged, signed or rolled as of this writing)
 

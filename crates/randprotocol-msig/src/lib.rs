@@ -312,11 +312,12 @@ impl Policy {
             .map(|(i, s)| {
                 let b = hex::decode(s).map_err(|_| invalid(format!("signer {i} is not hex")))?;
                 // The scheme policy's `MsAuthSigner` role (issue #213): the msauth guest verifies
-                // round-3 Dilithium2 only, so a key of any scheme that role is not allowed at
-                // every height is named for what it is before the length refuses it.
+                // round-3 Dilithium2 only, so a key of any scheme that role is not allowed on any
+                // chain at any height (the most permissive policy: active from block 0) is named
+                // for what it is before the length refuses it.
                 if let Some(scheme) = randprotocol_core::crypto::SigScheme::of_public_key(&b) {
                     use randprotocol_core::pq_policy::{KeyRole, PqPolicy};
-                    if !PqPolicy::current().allowed(KeyRole::MsAuthSigner, scheme, u64::MAX) {
+                    if !PqPolicy::with_activation(Some(0)).allowed(KeyRole::MsAuthSigner, scheme, u64::MAX) {
                         return Err(invalid(format!(
                             "signer {i} is a {scheme} key; a private multisig signer is Dilithium2 only (the msauth guest verifies no other scheme)"
                         )));

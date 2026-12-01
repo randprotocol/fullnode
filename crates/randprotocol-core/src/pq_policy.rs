@@ -4,8 +4,8 @@
 //! Every key that enters state and every signature that authorises something belongs to one
 //! [`KeyRole`]. [`PqPolicy::allowed`] says whether a scheme is allowed for a role at a height:
 //!
-//! - **before activation** ([`PQ_AGILITY_HEIGHT`] unset, or a height below it) only legacy
-//!   round-3 Dilithium2 anywhere — chain 22 exactly as it runs;
+//! - **before activation** (the chain's [`PQ_AGILITY_ACTIVATIONS`] row unset or absent, or a
+//!   height below it) only legacy round-3 Dilithium2 anywhere — chain 22 exactly as it runs;
 //! - **from activation** Dilithium2, ML-DSA-44, ML-DSA-65 and ML-DSA-87 for every role except
 //!   [`KeyRole::MsAuthSigner`], which stays Dilithium2-only: the zkVM's msauth guest verifies only
 //!   Dilithium2 until it is rebuilt for ML-DSA and re-vendored.
@@ -25,14 +25,31 @@ use crate::crypto::{PublicKey, SigScheme, Signature};
 use crate::types::{Action, Transaction};
 use serde::{Deserialize, Serialize};
 
-/// The crypto-agility activation height: from this block on (the block at it included) the
-/// ML-DSA schemes are allowed for every role but [`KeyRole::MsAuthSigner`]. `None` is
-/// "unscheduled" — Dilithium2 only, on every chain, which is chain 22 byte for byte.
+/// Chain 22's genesis hash (hex) — the key of its rows in this module's activation tables.
+pub const CHAIN_22_GENESIS: &str = "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0";
+
+/// Chain 22's crypto-agility activation height. `None`: listed, not scheduled — Dilithium2 only,
+/// chain 22 byte for byte. **This is the one place it is set** (the `CHAIN_22_HARDENING_HEIGHT`
+/// pattern); [`PQ_AGILITY_ACTIVATIONS`] reads it.
+pub const CHAIN_22_PQ_AGILITY_HEIGHT: Option<u64> = None;
+
+/// The crypto-agility activation, by genesis hash (hex): `(chain id, genesis hash, height)`. From
+/// the height on — the block at it included — the ML-DSA schemes are allowed for every role but
+/// [`KeyRole::MsAuthSigner`]. `None` (or no row) is "unscheduled": Dilithium2 only.
 ///
-/// **This is the one place it is set** (the `CHAIN_22_HARDENING_HEIGHT` pattern): `Genesis::build`
-/// and the node's ledger reload read it into [`crate::Ledger::pq_policy`]. Tests use a
-/// [`PqPolicy`] with their own activation instead of a global.
-pub const PQ_AGILITY_HEIGHT: Option<u64> = None;
+/// Keyed by the genesis hash rather than the chain id, like `staking::HARDENING_ACTIVATIONS`, so
+/// a devnet, a replay or a test chain that reuses an id is not affected: every chain without a
+/// row is unscheduled. `Genesis::build` looks the chain's row up once the genesis hash exists
+/// ([`PqPolicy::for_genesis`]) into [`crate::Ledger::pq_policy`], and the node's `reload_ledger`
+/// restores it. Not consensus state — outside the state root and the ledger's equality — but a
+/// consensus rule: every validator must run a build with the same row before the height.
+pub const PQ_AGILITY_ACTIVATIONS: [(u64, &str, Option<u64>); 1] = [(22, CHAIN_22_GENESIS, CHAIN_22_PQ_AGILITY_HEIGHT)];
+
+/// The crypto-agility activation height of the chain whose genesis hash is `genesis_hex`, if it
+/// has a row and the row's height is set ([`PQ_AGILITY_ACTIVATIONS`]).
+pub fn pq_agility_activation(genesis_hex: &str) -> Option<u64> {
+    PQ_AGILITY_ACTIVATIONS.iter().find(|(_, h, _)| *h == genesis_hex).and_then(|(_, _, height)| *height)
+}
 
 /// What a key does on this chain. Every place a key enters state or signs maps to exactly one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -78,16 +95,24 @@ impl KeyRole {
 }
 
 /// The scheme policy a ledger (or a node component) runs with: the activation height, nothing
-/// else. Production builds take [`PqPolicy::current`]; a test passes its own.
+/// else. A chain's ledger takes [`PqPolicy::for_genesis`] (its row in [`PQ_AGILITY_ACTIVATIONS`]);
+/// a devnet or a test passes its own ([`PqPolicy::with_activation`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct PqPolicy {
     activation: Option<u64>,
 }
 
 impl PqPolicy {
-    /// This build's policy: [`PQ_AGILITY_HEIGHT`].
-    pub const fn current() -> PqPolicy {
-        PqPolicy { activation: PQ_AGILITY_HEIGHT }
+    /// Nothing scheduled: Dilithium2 only, at every height — every chain without a row, and a
+    /// ledger before `Genesis::build` has set its chain's policy.
+    pub const fn unscheduled() -> PqPolicy {
+        PqPolicy { activation: None }
+    }
+
+    /// This build's policy for the chain whose genesis hash is `genesis_hex`: its row in
+    /// [`PQ_AGILITY_ACTIVATIONS`], unscheduled when it has none.
+    pub fn for_genesis(genesis_hex: &str) -> PqPolicy {
+        PqPolicy::with_activation(pq_agility_activation(genesis_hex))
     }
 
     /// A policy activating at `activation` (`None`: never) — a devnet's or a test's.
@@ -145,9 +170,13 @@ impl PqPolicy {
 
     fn check(&self, role: KeyRole, scheme: Option<SigScheme>, carrier: Carrier, height: u64) -> Result<(), PqPolicyError> {
         match scheme {
-            Some(scheme) if !self.allowed(role, scheme, height) => {
-                Err(PqPolicyError::NotAllowed { role, scheme, carrier, height })
-            }
+            Some(scheme) if !self.allowed(role, scheme, height) => Err(PqPolicyError::NotAllowed {
+                role,
+                scheme,
+                carrier,
+                height,
+                never: !self.allowed(role, scheme, u64::MAX),
+            }),
             Some(_allowed) => Ok(()),
             // No scheme's encoding: left to the rule that has always refused it.
             None => Ok(()),
@@ -163,15 +192,27 @@ pub enum Carrier {
 }
 
 /// A key or signature whose scheme the policy does not allow for its role at the height.
+///
+/// `never` is true when the policy allows that scheme for that role at **no** height (on chain 22
+/// today: every tagged scheme for every role). Such a refusal is a verdict on the bytes against
+/// this build's constants, like a length rule — the node's admission caches it and rejects the
+/// message (`admission::is_permanent`), which is what chain 22's older builds did to the same
+/// bytes under the length or verify rule that refused them. A refusal only because the height is
+/// short of a scheduled activation (`never == false`) is not cached: the same bytes become valid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PqPolicyError {
-    #[error("a {scheme} {carrier:?} is not allowed for the {role:?} role at height {height}")]
-    NotAllowed { role: KeyRole, scheme: SigScheme, carrier: Carrier, height: u64 },
+    #[error("a {scheme} {carrier:?} is not allowed for the {role:?} role at height {height}{}", .never.then_some(" (nor at any height on this chain)").unwrap_or(""))]
+    NotAllowed { role: KeyRole, scheme: SigScheme, carrier: Carrier, height: u64, never: bool },
 }
 
-/// [`PqPolicy::allowed`] under this build's policy ([`PqPolicy::current`]).
-pub fn allowed(role: KeyRole, scheme: SigScheme, height: u64) -> bool {
-    PqPolicy::current().allowed(role, scheme, height)
+impl PqPolicyError {
+    /// Whether the policy allows the refused scheme for its role at no height: a permanent
+    /// verdict on the bytes (see the type's doc).
+    pub fn never(&self) -> bool {
+        match self {
+            PqPolicyError::NotAllowed { never, .. } => *never,
+        }
+    }
 }
 
 /// The one validity rule of the scheme policy over a transaction (issue #213): every key and

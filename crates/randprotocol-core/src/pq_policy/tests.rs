@@ -27,8 +27,9 @@ fn env() -> Envelope {
 #[test]
 fn unscheduled_is_dilithium2_only() {
     let p = PqPolicy::with_activation(None);
-    assert_eq!(PqPolicy::current(), PqPolicy::with_activation(PQ_AGILITY_HEIGHT));
-    assert_eq!(PQ_AGILITY_HEIGHT, None, "nothing activates by itself");
+    assert_eq!(PqPolicy::unscheduled(), p);
+    assert_eq!(CHAIN_22_PQ_AGILITY_HEIGHT, None, "nothing activates by itself");
+    assert_eq!(PqPolicy::for_genesis(CHAIN_22_GENESIS), p, "chain 22's row is unscheduled");
     for role in KeyRole::ALL {
         for h in [0, 1, ACTIVATION, u64::MAX] {
             assert!(p.allowed(role, SigScheme::Dilithium2, h));
@@ -142,12 +143,37 @@ fn a_perp_deposit_key_is_checked_from_activation_only() {
     assert!(check_transaction(&p, &cancel, ACTIVATION - 1).is_err());
 }
 
-/// The free function is this build's policy.
+/// The activation is keyed by genesis hash (the hardening table's shape): chain 22's row is
+/// listed and unscheduled, and every genesis without a row — a devnet, a replay, a test chain
+/// reusing id 22 — is unscheduled.
 #[test]
-fn allowed_is_the_current_policy() {
-    for role in KeyRole::ALL {
-        for s in SigScheme::ALL {
-            assert_eq!(allowed(role, s, 7), PqPolicy::current().allowed(role, s, 7));
-        }
+fn the_activation_is_keyed_by_genesis_hash() {
+    for (chain, hash, height) in PQ_AGILITY_ACTIVATIONS {
+        assert_eq!(hash.len(), 64, "chain {chain}");
+        assert_eq!(pq_agility_activation(hash), height);
+        assert_eq!(PqPolicy::for_genesis(hash), PqPolicy::with_activation(height));
     }
+    assert_eq!(PQ_AGILITY_ACTIVATIONS[0], (22, CHAIN_22_GENESIS, CHAIN_22_PQ_AGILITY_HEIGHT));
+    assert_eq!(pq_agility_activation(CHAIN_22_GENESIS), None);
+    let other = "00".repeat(32);
+    assert_eq!(pq_agility_activation(&other), None);
+    assert_eq!(PqPolicy::for_genesis(&other), PqPolicy::unscheduled());
+}
+
+/// A refusal is `never` exactly when the policy allows the scheme for the role at no height:
+/// every tagged refusal under an unscheduled policy, the msauth role's at every height, and none
+/// that only waits for a scheduled activation.
+#[test]
+fn a_refusal_says_whether_the_scheme_is_ever_allowed() {
+    let k = key(SigScheme::MlDsa65, 9);
+    let pause = tx(Action::PauseMints { nonce: 0, signature: k.sign(b"x") });
+    let never = |p: &PqPolicy, h| check_transaction(p, &pause, h).unwrap_err().never();
+    assert!(never(&PqPolicy::unscheduled(), 0));
+    assert!(never(&PqPolicy::unscheduled(), u64::MAX));
+    assert!(!never(&PqPolicy::with_activation(Some(ACTIVATION)), ACTIVATION - 1), "scheduled, not reached");
+    assert_eq!(check_transaction(&PqPolicy::with_activation(Some(ACTIVATION)), &pause, ACTIVATION), Ok(()));
+    let p = PqPolicy::with_activation(Some(0));
+    let e = p.check_key(KeyRole::MsAuthSigner, k.public_key(), 5).unwrap_err();
+    assert!(e.never(), "the msauth role takes ML-DSA at no height");
+    assert!(e.to_string().contains("nor at any height"), "{e}");
 }

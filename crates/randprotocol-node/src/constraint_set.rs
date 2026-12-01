@@ -517,4 +517,28 @@ mod tests {
             }
         }
     }
+
+    /// Crypto agility (issue #213): the activation is keyed by genesis hash like the hardening
+    /// fork. Chain 22's row names its listed genesis and is unscheduled, so the ledger the
+    /// committed `deploy/genesis-chain22.json` builds — file and hash unchanged — runs Dilithium2
+    /// only; no other committed genesis has a row.
+    #[test]
+    fn the_pq_agility_activation_is_keyed_by_chain_22s_genesis_and_unscheduled() {
+        use randprotocol_core::pq_policy::{pq_agility_activation, PqPolicy, CHAIN_22_GENESIS, PQ_AGILITY_ACTIVATIONS};
+        for (chain, hash, _) in PQ_AGILITY_ACTIVATIONS {
+            assert_eq!(listed(hash).map(|(c, _)| c), Some(chain), "the activation names chain {chain}'s listed genesis");
+        }
+        let deploy = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy");
+        let file = randprotocol_core::genesis::Genesis::from_json(&std::fs::read_to_string(format!("{deploy}/genesis-chain22.json")).unwrap()).unwrap();
+        let executor = crate::node::executor_for_profile(&file.fri_profile).unwrap();
+        let gs = file.build(executor.as_ref()).unwrap();
+        assert_eq!(gs.hash().to_hex(), CHAIN_22_GENESIS, "chain 22's genesis is unchanged");
+        assert_eq!(gs.ledger.pq_policy(), PqPolicy::for_genesis(CHAIN_22_GENESIS));
+        assert_eq!(gs.ledger.pq_policy(), PqPolicy::unscheduled(), "unscheduled on chain 22");
+        for (chain, hash) in committed_genesis_files() {
+            if chain != 22 {
+                assert_eq!(pq_agility_activation(&hash), None, "chain {chain}");
+            }
+        }
+    }
 }

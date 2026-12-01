@@ -933,8 +933,13 @@ impl Genesis {
     /// listing, and metadata that passes [`crate::ledger::tokens::check_metadata`]). [`Self::build`]
     /// calls this first; a caller that only wants to know whether a genesis file is well-formed,
     /// without paying for a ledger, can call it directly.
+    ///
+    /// Genesis keys are held to the scheme policy (issue #213) at height 0 under an
+    /// **unscheduled** policy — Dilithium2 only: a chain's activation row is keyed by its genesis
+    /// hash, which does not exist before the file is built, so no row can admit a tagged genesis
+    /// key. A devnet that wants one builds with [`Self::build_with_policy`].
     pub fn validate(&self) -> Result<(), GenesisError> {
-        self.validate_with_policy(&crate::pq_policy::PqPolicy::current())
+        self.validate_with_policy(&crate::pq_policy::PqPolicy::unscheduled())
     }
 
     /// [`Self::validate`] under the scheme policy `policy` (issue #213) instead of this build's —
@@ -1286,19 +1291,31 @@ impl Genesis {
         Ok(())
     }
 
+    /// Build the genesis state. The ledger's scheme policy (issue #213) is this build's row for
+    /// the genesis hash ([`crate::pq_policy::PqPolicy::for_genesis`],
+    /// `pq_policy::PQ_AGILITY_ACTIVATIONS`), unscheduled for a chain without one; the file itself
+    /// is validated as [`Self::validate`] does.
     pub fn build(&self, executor: &dyn ConfidentialExecutor) -> Result<GenesisState, GenesisError> {
-        self.build_with_policy(executor, crate::pq_policy::PqPolicy::current())
+        self.build_inner(executor, None)
     }
 
-    /// [`Self::build`] under the scheme policy `policy` (issue #213) instead of this build's
-    /// [`crate::pq_policy::PQ_AGILITY_HEIGHT`]: the file is validated under it and the ledger runs
-    /// with it. A devnet that activates a second scheme, and the tests that model one.
+    /// [`Self::build`] under the scheme policy `policy` (issue #213) instead of this build's row
+    /// for the genesis hash: the file is validated under it and the ledger runs with it. A devnet
+    /// that activates a second scheme, and the tests that model one.
     pub fn build_with_policy(
         &self,
         executor: &dyn ConfidentialExecutor,
         policy: crate::pq_policy::PqPolicy,
     ) -> Result<GenesisState, GenesisError> {
-        self.validate_with_policy(&policy)?;
+        self.build_inner(executor, Some(policy))
+    }
+
+    fn build_inner(
+        &self,
+        executor: &dyn ConfidentialExecutor,
+        policy: Option<crate::pq_policy::PqPolicy>,
+    ) -> Result<GenesisState, GenesisError> {
+        self.validate_with_policy(&policy.unwrap_or(crate::pq_policy::PqPolicy::unscheduled()))?;
         // The register (spec §8) is what genesis actually seeds; the validator set for epoch 0
         // is derived from it at the `ValidatorSet` boundary, where the stake widens again.
         let mut register: BTreeMap<Address, ValidatorEntry> = BTreeMap::new();
@@ -1979,7 +1996,9 @@ impl Genesis {
         // And the hardening fork's height (monorepo #93, #94, #98, #100), the same way: this
         // build's table by genesis hash, `None` while the chain's height is not chosen.
         ledger.set_hardening_from(crate::ledger::staking::hardening_activation(&block.hash().to_hex()));
-        ledger.set_pq_policy(policy);
+        // And the scheme policy (issue #213): the caller's, or this build's row for the genesis
+        // hash (`pq_policy::PQ_AGILITY_ACTIVATIONS`), unscheduled without one.
+        ledger.set_pq_policy(policy.unwrap_or_else(|| crate::pq_policy::PqPolicy::for_genesis(&block.hash().to_hex())));
         Ok(GenesisState {
             chain_id: self.chain_id,
             faucet: self.faucet,
@@ -6410,7 +6429,7 @@ mod tests {
         let mut g = genesis(3);
         g.validators[2].public_key = pq(3);
         let later = PqPolicy::with_activation(Some(1));
-        for policy in [PqPolicy::current(), later] {
+        for policy in [PqPolicy::unscheduled(), later] {
             match g.build_with_policy(&StubExecutor, policy) {
                 Err(GenesisError::SchemeNotAllowed(PqPolicyError::NotAllowed { role, scheme, height, .. })) => {
                     assert_eq!((role, scheme, height), (KeyRole::Validator, SigScheme::MlDsa65, 0));
@@ -6418,11 +6437,11 @@ mod tests {
                 other => panic!("{policy:?}: {:?}", other.map(|s| s.hash())),
             }
         }
-        assert!(matches!(g.validate(), Err(GenesisError::SchemeNotAllowed(_))), "validate is this build's policy");
+        assert!(matches!(g.validate(), Err(GenesisError::SchemeNotAllowed(_))), "validate holds genesis keys to Dilithium2");
         let active = PqPolicy::with_activation(Some(0));
         let built = g.build_with_policy(&StubExecutor, active).unwrap();
         assert_eq!(built.ledger.pq_policy(), active);
-        assert_eq!(build(&genesis(3)).ledger.pq_policy(), PqPolicy::current());
+        assert_eq!(build(&genesis(3)).ledger.pq_policy(), PqPolicy::unscheduled(), "a chain with no row is unscheduled");
 
         let mut bridged = genesis(1);
         bridged.faucet = false;

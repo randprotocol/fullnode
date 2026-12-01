@@ -19,10 +19,14 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
   `randprotocol`, deterministic). A signature verifies only under a key of its own scheme. A
   role policy (`pq_policy`: validator, guardian, pause key, multisig signer, msauth signer,
   account, aggregator, peer binding) is enforced in ledger validity, admission, genesis, HotStuff
-  messages and peer bindings, behind **`PQ_AGILITY_HEIGHT`, unset**. Until it is set, only
+  messages and peer bindings, behind an activation height keyed by genesis hash
+  (**`pq_policy::PQ_AGILITY_ACTIVATIONS`**; chain 22's row `CHAIN_22_PQ_AGILITY_HEIGHT` unset,
+  every other chain unscheduled). Until it is set, only
   Dilithium2 is allowed anywhere, and chain-22 keys, signatures, addresses, transaction ids,
   blocks and state roots are byte-identical. From the height, every role but the msauth signer
-  takes ML-DSA, and the `SlashEquivocation` cap rises to 2 MiB.
+  takes ML-DSA, and the `SlashEquivocation` cap rises to 2 MiB. Admission judges the policy at
+  the next block's height (`Ledger::validate_for_admission`); a refusal of a scheme the chain
+  allows at no height is a cached `Reject`, as the length or verify refusal of the same bytes was.
 
 ## v0.8.9 — 2026-11-29 (chain 22, **fork at block 900 000**: the hardening fork; same genesis, rolled host by host before the height)
 

@@ -130,6 +130,17 @@ impl RefusedCache {
 /// token 0 is refused on every state forever. Every *other* index is state — a registration can
 /// create it one block later — and stays out.
 pub fn is_permanent(e: &TxError) -> bool {
+    // Crypto agility (issue #213): a key or signature of a scheme this chain's policy allows for
+    // its role at **no** height (`PqPolicyError::never`; on chain 22 every tagged scheme) is a
+    // verdict on the bytes against this build's constants, so it is cached and rejected — what
+    // the builds before the policy did to the same bytes, which a length or verify rule they
+    // cache refused (`Staking::BadCandidateKey`, `BadEvidenceSignature`, `Beacon::BadSignature`,
+    // `Price::BadVote`, `Vesting::BadSignature`, `Aggregation::BadSignature`, ...). One refused
+    // only because the height is short of a scheduled activation is not: the same bytes become
+    // valid at it.
+    if let TxError::SchemeNotAllowed(p) = e {
+        return p.never();
+    }
     // Genesis vesting: the register's entries, their keys and whether each is revocable are all
     // fixed at genesis — no action rotates a key or adds an entry — so a bad signature, an
     // unknown entry, a revoke of an irrevocable entry and a bond from a revocable one are
