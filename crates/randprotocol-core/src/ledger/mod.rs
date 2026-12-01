@@ -268,6 +268,11 @@ pub enum TxError {
     /// height ([`crate::pq_policy::check_transaction`]).
     #[error("{0}")]
     SchemeNotAllowed(#[from] crate::pq_policy::PqPolicyError),
+    /// KEM agility (issue #217): an address or envelope of a KEM scheme the chain admits only
+    /// from the KEM activation height ([`crate::pq_policy::PQ_KEM_HEIGHT`]), refused below it —
+    /// where its bytes would pass once the height is reached. Never a cached (permanent) verdict.
+    #[error("a {0} address or envelope is not admitted before the KEM activation height")]
+    KemNotAllowed(crate::kem::KemScheme),
     #[error("invalid proof: {0}")]
     InvalidProof(ConfidentialError),
     #[error("the bundle's digest is not what its proof published")]
@@ -2457,12 +2462,39 @@ impl Ledger {
 
     /// The note-envelope rule: exactly `envelope_bytes` when the genesis sets it, else at most
     /// `MAX_ENVELOPE_BYTES` (today's rule, byte for byte).
+    ///
+    /// Issue #217: from the KEM activation ([`crate::pq_policy::PQ_KEM_HEIGHT`]) an envelope
+    /// whose `kem_ct` is an ML-KEM-1024 or hybrid ciphertext ([`crate::kem::KemScheme::of_ct`])
+    /// is allowed exactly that scheme's longer ciphertext on top of either bound
+    /// ([`crate::kem::KemScheme::envelope_overhead`]); the wrapped keys and the body are the
+    /// same. Before it, and for every other `kem_ct`, nothing about the rule moves.
     fn check_note_envelope(&self, e: &Envelope) -> Result<(), TxError> {
-        match self.envelope_bytes {
-            Some(want) if e.len() != want => Err(TxError::EnvelopeSize { expected: want, got: e.len() }),
-            None if e.len() > MAX_ENVELOPE_BYTES => Err(TxError::EnvelopeTooLarge),
+        let tagged = crate::kem::KemScheme::of_ct(&e.kem_ct).filter(|s| s.is_tagged());
+        let allowed = tagged.filter(|s| self.pq_policy.kem_allowed(*s, self.height));
+        let sized = |extra: usize| match self.envelope_bytes {
+            Some(want) if e.len() != want + extra => {
+                Err(TxError::EnvelopeSize { expected: want + extra, got: e.len() })
+            }
+            None if e.len() > MAX_ENVELOPE_BYTES + extra => Err(TxError::EnvelopeTooLarge),
             _ => Ok(()),
+        };
+        let r = sized(allowed.map_or(0, |s| s.envelope_overhead()));
+        match (r, tagged) {
+            // Refused only because the height has not come: say so (a verdict the height
+            // changes, so the node does not cache it). Anything the allowance would not save
+            // keeps its size error.
+            (Err(_), Some(s)) if allowed.is_none() && sized(s.envelope_overhead()).is_ok() => {
+                Err(TxError::KemNotAllowed(s))
+            }
+            (r, _) => r,
         }
+    }
+
+    /// Whether this ledger's next block admits the ML-KEM-1024 schemes' addresses and envelopes
+    /// ([`crate::pq_policy::PqPolicy::kem_active`], issue #217) — `false` on every chain while
+    /// [`crate::pq_policy::PQ_KEM_HEIGHT`] is unset.
+    pub fn kem_active(&self) -> bool {
+        self.pq_policy.kem_active(self.height)
     }
 
     /// The aggregator register (spec §2.1): every row that has ever registered, keyed by
@@ -5608,6 +5640,110 @@ pub(crate) mod tests {
             l.validate(&StubExecutor::bound(Transaction::shielded(7, b, Action::None)), &StubExecutor),
             Err(TxError::EnvelopeTooLarge)
         );
+    }
+
+    /// Issue #217: an ML-KEM-1024 or hybrid envelope (a tagged `kem_ct`) is held to today's
+    /// rules — byte for byte, error for error — until the KEM activation, and from it gets
+    /// exactly its scheme's longer ciphertext on top of either bound. A `kem_ct` that is no
+    /// scheme's ciphertext never gets the allowance.
+    #[test]
+    fn a_tagged_kem_envelope_is_admitted_only_from_the_kem_height() {
+        use crate::kem::KemScheme;
+        use crate::notes::MEMO_ENVELOPE_BYTES as W;
+        use crate::pq_policy::PqPolicy;
+        let env = |s: KemScheme, total: usize| {
+            let kem_ct = s.encode(&vec![9; s.raw_ct_len()]);
+            let body = total - kem_ct.len() - 120;
+            Envelope { kem_ct, to_receiver: vec![1; 60], to_sender: vec![2; 60], body: vec![3; body] }
+        };
+        let tx = |l: &Ledger, n: u32, e: &Envelope| {
+            let mut b = bundle(l, [[n; 8], [n + 1; 8]], [[n + 2; 8], [n + 3; 8]], gas::BUNDLE_BASE);
+            for slot in b.envelopes.iter_mut() {
+                *slot = e.clone();
+            }
+            StubExecutor::bound(Transaction::shielded(7, b, Action::None))
+        };
+        for exact in [Some(W), None] {
+            let mut l = ledger();
+            l.set_envelope_bytes(exact);
+            l.set_height(10);
+            let bound = exact.unwrap_or(MAX_ENVELOPE_BYTES);
+            let refused = |got: usize| match exact {
+                Some(w) => Err(TxError::EnvelopeSize { expected: w, got }),
+                None => Err(TxError::EnvelopeTooLarge),
+            };
+            let mut n = 600;
+            for (policy, active) in [
+                (PqPolicy::unscheduled(), false),
+                (PqPolicy::unscheduled().with_kem_activation(Some(11)), false),
+                (PqPolicy::unscheduled().with_kem_activation(Some(10)), true),
+                (PqPolicy::unscheduled().with_kem_activation(Some(0)), true),
+            ] {
+                l.set_pq_policy(policy);
+                assert_eq!(l.kem_active(), active);
+                for s in [KemScheme::MlKem1024, KemScheme::XWingMlKem1024] {
+                    n += 10;
+                    let full = env(s, bound + s.envelope_overhead());
+                    let r = l.validate(&tx(&l, n, &full), &StubExecutor);
+                    if active {
+                        assert_eq!(r, Ok(()), "{s} {exact:?}");
+                        // One byte over its own bound is refused, naming that bound.
+                        let mut over = full.clone();
+                        over.body.push(0);
+                        let r = l.validate(&tx(&l, n + 5, &over), &StubExecutor);
+                        match exact {
+                            Some(w) => assert_eq!(r, Err(TxError::EnvelopeSize { expected: w + s.envelope_overhead(), got: over.len() })),
+                            None => assert_eq!(r, Err(TxError::EnvelopeTooLarge)),
+                        }
+                    } else {
+                        assert_eq!(r, Err(TxError::KemNotAllowed(s)), "{s} {exact:?} before the height");
+                        // Not saved by the height either way: the size error, as before.
+                        let mut over = full.clone();
+                        over.body.push(0);
+                        assert_eq!(l.validate(&tx(&l, n + 5, &over), &StubExecutor), refused(over.len()));
+                    }
+                    // ML-KEM-768 is untouched either way.
+                    let legacy = env(KemScheme::MlKem768, bound);
+                    assert_eq!(l.validate(&tx(&l, n + 7, &legacy), &StubExecutor), Ok(()));
+                }
+                // A tagged length under an unknown tag is no scheme's: no allowance.
+                let mut junk = env(KemScheme::MlKem1024, bound + 481);
+                junk.kem_ct[0] = 0x07;
+                n += 10;
+                assert_eq!(l.validate(&tx(&l, n, &junk), &StubExecutor), refused(junk.len()));
+            }
+        }
+    }
+
+    /// Issue #217: a mint recipient (`TokenMint`, payouts) may be an ML-KEM-1024 or hybrid
+    /// address only from the KEM activation; ML-KEM-768 at every height, and before it every
+    /// refusal keeps its error.
+    #[test]
+    fn a_tagged_kem_recipient_is_an_address_only_from_the_kem_height() {
+        use crate::kem::KemScheme;
+        use crate::ledger::tokens::{check_recipient, check_recipient_under, TokenError};
+        for s in KemScheme::ALL {
+            let a = crate::notes::ShieldedAddress { pk: [1; 8], kem_ek: s.encode(&vec![0; s.raw_ek_len()]) };
+            assert_eq!(check_recipient_under(&a, true), Ok(()), "{s}");
+            let before = check_recipient_under(&a, false);
+            if s.is_tagged() {
+                assert_eq!(before, Err(TxError::KemNotAllowed(s)));
+                assert_eq!(
+                    check_recipient(&a),
+                    Err(TokenError::BadRecipientKey { expected: crate::notes::KEM_EK_BYTES, got: s.ek_len() }),
+                    "the legacy-only rule (validator payouts' twin) is unchanged"
+                );
+            } else {
+                assert_eq!(before, Ok(()));
+            }
+        }
+        let short = crate::notes::ShieldedAddress { pk: [1; 8], kem_ek: vec![6; 32] };
+        assert_eq!(
+            check_recipient_under(&short, false),
+            Err(TxError::Token(TokenError::BadRecipientKey { expected: crate::notes::KEM_EK_BYTES, got: 32 }))
+        );
+        let junk = crate::notes::ShieldedAddress { pk: [1; 8], kem_ek: vec![7; 1569] };
+        assert!(check_recipient_under(&junk, true).is_err(), "an unknown tag is no address");
     }
 
     /// The one rule of the call-input envelope the chain does enforce, through a real ledger.

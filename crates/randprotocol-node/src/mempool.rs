@@ -5779,6 +5779,33 @@ mod tests {
 
     // ---- Private multisig phase 4: a multisig auth proof waits for the key (spec §3.5) ----------
 
+    /// Issue #217: a hybrid-KEM envelope on a chain with genesis `envelope_bytes` is refused
+    /// before the KEM activation as `KemNotAllowed` — not a size verdict, and not cached, since
+    /// the height makes the same bytes valid — and admitted from it.
+    #[test]
+    fn admission_refuses_a_kem_envelope_before_the_kem_height_without_caching_it() {
+        use randprotocol_core::kem::KemScheme;
+        use randprotocol_core::pq_policy::PqPolicy;
+        let mut l = ledger();
+        let w = randprotocol_core::notes::MEMO_ENVELOPE_BYTES;
+        l.set_envelope_bytes(Some(w));
+        let s = KemScheme::XWingMlKem1024;
+        let kem_ct = s.encode(&vec![9; s.raw_ct_len()]);
+        let body = w + s.envelope_overhead() - kem_ct.len() - 120;
+        let e = randprotocol_core::notes::Envelope { kem_ct, to_receiver: vec![1; 60], to_sender: vec![2; 60], body: vec![3; body] };
+        let mut tx = fixtures::bundle_tx(&l, [nf(1), nf(2)], [cm(1), cm(2)], fixtures::bundle_fee());
+        let b = tx.bundle.as_mut().unwrap();
+        for slot in b.envelopes.iter_mut() {
+            *slot = e.clone();
+        }
+        let tx = StubExecutor::bound(tx);
+        let refused = MempoolError::Invalid(TxError::KemNotAllowed(s));
+        assert_eq!(Mempool::new(10).insert(tx.clone(), &l, &StubExecutor).unwrap_err(), refused);
+        assert!(!crate::admission::is_permanent(&TxError::KemNotAllowed(s)));
+        l.set_pq_policy(PqPolicy::unscheduled().with_kem_activation(Some(0)));
+        assert!(Mempool::new(10).insert(tx, &l, &StubExecutor).is_ok());
+    }
+
     /// Crypto agility (issue #213): admission refuses a key or signature of a scheme its role
     /// may not use in the next block as the first thing `precheck` decides — before every gate
     /// that decodes a proof and before the verify worker sees the transaction — with the

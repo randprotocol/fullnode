@@ -1400,6 +1400,24 @@ pub fn check_recipient(recipient: &ShieldedAddress) -> Result<(), TokenError> {
     Ok(())
 }
 
+/// [`check_recipient`] with the KEM activation (issue #217, `Ledger::kem_active`): from it, a
+/// recipient whose `kem_ek` is an ML-KEM-1024 or hybrid key's encoding
+/// ([`crate::kem::KemScheme::of_ek`]) is an address too. Before it such a key is refused as
+/// [`TxError::KemNotAllowed`] (the height changes that verdict, so it is not a cached one), and
+/// every other key exactly as `check_recipient` refuses it.
+pub fn check_recipient_under(recipient: &ShieldedAddress, kem_active: bool) -> Result<(), TxError> {
+    let got = recipient.kem_ek.len();
+    match recipient.kem_scheme() {
+        _ if got == KEM_EK_BYTES => Ok(()),
+        Some(s) if kem_active => {
+            debug_assert!(s.is_tagged());
+            Ok(())
+        }
+        Some(s) => Err(TxError::KemNotAllowed(s)),
+        None => Err(TokenError::BadRecipientKey { expected: KEM_EK_BYTES, got }.into()),
+    }
+}
+
 /// The [`AssetId`] a native (non-bridged) token registers under: domain-separated over every
 /// field a registration commits to, plus a caller-chosen `salt` so the same declaration can still
 /// be made twice as two distinct assets. Built the same way `crate::bridge::asset_id` builds a
@@ -1622,7 +1640,7 @@ pub(super) fn validate(
                 // A recipient nobody can seal a note to is not an address — the payout rule of
                 // `staking::check_bond` and `aggregation::check_register`, here for the note this
                 // registration is about to append.
-                check_recipient(&m.recipient)?;
+                check_recipient_under(&m.recipient, ledger.kem_active())?;
             }
             // The state lookups. The id binds every declared field and the *whole* initial mint,
             // so the identical declaration twice is the same asset — and the second is refused
@@ -1675,7 +1693,7 @@ pub(super) fn validate(
                 return Err(TokenError::ZeroAmount.into());
             }
             // Byte-level too, and before the registry: the recipient is the note's owner.
-            check_recipient(recipient)?;
+            check_recipient_under(recipient, ledger.kem_active())?;
             // Registered, `Key`-authorised, at the nonce its row expects — the triple
             // `SetAuthority` shares (see [`key_authority`]).
             let (info, pk) = key_authority(registry, *asset, *nonce)?;

@@ -4621,6 +4621,9 @@ impl Node {
             ));
         }
         let height = self.hs.tip_ledger().height();
+        // Issue #217: an ML-KEM-1024 or hybrid address is sealable, but the chain admits its
+        // envelope only from the KEM activation — say so instead of pooling a refused mint.
+        faucet_kem_allowed(&self.hs.tip_ledger().pq_policy(), &to, height)?;
         let envelope_bytes = self.hs.tip_ledger().envelope_bytes();
         let domain = *self.hs.tip_ledger().binding_domain();
         let tx = faucet_mint_tx(&domain, self.gs.chain_id, envelope_bytes, &to, amount, height, &key, self.executor.as_ref())?;
@@ -6117,6 +6120,22 @@ impl Node {
             }
         }
         Ok(())
+    }
+}
+
+/// Issue #217: whether the chain admits a mint to `to` at `height` as far as its KEM scheme
+/// goes (`PqPolicy::kem_allowed`). An address of no scheme passes here and is refused, as
+/// before, when it is sealed.
+pub fn faucet_kem_allowed(
+    policy: &randprotocol_core::pq_policy::PqPolicy,
+    to: &ShieldedAddress,
+    height: u64,
+) -> std::result::Result<(), String> {
+    match to.kem_scheme() {
+        Some(s) if !policy.kem_allowed(s, height) => Err(format!(
+            "a {s} address is not admitted on this chain before the KEM activation height (pq_policy::PQ_KEM_HEIGHT)"
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -8382,6 +8401,46 @@ mod tests {
         }));
         let err = got.expect("the finding: sealing to a length-valid bad key panics").expect_err("refused");
         assert!(err.contains("not a valid ML-KEM-768 encapsulation key"), "{err}");
+        // Issue #217: the same for an ML-KEM-1024 and a hybrid key — length-valid (tagged) bytes
+        // that fail the modulus check are an error, not a panic inside the KEM.
+        use randprotocol_core::kem::KemScheme;
+        for (s, what) in [(KemScheme::MlKem1024, "ML-KEM-1024"), (KemScheme::XWingMlKem1024, "ML-KEM-1024")] {
+            to.kem_ek = s.encode(&vec![0xff; s.raw_ek_len()]);
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                faucet_mint_tx(gs.ledger.binding_domain(), gs.ledger.chain_id(), gs.ledger.envelope_bytes(), &to, 1_000, gs.ledger.height(), &key(1), &ex)
+            }));
+            let err = got.unwrap_or_else(|_| panic!("{s}: sealing to a bad key panics")).expect_err("refused");
+            assert!(err.contains(&format!("not a valid {what} encapsulation key")), "{s}: {err}");
+            // A wrong length under a tag is refused too.
+            to.kem_ek.pop();
+            let err = faucet_mint_tx(gs.ledger.binding_domain(), gs.ledger.chain_id(), gs.ledger.envelope_bytes(), &to, 1_000, gs.ledger.height(), &key(1), &ex)
+                .expect_err("refused");
+            assert!(err.contains("bytes"), "{s}: {err}");
+        }
+    }
+
+    /// Issue #217: a faucet mint to a valid ML-KEM-1024 or hybrid address seals (the envelope is
+    /// its scheme's, as long as the memo envelope plus the longer ciphertext), and the node refuses
+    /// it before the KEM activation and passes it from it; ML-KEM-768 at every height.
+    #[test]
+    fn a_faucet_mint_to_a_tagged_kem_address_waits_for_the_kem_height() {
+        use randprotocol_core::kem::KemScheme;
+        use randprotocol_core::pq_policy::PqPolicy;
+        let ex = ZkExecutor::new(randprotocol_zkvm::machine::FriProfile::Test);
+        let gs = crate::storage::fixtures::genesis(1);
+        let vk = randprotocol_zkvm::notes::SpendKey([4; 8]).viewing_key();
+        for s in KemScheme::ALL {
+            let to = randprotocol_zkvm::pq_kem::address_of(&vk, s);
+            let unset = faucet_kem_allowed(&PqPolicy::unscheduled(), &to, 1_000);
+            assert_eq!(unset.is_ok(), !s.is_tagged(), "{s}: {unset:?}");
+            assert!(faucet_kem_allowed(&PqPolicy::unscheduled().with_kem_activation(Some(5)), &to, 5).is_ok());
+            let memo = Some(randprotocol_core::notes::MEMO_ENVELOPE_BYTES);
+            let tx = faucet_mint_tx(gs.ledger.binding_domain(), gs.ledger.chain_id(), memo, &to, 1_000, 1, &key(1), &ex).unwrap();
+            let randprotocol_core::Action::Mint { envelope, cm, .. } = &tx.action else { panic!("a mint") };
+            assert_eq!(envelope.len(), randprotocol_core::notes::MEMO_ENVELOPE_BYTES + s.envelope_overhead(), "{s}");
+            let keys = randprotocol_zkvm::pq_kem::ScanKeys::of(&vk);
+            assert_eq!(keys.open_as_receiver(envelope, *cm).map(|(_, n)| n.amount), Some(1_000), "{s}");
+        }
     }
 
     /// The 2026-09-27 reviews' coverage gap: nothing caught a panic inside proof verification,

@@ -256,7 +256,7 @@ mkdir -p "$DST/src" "$DST/tests"
 rsync -a --delete --exclude target --exclude .git --exclude Cargo.lock --exclude rust-toolchain.toml \
       --exclude executor.rs --exclude codec.rs --exclude guests.rs --exclude asm.rs \
       --exclude address.rs --exclude arx.rs --exclude call_envelope.rs --exclude hidden.rs --exclude auth.rs \
-      --exclude perps.rs \
+      --exclude perps.rs --exclude pq_kem.rs \
       --exclude lib.rs --exclude main.rs "$SRC/src/" "$DST/src/"
 # Tests: the node-side suites above are this side's. `agents_counts.rs` (constraint set 11) counts
 # circuits' own `research/AGENTS.md`, which is not vendored, so it is not copied either.

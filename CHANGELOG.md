@@ -75,6 +75,20 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
   `rand-genesis-3`, `rand-bridge-pq-rotate-pq-3`/`-4`). All-legacy lists are unchanged byte for
   byte.
 
+- **KEM agility: ML-KEM-1024 and X25519 + ML-KEM-1024 for addresses and note envelopes**
+  (issue #217; [`docs/pq-schemes.md`](docs/pq-schemes.md#kem-schemes-viewing-keys-and-note-envelopes)).
+  A `kem_ek` / `kem_ct` of 1 184 / 1 088 bytes is legacy ML-KEM-768 (`0x01`, never tagged).
+  ML-KEM-1024 is `0x02 ‖ raw` and the hybrid is `0x03 ‖ raw`. The hybrid secret is
+  `SHA3-256(ss_mlkem ‖ ss_x25519 ‖ ct_x25519 ‖ pk_x25519 ‖ "rand-xwing-1")`. No circuit or guest
+  reads the KEM bytes. The ledger rules that see them (the note-envelope size; mint, payout and
+  vesting recipient keys) admit the new schemes only behind **`PQ_KEM_HEIGHT`, unset**, and
+  before it refuse them as `KemNotAllowed`, which is not cached. Validator and aggregator payout
+  addresses and the bridge fee recipient stay ML-KEM-768. Node scanning (`rand_getViewingNotes`)
+  opens all three schemes at every height. The per-call leaf cap is now a cost budget (a
+  1024 leaf costs 1.6× a 768 leaf, a hybrid leaf 2.6×). Measured decapsulation: 20.6 / 31.3 /
+  52.6 µs. `rand_mint` takes any scheme's address, and the RPC address limit is 2 400
+  characters. Wallet support (the clients repository) is a follow-up.
+
 ## v0.8.9 — 2026-11-29 (chain 22, **fork at block 900 000**: the hardening fork; same genesis, rolled host by host before the height)
 
 The release notes — the seven rules, the operator steps and the rollback — are

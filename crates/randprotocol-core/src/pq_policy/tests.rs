@@ -564,3 +564,25 @@ fn the_report_lists_non_hybrid_custody_keys_once_the_hybrid_height_is_scheduled(
     assert_eq!(listed, vec!["w", "pause key"]);
     assert!(level3_only.keys.iter().all(|k| k.needs == "level3"));
 }
+
+/// Issue #217: the KEM activation is its own height. Unset, only ML-KEM-768 is allowed at every
+/// height; set, the ML-KEM-1024 schemes from it on; the signature activation does not move it.
+#[test]
+fn the_kem_schemes_are_allowed_only_from_the_kem_height() {
+    use crate::kem::KemScheme;
+    assert_eq!(PQ_KEM_HEIGHT, None, "nothing activates by itself");
+    assert_eq!(PqPolicy::unscheduled().kem_activation(), None);
+    for h in [0, 1, 900_000, u64::MAX] {
+        assert!(PqPolicy::unscheduled().kem_allowed(KemScheme::MlKem768, h));
+        assert!(!PqPolicy::unscheduled().kem_allowed(KemScheme::MlKem1024, h));
+        assert!(!PqPolicy::unscheduled().kem_allowed(KemScheme::XWingMlKem1024, h));
+        assert!(!PqPolicy::with_activation(Some(0)).kem_active(h), "the signature height is not the KEM height");
+    }
+    let p = PqPolicy::unscheduled().with_kem_activation(Some(100));
+    assert_eq!(p.activation(), PqPolicy::unscheduled().activation());
+    for s in KemScheme::ALL {
+        assert_eq!(p.kem_allowed(s, 99), !s.is_tagged());
+        assert!(p.kem_allowed(s, 100));
+        assert!(p.kem_allowed(s, 101));
+    }
+}

@@ -195,6 +195,15 @@ pub fn custody_accounts(genesis_hex: &str) -> Vec<[u8; 32]> {
         })
         .collect()
 }
+/// The KEM activation height (issue #217): from this block on (the block at it included) the
+/// ledger admits ML-KEM-1024 and X25519+ML-KEM-1024 addresses and envelopes wherever it admits an
+/// ML-KEM-768 one that a rule length-checks — note envelopes, mint and payout recipients, vesting
+/// claims ([`PqPolicy::kem_allowed`]). `None` is "unscheduled": ML-KEM-768 only, chain 22 byte
+/// for byte. Validator and aggregator payout addresses and the bridge fee recipient stay
+/// ML-KEM-768 at every height (their preimages are fixed-width; `docs/pq-schemes.md`).
+///
+/// Node-side scanning and trial decryption read every scheme regardless of this height.
+pub const PQ_KEM_HEIGHT: Option<u64> = None;
 
 /// What a key does on this chain. Every place a key enters state or signs maps to exactly one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -240,51 +249,56 @@ impl KeyRole {
 }
 
 /// The scheme policy a ledger (or a node component) runs with: the activation height, the
-/// level-3 height and the custody-hybrid height, nothing else. A chain's ledger takes
-/// [`PqPolicy::for_genesis`] (its rows in [`PQ_AGILITY_ACTIVATIONS`], [`PQ_LEVEL3_ACTIVATIONS`] and
-/// [`PQ_CUSTODY_HYBRID_ACTIVATIONS`]); a devnet or a test passes its own
-/// ([`PqPolicy::with_activation`], [`PqPolicy::with_level3`], [`PqPolicy::with_hybrid`]).
+/// level-3 height, the custody-hybrid height and the KEM height, nothing else. A chain's ledger
+/// takes [`PqPolicy::for_genesis`] (its rows in [`PQ_AGILITY_ACTIVATIONS`],
+/// [`PQ_LEVEL3_ACTIVATIONS`] and [`PQ_CUSTODY_HYBRID_ACTIVATIONS`], and [`PQ_KEM_HEIGHT`]); a
+/// devnet or a test passes its own ([`PqPolicy::with_activation`], [`PqPolicy::with_level3`],
+/// [`PqPolicy::with_hybrid`], [`PqPolicy::with_kem_activation`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct PqPolicy {
     activation: Option<u64>,
     level3: Option<u64>,
     #[serde(default)]
     hybrid: Option<u64>,
+    /// The KEM activation ([`PQ_KEM_HEIGHT`]); independent of the signature ones.
+    #[serde(default)]
+    kem_activation: Option<u64>,
 }
 
 impl PqPolicy {
-    /// Nothing scheduled: Dilithium2 only, no level-3 and no custody-hybrid rule, at every
-    /// height — every chain without a row, and a ledger before `Genesis::build` has set its
+    /// Nothing scheduled: Dilithium2 and ML-KEM-768 only, no level-3 and no custody-hybrid rule,
+    /// at every height — every chain without a row, and a ledger before `Genesis::build` has set its
     /// chain's policy.
     pub const fn unscheduled() -> PqPolicy {
-        PqPolicy { activation: None, level3: None, hybrid: None }
+        PqPolicy { activation: None, level3: None, hybrid: None, kem_activation: None }
     }
 
     /// This build's policy for the chain whose genesis hash is `genesis_hex`: its rows in
     /// [`PQ_AGILITY_ACTIVATIONS`], [`PQ_LEVEL3_ACTIVATIONS`] and [`PQ_CUSTODY_HYBRID_ACTIVATIONS`],
-    /// unscheduled where it has none.
+    /// unscheduled where it has none, and the KEM height [`PQ_KEM_HEIGHT`].
     pub fn for_genesis(genesis_hex: &str) -> PqPolicy {
         PqPolicy::with_activation(pq_agility_activation(genesis_hex))
             .with_level3(pq_level3_activation(genesis_hex))
             .with_hybrid(pq_custody_hybrid_activation(genesis_hex))
+            .with_kem_activation(PQ_KEM_HEIGHT)
     }
 
-    /// A policy activating at `activation` (`None`: never), with no level-3 or hybrid height — a
-    /// devnet's or a test's.
+    /// A policy activating at `activation` (`None`: never), with no level-3, hybrid or KEM
+    /// height — a devnet's or a test's. [`PqPolicy::with_kem_activation`] sets the KEM one.
     pub const fn with_activation(activation: Option<u64>) -> PqPolicy {
-        PqPolicy { activation, level3: None, hybrid: None }
+        PqPolicy { activation, level3: None, hybrid: None, kem_activation: None }
     }
 
     /// This policy with the level-3 height `level3` (`None`: never). Level 3 is in force only
     /// where the policy is also active ([`PqPolicy::level3_active`]).
     pub const fn with_level3(self, level3: Option<u64>) -> PqPolicy {
-        PqPolicy { activation: self.activation, level3, hybrid: self.hybrid }
+        PqPolicy { level3, ..self }
     }
 
     /// This policy with the custody-hybrid height `hybrid` (`None`: never). In force only where
     /// level 3 is too ([`PqPolicy::hybrid_active`]).
     pub const fn with_hybrid(self, hybrid: Option<u64>) -> PqPolicy {
-        PqPolicy { activation: self.activation, level3: self.level3, hybrid }
+        PqPolicy { hybrid, ..self }
     }
 
     /// The custody-hybrid height, `None` when unscheduled.
@@ -295,6 +309,30 @@ impl PqPolicy {
     /// Whether the block at `height` is at or past the custody-hybrid height (and level 3).
     pub fn hybrid_active(&self, height: u64) -> bool {
         self.level3_active(height) && self.hybrid.is_some_and(|h| height >= h)
+    }
+
+    /// This policy with the KEM schemes activating at `kem_activation` (`None`: never).
+    pub const fn with_kem_activation(self, kem_activation: Option<u64>) -> PqPolicy {
+        PqPolicy { kem_activation, ..self }
+    }
+
+    /// The KEM activation height, `None` when unscheduled.
+    pub const fn kem_activation(&self) -> Option<u64> {
+        self.kem_activation
+    }
+
+    /// Whether the block at `height` is at or past the KEM activation height.
+    pub fn kem_active(&self, height: u64) -> bool {
+        self.kem_activation.is_some_and(|a| height >= a)
+    }
+
+    /// Whether the ledger admits `scheme`'s addresses and envelopes in the block at `height`:
+    /// ML-KEM-768 always, the ML-KEM-1024 schemes from the KEM activation.
+    pub fn kem_allowed(&self, scheme: crate::kem::KemScheme, height: u64) -> bool {
+        match scheme {
+            crate::kem::KemScheme::MlKem768 => true,
+            crate::kem::KemScheme::MlKem1024 | crate::kem::KemScheme::XWingMlKem1024 => self.kem_active(height),
+        }
     }
 
     /// The activation height, `None` when unscheduled.

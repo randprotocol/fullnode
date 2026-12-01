@@ -24,6 +24,7 @@ use randprotocol_core::notes::{creator_of, Creator, Envelope, Word8};
 use randprotocol_core::{Action, Transaction};
 use randprotocol_zkvm::address::envelope_from_core;
 use randprotocol_zkvm::notes::{Note, ViewingKey};
+use randprotocol_zkvm::pq_kem::ScanKeys;
 use randprotocol_zkvm::viewing::TxKey;
 use std::collections::BTreeMap;
 
@@ -37,7 +38,30 @@ pub const MAX_VIEWING_KEYS: usize = 64;
 /// decapsulation plus up to two AEAD opens, so this bounds one request at well under a second of
 /// work; a rescan longer than the cap completes over several calls, with the reply's
 /// `scanned_index`/`complete` saying how far it got.
+///
+/// Issue #217: the cap is also a **cost** budget. A leaf sealed under ML-KEM-1024 or the hybrid
+/// costs more to try than an ML-KEM-768 one ([`leaf_cost`]), and one call spends at most
+/// `MAX_SCAN_ROWS × leaf_cost(ML-KEM-768)` — exactly today's bound on a chain of 768 leaves,
+/// fewer leaves when the costlier schemes appear.
 pub const MAX_SCAN_ROWS: u64 = 10_000;
+
+/// What trying one leaf costs, in tenths of an ML-KEM-768 leaf (issue #217): one decapsulation
+/// of the scheme its `kem_ct` names (never all three) plus the AEAD opens. From the release-mode
+/// decapsulation times in `docs/pq-schemes.md` (Apple M4 Max, `pq_kem`'s ignored `measure` test),
+/// rounded up: per leaf tried and not opened, ML-KEM-768 ≈ 21 µs, ML-KEM-1024 ≈ 32 µs (×1.6),
+/// the hybrid ≈ 53 µs (×2.6). A `kem_ct` no scheme reads costs nothing to refuse but is charged
+/// as a 768 leaf, so junk cannot stretch a call.
+pub fn leaf_cost(e: &Envelope) -> u64 {
+    use randprotocol_core::kem::KemScheme;
+    match KemScheme::of_ct(&e.kem_ct) {
+        Some(KemScheme::MlKem768) | None => LEAF_COST_768,
+        Some(KemScheme::MlKem1024) => 16,
+        Some(KemScheme::XWingMlKem1024) => 26,
+    }
+}
+
+/// [`leaf_cost`] of an ML-KEM-768 leaf — the unit [`MAX_SCAN_ROWS`] was set in.
+pub const LEAF_COST_768: u64 = 10;
 
 /// What one leaf turned out to be for an imported key — the two rows of
 /// `randprotocol_zkvm::viewing::Role` a party's own key can produce.
@@ -261,9 +285,15 @@ impl Registry {
 /// a receipt: the bundle guest forces every input's owner to the derived `pk_self`, so no proof
 /// can ever spend it.
 pub fn classify(vk: &ViewingKey, cm: Word8, envelope: &Envelope) -> Option<(Role, Note, Option<String>)> {
+    classify_with(&ScanKeys::of(vk), vk.pk(), cm, envelope)
+}
+
+/// [`classify`] under keys derived once ([`ScanKeys`], every KEM scheme: issue #217) — what a
+/// scan opening leaf after leaf calls. `pk` is the viewing key's own.
+pub fn classify_with(keys: &ScanKeys, pk: Word8, cm: Word8, envelope: &Envelope) -> Option<(Role, Note, Option<String>)> {
     let env = envelope_from_core(envelope);
-    if let Some((key, note)) = env.open_as_receiver(cm, vk) {
-        if note.pk == vk.pk() {
+    if let Some((key, note)) = keys.open_as_receiver(envelope, cm) {
+        if note.pk == pk {
             return Some((Role::Received, note, env.memo(cm, &key)));
         }
     }
@@ -274,8 +304,8 @@ pub fn classify(vk: &ViewingKey, cm: Word8, envelope: &Envelope) -> Option<(Role
     // note's creator field says who made it: this party (the bundle proof binds `from` to the
     // spender's `pk`), nobody the chain can name (an action's note, `from` a chain-fixed word),
     // or another key — which is not a row of this party's at all.
-    if let Some((key, note)) = env.open_as_sender(cm, vk) {
-        let role = match creator_of(&note.from, &vk.pk()) {
+    if let Some((key, note)) = keys.open_as_sender(envelope, cm) {
+        let role = match creator_of(&note.from, &pk) {
             Creator::Own => Role::Sent,
             Creator::Chain => Role::SentUnverified,
             Creator::Other => return None,
@@ -300,8 +330,20 @@ pub fn advance(storage: &Storage, import: &mut Import, max_rows: u64) -> Result<
     if want == 0 {
         return Ok(());
     }
-    for (index, row) in storage.notes_from(import.scanned_index, want as usize)? {
-        if let Some((role, note, memo)) = classify(&import.vk, row.cm, &row.envelope) {
+    // Issue #217: the keys of every KEM scheme, derived once for the call, and the cost budget
+    // (`leaf_cost`): `max_rows` ML-KEM-768 leaves' worth. The first leaf is always tried, so a
+    // call always makes progress.
+    let keys = ScanKeys::of(&import.vk);
+    let pk = import.vk.pk();
+    let mut budget = max_rows.saturating_mul(LEAF_COST_768);
+    let first = import.scanned_index;
+    for (index, row) in storage.notes_from(first, want as usize)? {
+        let cost = leaf_cost(&row.envelope);
+        if cost > budget && index != first {
+            break;
+        }
+        budget = budget.saturating_sub(cost);
+        if let Some((role, note, memo)) = classify_with(&keys, pk, row.cm, &row.envelope) {
             import.notes.push(ViewingNote { index, cm: row.cm, height: row.height, role, note, memo });
         }
         import.scanned_index = index + 1;
@@ -731,6 +773,94 @@ mod tests {
         }
         advance(&storage, &mut slow, 1).unwrap();
         assert_eq!(slow.notes.len(), 3, "the same three rows, gathered incrementally");
+    }
+
+    /// Issue #217: one block whose four outputs are sealed under the three KEM schemes — Alice
+    /// receives under ML-KEM-768, ML-KEM-1024 and the hybrid, Bob under the hybrid — on a chain
+    /// without `envelope_bytes` (the at-most rule admits each). A scan opens every scheme: Alice
+    /// finds her three receipts and the note she sent Bob, Bob his receipt and the three he sent.
+    /// The per-call budget charges each leaf its scheme's cost.
+    fn chain_with_mixed_kem_notes() -> (tempfile::TempDir, Storage, [Note; 4]) {
+        use randprotocol_core::kem::KemScheme;
+        use randprotocol_zkvm::pq_kem;
+        let gs = genesis_with(7, vec![alloc_note(20, 1_000)]);
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        storage.init_genesis(&gs).unwrap();
+        let mut ledger = gs.ledger.clone();
+        let notes = [
+            note_for(&alice(), &bob(), 100),
+            note_for(&alice(), &bob(), 200),
+            note_for(&alice(), &bob(), 300),
+            note_for(&bob(), &alice(), 400),
+        ];
+        let to = [
+            pq_kem::address_of(&alice(), KemScheme::MlKem768),
+            pq_kem::address_of(&alice(), KemScheme::MlKem1024),
+            pq_kem::address_of(&alice(), KemScheme::XWingMlKem1024),
+            pq_kem::address_of(&bob(), KemScheme::XWingMlKem1024),
+        ];
+        let mut b = fixtures::bundle(&ledger, [[51; 8], [52; 8]], [notes[0].commitment(), notes[1].commitment()], bundle_fee());
+        for (i, n) in notes.iter().enumerate() {
+            b.commitments[i] = n.commitment();
+            let sender = if i == 3 { alice() } else { bob() };
+            b.envelopes[i] = seal_note(&sender, &to[i], n, &TxKey([60 + i as u8; 32])).unwrap();
+        }
+        // The stub proof binds the commitments just replaced: re-make it (`fixtures::bundle`'s
+        // own last step).
+        use randprotocol_core::confidential::ConfidentialExecutor as _;
+        let d = StubExecutor.bundle_digest(&b.digest_input());
+        b.proof = StubExecutor::make_bundle_proof(&fixtures::HC, &d, &[0; 8]);
+        let tx = randprotocol_core::confidential::StubExecutor::bound(Transaction::shielded(gs.chain_id, b, Action::None));
+        let b1 = make_block(&gs.block, &mut ledger, vec![tx], &key(1));
+        storage.commit(std::slice::from_ref(&b1), &ledger, &[], &StubExecutor).unwrap();
+        (dir, storage, notes)
+    }
+
+    #[test]
+    fn a_scan_opens_notes_under_every_kem_scheme() {
+        let (_d, storage, notes) = chain_with_mixed_kem_notes();
+        let mut a = Import { vk: alice(), rescan_from_height: 0, scanned_index: 0, notes: Vec::new() };
+        advance(&storage, &mut a, MAX_SCAN_ROWS).unwrap();
+        let got: Vec<(u64, Role, Note)> = a.notes.iter().map(|n| (n.index, n.role, n.note)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, Role::Received, notes[0]),
+                (2, Role::Received, notes[1]),
+                (3, Role::Received, notes[2]),
+                (4, Role::Sent, notes[3]),
+            ]
+        );
+        let mut b = Import { vk: bob(), rescan_from_height: 0, scanned_index: 0, notes: Vec::new() };
+        advance(&storage, &mut b, MAX_SCAN_ROWS).unwrap();
+        let got: Vec<(u64, Role)> = b.notes.iter().map(|n| (n.index, n.role)).collect();
+        assert_eq!(got, vec![(1, Role::Sent), (2, Role::Sent), (3, Role::Sent), (4, Role::Received)]);
+        // A stranger opens none of them.
+        let mut c = Import { vk: key_vk(3), rescan_from_height: 0, scanned_index: 0, notes: Vec::new() };
+        advance(&storage, &mut c, MAX_SCAN_ROWS).unwrap();
+        assert!(c.notes.is_empty());
+    }
+
+    #[test]
+    fn the_per_call_budget_charges_each_leaf_its_schemes_cost() {
+        let (_d, storage, _notes) = chain_with_mixed_kem_notes();
+        let costs: Vec<u64> = storage.notes_from(0, 10).unwrap().iter().map(|(_, r)| leaf_cost(&r.envelope)).collect();
+        assert_eq!(costs, vec![LEAF_COST_768, LEAF_COST_768, 16, 26, 26], "placeholder, 768, 1024, hybrid, hybrid");
+        // Two 768 leaves' budget (20): from leaf 1, the 768 leaf (10) fits and the 1024 one (16)
+        // does not; then the 1024 leaf alone; then a hybrid leaf, tried although it is over the
+        // budget because a call always makes progress.
+        let mut a = Import { vk: alice(), rescan_from_height: 0, scanned_index: 1, notes: Vec::new() };
+        for want in [2, 3, 4, 5] {
+            advance(&storage, &mut a, 2).unwrap();
+            assert_eq!(a.scanned_index, want);
+        }
+        assert_eq!(a.notes.len(), 4, "the same rows as one unbounded call");
+        // With only ML-KEM-768 leaves the budget is exactly `max_rows` leaves, as before.
+        let (_d2, legacy, ..) = chain_with_sealed_notes();
+        let mut l = Import { vk: alice(), rescan_from_height: 0, scanned_index: 0, notes: Vec::new() };
+        advance(&legacy, &mut l, 3).unwrap();
+        assert_eq!(l.scanned_index, 3);
     }
 
     #[test]

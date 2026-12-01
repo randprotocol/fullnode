@@ -51,7 +51,10 @@ const MAX_BATCH: usize = 20;
 
 /// The longest string any RPC parameter may offer as a shielded address (spec ruling 3). See
 /// `parse_shielded` for why this is checked before the address is parsed rather than after.
-const MAX_ADDRESS_CHARS: usize = 2000;
+///
+/// Issue #217: 2 400, up from 2 000, so the hybrid address fits — 2 236 characters for 32 + 1 601
+/// bytes (ML-KEM-1024: 2 192; ML-KEM-768: 1 666).
+const MAX_ADDRESS_CHARS: usize = 2400;
 
 /// The most receipts one `rand_getReceipts` page may return; an out-of-range `limit` is clamped
 /// to it rather than refused.
@@ -1766,7 +1769,9 @@ fn parse_hash(params: &Value, idx: usize) -> Result<Hash, RpcError> {
 /// string before it ever looks at the decoded length, and base58 decoding is quadratic in the
 /// input. This runs on a tokio worker shared with the node loop, so an unbounded parameter would
 /// let one request stall consensus. A real address is `rand1` plus ~1663 base58 characters
-/// (32-byte `pk` + a 1184-byte ML-KEM-768 encapsulation key), so 2000 is generous.
+/// (32-byte `pk` + a 1184-byte ML-KEM-768 encapsulation key), and 2 236 for the largest KEM
+/// scheme's (issue #217), so 2 400 is enough. Every KEM scheme's address parses
+/// (`ShieldedAddress::parse_any`); whether the chain admits it yet is the ledger's rule.
 fn parse_shielded(params: &Value, idx: usize) -> Result<ShieldedAddress, RpcError> {
     let s: String = param(params, idx, "address")?;
     if s.len() > MAX_ADDRESS_CHARS {
@@ -1775,7 +1780,7 @@ fn parse_shielded(params: &Value, idx: usize) -> Result<ShieldedAddress, RpcErro
             s.len()
         )));
     }
-    ShieldedAddress::parse(&s).map_err(|e| RpcError::invalid_params(format!("address: {e}")))
+    ShieldedAddress::parse_any(&s).map_err(|e| RpcError::invalid_params(format!("address: {e}")))
 }
 
 /// #152: a hex body, with or without `0x` — `rand_sendTransaction`'s transaction, 5.8 MB of hex for a
@@ -5750,6 +5755,12 @@ pub(crate) mod tests {
         let good = randprotocol_zkvm::address::address_of(&randprotocol_zkvm::notes::SpendKey([7; 8]).viewing_key()).to_string();
         assert!(good.len() < MAX_ADDRESS_CHARS, "a real address is {} characters", good.len());
         assert!(ShieldedAddress::parse(&good).is_ok());
+        // Issue #217: every KEM scheme's address fits under the cap and parses.
+        for s in randprotocol_core::kem::KemScheme::ALL {
+            let a = randprotocol_zkvm::pq_kem::address_of(&randprotocol_zkvm::notes::SpendKey([7; 8]).viewing_key(), s).to_string();
+            assert!(a.len() < MAX_ADDRESS_CHARS, "a {s} address is {} characters", a.len());
+            assert_eq!(ShieldedAddress::parse_any(&a).unwrap().kem_scheme(), Some(s));
+        }
     }
 
     #[tokio::test]

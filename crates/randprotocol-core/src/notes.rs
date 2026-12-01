@@ -324,13 +324,33 @@ impl ShieldedAddress {
         crate::fingerprint::Fingerprint::of_raw(&raw)
     }
 
+    /// An ML-KEM-768 address — the only kind every rule of chain 22 admits, and the only kind
+    /// a genesis file, a stored state blob or a payout field parses to. [`ShieldedAddress::parse_any`]
+    /// reads the other KEM schemes too (issue #217).
     pub fn parse(s: &str) -> Result<ShieldedAddress, AddressError> {
+        let a = ShieldedAddress::parse_any(s)?;
+        if a.kem_ek.len() != KEM_EK_BYTES {
+            return Err(AddressError::Length(32 + a.kem_ek.len()));
+        }
+        Ok(a)
+    }
+
+    /// An address under any KEM scheme ([`crate::kem::KemScheme`]): `pk` then a `kem_ek` whose
+    /// encoding names a scheme. Where the address may be used is the ledger's question
+    /// ([`crate::pq_policy::PqPolicy::kem_allowed`]); this only reads it.
+    pub fn parse_any(s: &str) -> Result<ShieldedAddress, AddressError> {
         let rest = s.strip_prefix(ADDRESS_PREFIX).ok_or(AddressError::Prefix)?;
         let raw = bs58::decode(rest).into_vec().map_err(|_| AddressError::Base58)?;
-        if raw.len() != 32 + KEM_EK_BYTES {
+        if raw.len() < 32 || crate::kem::KemScheme::of_ek(&raw[32..]).is_none() {
             return Err(AddressError::Length(raw.len()));
         }
         Ok(ShieldedAddress { pk: word8_from_bytes(&raw[..32]).unwrap(), kem_ek: raw[32..].to_vec() })
+    }
+
+    /// The KEM scheme this address's `kem_ek` is encoded under, `None` for bytes no scheme
+    /// reads.
+    pub fn kem_scheme(&self) -> Option<crate::kem::KemScheme> {
+        crate::kem::KemScheme::of_ek(&self.kem_ek)
     }
 }
 
@@ -564,6 +584,28 @@ mod tests {
         assert_eq!(ShieldedAddress::parse("rand10OIl").unwrap_err(), AddressError::Base58);
         let short = format!("{ADDRESS_PREFIX}{}", bs58::encode([1u8; 40]).into_string());
         assert_eq!(ShieldedAddress::parse(&short).unwrap_err(), AddressError::Length(40));
+    }
+
+    /// Issue #217: `parse` stays ML-KEM-768-only (every genesis and state field reads through
+    /// it); `parse_any` reads the tagged schemes too, and both agree on a legacy address.
+    #[test]
+    fn parse_any_reads_every_kem_scheme_and_parse_only_the_legacy_one() {
+        use crate::kem::KemScheme;
+        for s in KemScheme::ALL {
+            let a = ShieldedAddress { pk: [3; 8], kem_ek: s.encode(&vec![5; s.raw_ek_len()]) };
+            let text = a.to_string();
+            assert_eq!(ShieldedAddress::parse_any(&text), Ok(a.clone()), "{s}");
+            assert_eq!(a.kem_scheme(), Some(s));
+            if s.is_tagged() {
+                assert_eq!(ShieldedAddress::parse(&text), Err(AddressError::Length(32 + s.ek_len())), "{s}");
+            } else {
+                assert_eq!(ShieldedAddress::parse(&text), Ok(a), "{s}");
+            }
+        }
+        let wrong_tag = format!("{ADDRESS_PREFIX}{}", bs58::encode([[0u8; 32].as_slice(), &[9u8; 1569]].concat()).into_string());
+        assert_eq!(ShieldedAddress::parse_any(&wrong_tag), Err(AddressError::Length(32 + 1569)));
+        let short = format!("{ADDRESS_PREFIX}{}", bs58::encode([1u8; 20]).into_string());
+        assert_eq!(ShieldedAddress::parse_any(&short), Err(AddressError::Length(20)));
     }
 
     /// Naive reference: hash every level over the padded leaf list.

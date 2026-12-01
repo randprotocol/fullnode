@@ -642,7 +642,7 @@ fn check_payouts(ledger: &Ledger, pays: &[Payout]) -> Result<(), TxError> {
         if p.amount >= MAX_NOTE_VALUE {
             return Err(ProgramStateError::PayoutTooLarge(p.amount).into());
         }
-        tokens::check_recipient(&p.recipient)?;
+        tokens::check_recipient_under(&p.recipient, ledger.kem_active())?;
         if p.asset != 0 {
             ledger.tokens().and_then(|t| t.get(p.asset)).ok_or(TokenError::UnknownToken(p.asset))?;
         }

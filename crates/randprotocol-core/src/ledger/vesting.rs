@@ -530,11 +530,18 @@ fn check_nonce(e: &Entry, nonce: u64) -> Result<(), VestingError> {
 }
 
 /// A recipient nobody can seal a note to is not an address (the register's payout rule).
-fn check_to(to: &ShieldedAddress) -> Result<(), VestingError> {
-    if to.kem_ek.len() != KEM_EK_BYTES {
-        return Err(VestingError::BadRecipient);
+///
+/// Issue #217: from the KEM activation an ML-KEM-1024 or hybrid address is one too (the entry's
+/// state bytes length-prefix the key, so a longer one is unambiguous there).
+/// Before the activation such a key is [`TxError::KemNotAllowed`] (not a cached verdict); every
+/// other wrong key is `BadRecipient`, as before.
+fn check_to(to: &ShieldedAddress, kem_active: bool) -> Result<(), TxError> {
+    match to.kem_scheme() {
+        _ if to.kem_ek.len() == KEM_EK_BYTES => Ok(()),
+        Some(_) if kem_active => Ok(()),
+        Some(s) => Err(TxError::KemNotAllowed(s)),
+        None => Err(VestingError::BadRecipient.into()),
     }
-    Ok(())
 }
 
 fn net(amount: u64) -> Result<u64, VestingError> {
@@ -581,7 +588,7 @@ fn check_claim(
     let e = entry(ledger, id)?;
     check_nonce(e, nonce)?;
     net(amount)?;
-    check_to(to)?;
+    check_to(to, ledger.kem_active())?;
     let available = claimable(e, ledger.timestamp_ms(), ledger.epoch());
     if amount > available {
         return Err(VestingError::NotYetVested { available, want: amount }.into());
@@ -648,7 +655,7 @@ fn check_revoke(
         return Err(VestingError::NotRevocable.into());
     }
     net(amount)?;
-    check_to(to)?;
+    check_to(to, ledger.kem_active())?;
     if e.treasury.as_ref() != Some(to) {
         return Err(VestingError::NotTheTreasury.into());
     }
