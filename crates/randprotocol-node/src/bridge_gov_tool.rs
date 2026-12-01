@@ -8,7 +8,7 @@
 //! - **message** prints the hex rotation message for the chain's current `rotation_nonce`
 //!   (read from the node) in the chain's binding domain (BIND-1) — what every signer should see
 //!   and compare before signing;
-//! - **sign** signs it with one Dilithium2 key file and prints `index:signature` — a current PQ
+//! - **sign** signs it with one key file (its own scheme, issue #214) and prints `index:signature` — a current PQ
 //!   guardian's key for the quorum (its index in the current set), or a NEW key for the proof of
 //!   possession (its index in the new set; 0 for a pause key);
 //! - **submit** assembles the action from the collected lines and sends it: the V2 action
@@ -203,6 +203,35 @@ mod tests {
         let pause = Keypair::from_seed([0x7f; 32]).unwrap();
         let line = sign_line(&pause, 0, &cancel_message(l.binding_domain(), l.chain_id(), nonce, RotationKind::PauseKey), l.bridge().unwrap().pause_key.as_ref()).unwrap();
         assert_eq!(submit(&l, assemble_cancel(RotationKind::PauseKey, nonce, &line).unwrap()), Ok(()));
+    }
+
+    /// Issue #214: the tool signs with whatever scheme a key file holds. On a ledger at level 3
+    /// the legacy guardians' quorum rotates in six ML-DSA-65 guardians, whose possession lines are
+    /// ML-DSA-65 signatures; the same rotation to six new Dilithium2 keys is refused, naming the
+    /// role. Under this build's policy (nothing scheduled) the tagged rotation is refused as it
+    /// was before.
+    #[test]
+    fn the_signing_tool_rotates_in_ml_dsa_65_guardians_at_level3() {
+        use randprotocol_core::crypto::SigScheme;
+        use randprotocol_core::pq_policy::{Level3Role, PqPolicy, PqPolicyError};
+        let mut l = ledger(RotationRules { delay_secs: None, needs_possession: Some(true) });
+        let old = pq_keys();
+        let rotate = |l: &Ledger, scheme: SigScheme| {
+            let new: Vec<Keypair> = (0..6u8).map(|i| Keypair::from_seed_with(scheme, [0xb0 + i; 32]).unwrap()).collect();
+            let new_pks: Vec<PublicKey> = new.iter().map(|k| k.public_key().clone()).collect();
+            let rotation = Rotation::Pq(new_pks.clone());
+            let message = rotation_message(l.binding_domain(), l.chain_id(), 0, &rotation);
+            let quorum: String = (0..5u8).map(|i| sign_line(&old[i as usize], i, &message, None).unwrap() + "\n").collect();
+            let possession: String = (0..6u8).map(|i| sign_line(&new[i as usize], i, &message, Some(&new_pks[i as usize])).unwrap() + "\n").collect();
+            assemble_rotation(rotation, 0, parse_signature_lines(&quorum).unwrap(), parse_signature_lines(&possession).unwrap(), &message).unwrap()
+        };
+        assert!(matches!(submit(&l, rotate(&l, SigScheme::MlDsa65)), Err(randprotocol_core::TxError::SchemeNotAllowed(PqPolicyError::NotAllowed { .. }))));
+        l.set_pq_policy(PqPolicy::with_activation(Some(0)).with_level3(Some(1)));
+        assert_eq!(submit(&l, rotate(&l, SigScheme::MlDsa65)), Ok(()));
+        assert_eq!(
+            submit(&l, rotate(&l, SigScheme::Dilithium2)),
+            Err(randprotocol_core::TxError::SchemeNotAllowed(PqPolicyError::BelowLevel3 { role: Level3Role::Guardian, scheme: SigScheme::Dilithium2, height: 1 }))
+        );
     }
 
     #[test]

@@ -1996,9 +1996,16 @@ impl Genesis {
         // And the hardening fork's height (monorepo #93, #94, #98, #100), the same way: this
         // build's table by genesis hash, `None` while the chain's height is not chosen.
         ledger.set_hardening_from(crate::ledger::staking::hardening_activation(&block.hash().to_hex()));
-        // And the scheme policy (issue #213): the caller's, or this build's row for the genesis
-        // hash (`pq_policy::PQ_AGILITY_ACTIVATIONS`), unscheduled without one.
-        ledger.set_pq_policy(policy.unwrap_or_else(|| crate::pq_policy::PqPolicy::for_genesis(&block.hash().to_hex())));
+        // And the scheme policy (issue #213): the caller's, or this build's rows for the genesis
+        // hash (`pq_policy::PQ_AGILITY_ACTIVATIONS`, `PQ_LEVEL3_ACTIVATIONS`), unscheduled without.
+        let policy = policy.unwrap_or_else(|| crate::pq_policy::PqPolicy::for_genesis(&block.hash().to_hex()));
+        ledger.set_pq_policy(policy);
+        // Issue #214: the custody multisig accounts level 3 holds, this build's table by genesis
+        // hash (`pq_policy::CUSTODY_ACCOUNTS`) — known only now — and their genesis signers held
+        // to level 3 when the policy is at it from block 0.
+        let custody = crate::pq_policy::custody_accounts(&block.hash().to_hex());
+        crate::pq_policy::check_genesis_custody(&policy, self, &custody)?;
+        ledger.set_custody_accounts(custody);
         Ok(GenesisState {
             chain_id: self.chain_id,
             faucet: self.faucet,
@@ -6461,5 +6468,101 @@ mod tests {
             Err(GenesisError::SchemeNotAllowed(PqPolicyError::NotAllowed { role: KeyRole::PauseKey, .. }))
         ));
         assert!(bridged.validate_with_policy(&active).is_ok(), "{:?}", bridged.validate_with_policy(&active));
+    }
+
+    /// Level 3 (issue #214) at genesis: under a policy at level 3 from block 0 a legacy validator
+    /// is refused and an ML-DSA-65 one builds; a custody account's signers are held to it once
+    /// the genesis hash names the account, and no other account is.
+    #[test]
+    fn genesis_keys_are_held_to_level3_when_it_starts_at_block_0() {
+        use crate::crypto::SigScheme;
+        use crate::pq_policy::{Level3Role, PqPolicy, PqPolicyError};
+        let policy = PqPolicy::with_activation(Some(0)).with_level3(Some(0));
+        let g = genesis(3);
+        assert!(matches!(
+            g.validate_with_policy(&policy),
+            Err(GenesisError::SchemeNotAllowed(PqPolicyError::BelowLevel3 { role: Level3Role::Validator, scheme: SigScheme::Dilithium2, height: 0 }))
+        ));
+        assert!(g.validate_with_policy(&PqPolicy::with_activation(Some(0)).with_level3(Some(1))).is_ok(), "level 3 from block 1");
+        let mut pq = genesis(3);
+        for (i, v) in pq.validators.iter_mut().enumerate() {
+            v.public_key = Keypair::from_seed_with(SigScheme::MlDsa65, [0x30 + i as u8; 32]).unwrap().public_key().clone();
+        }
+        assert!(pq.validate_with_policy(&policy).is_ok());
+        let account = crate::ledger::multisig::MultisigAccountConfig {
+            salt: [9; 32],
+            signers: (0..6u8).map(|i| Keypair::from_seed([0x40 + i; 32]).unwrap().public_key().clone()).collect(),
+            threshold: 5,
+            balance: 0,
+        };
+        let id = account.id(pq.chain_id);
+        pq.multisig = Some(crate::ledger::multisig::MultisigConfig { create_fee: 0, accounts: vec![account], max_accounts: None });
+        assert_eq!(crate::pq_policy::check_genesis_custody(&policy, &pq, &[[0; 32]]), Ok(()), "not a custody account");
+        assert!(matches!(
+            crate::pq_policy::check_genesis_custody(&policy, &pq, &[id]),
+            Err(PqPolicyError::BelowLevel3 { role: Level3Role::CustodySigner, .. })
+        ));
+        let built = pq.build_with_policy(&StubExecutor, policy).unwrap();
+        assert!(built.ledger.custody_accounts().is_empty(), "no table row for a test genesis");
+    }
+
+    /// Level 3 (issue #214) on a running ledger: the treasury, a 5-of-6 custody account of
+    /// Dilithium2 signers, keeps working past the height — its five legacy signers rotate one
+    /// signer out for an ML-DSA-65 key — while a rotation bringing in a new legacy signer is
+    /// refused from the height (and taken in the block before it). An account that is not custody
+    /// is not held. Nothing is read without a level-3 height.
+    #[test]
+    fn level3_holds_new_custody_signers_and_the_legacy_treasury_keeps_signing() {
+        use crate::crypto::SigScheme;
+        use crate::pq_policy::{Level3Role, PqPolicy, PqPolicyError};
+        use crate::ledger::{Ledger, TxError};
+        use crate::types::actions::{multisig_rotate_message, SignerSignature};
+        use crate::types::{Action, Transaction};
+        const H: u64 = 10;
+        let signers: Vec<Keypair> = (0..6u8).map(|i| Keypair::from_seed([0x40 + i; 32]).unwrap()).collect();
+        let account = crate::ledger::multisig::MultisigAccountConfig {
+            salt: [9; 32],
+            signers: signers.iter().map(|k| k.public_key().clone()).collect(),
+            threshold: 5,
+            balance: 0,
+        };
+        let mut g = genesis(3);
+        let id = account.id(g.chain_id);
+        g.multisig = Some(crate::ledger::multisig::MultisigConfig { create_fee: 0, accounts: vec![account], max_accounts: None });
+        let ledger = |level3: Option<u64>, custody: bool, height: u64| {
+            let mut l = g.build_with_policy(&StubExecutor, PqPolicy::with_activation(Some(0)).with_level3(level3)).unwrap().ledger;
+            l.set_custody_accounts(if custody { vec![id] } else { vec![] });
+            l.set_height(height);
+            l
+        };
+        let rotate = |l: &Ledger, sixth: PublicKey| {
+            let mut set: Vec<PublicKey> = signers[..5].iter().map(|k| k.public_key().clone()).collect();
+            set.push(sixth);
+            let msg = multisig_rotate_message(&l.signing_domain().genesis, l.chain_id(), &id, 0, &set, 5);
+            let signatures = (0..5u8).map(|i| SignerSignature { index: i, signature: signers[i as usize].sign(msg.as_bytes()) }).collect();
+            Transaction { chain_id: l.chain_id(), bundle: None, action: Action::MultisigRotate { account: id, nonce: 0, signers: set, threshold: 5, signatures } }
+        };
+        let legacy = Keypair::from_seed([0x50; 32]).unwrap().public_key().clone();
+        let level3 = Keypair::from_seed_with(SigScheme::MlDsa65, [0x50; 32]).unwrap().public_key().clone();
+
+        let at = ledger(Some(H), true, H);
+        assert_eq!(at.validate(&rotate(&at, level3.clone()), &StubExecutor), Ok(()), "five legacy signers rotate in an ML-DSA-65 sixth");
+        assert_eq!(
+            at.validate(&rotate(&at, legacy.clone()), &StubExecutor),
+            Err(TxError::SchemeNotAllowed(PqPolicyError::BelowLevel3 { role: Level3Role::CustodySigner, scheme: SigScheme::Dilithium2, height: H }))
+        );
+        let before = ledger(Some(H), true, H - 1);
+        assert_eq!(before.validate(&rotate(&before, legacy.clone()), &StubExecutor), Ok(()), "the block before the height");
+        let other = ledger(Some(H), false, H);
+        assert_eq!(other.validate(&rotate(&other, legacy.clone()), &StubExecutor), Ok(()), "not a custody account");
+        let unscheduled = ledger(None, true, u64::MAX - 1);
+        assert_eq!(unscheduled.validate(&rotate(&unscheduled, legacy), &StubExecutor), Ok(()), "no level-3 height");
+
+        // The report: three legacy validators and the six legacy treasury signers.
+        let r = at.pq_legacy_keys();
+        assert!(r.level3_active);
+        assert_eq!(r.keys.iter().filter(|k| k.role == Level3Role::Validator).count(), 3);
+        assert_eq!(r.keys.iter().filter(|k| k.role == Level3Role::CustodySigner).count(), 6);
+        assert!(r.keys[3..].iter().all(|k| k.holder.starts_with(&hex::encode(id))));
     }
 }

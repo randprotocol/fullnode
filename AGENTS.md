@@ -44,6 +44,33 @@ validated under `PqPolicy::unscheduled()` (no hash exists yet). Tests use
   length/verify verdict on the same bytes was before the policy. Waiting for a scheduled height
   is `Ignore`, uncached.
 
+### Level 3 for custody roles, issue #214 (2026-12-01, branch `feat/pq-mldsa65` on `feat/pq-agility`, not merged; nothing activates)
+
+**`pq_policy::PQ_LEVEL3_ACTIVATIONS`** (by genesis hash; chain 22's row
+**`CHAIN_22_PQ_LEVEL3_HEIGHT = None`**), a set row at or after the same genesis's agility row
+(compile-time check over both tables), in `PqPolicy` (`for_genesis`, `with_level3`). From it a key
+that *enters* the validator, PQ guardian or pause-key role, or the signer set of a custody multisig
+account, must be ML-DSA-65/87. The rule is `pq_policy::check_new_keys` (exhaustive over `Action`),
+called in `validate_inner` after `check_transaction` (at the same `pq_height`), with `Ledger` as
+its `KeysInState`. A key already in state is never refused. `docs/pq-schemes.md`
+"Level 3" is the prose and holds the measured numbers.
+
+
+- **Custody accounts** are not marked anywhere on chain. `pq_policy::CUSTODY_ACCOUNTS` (by genesis
+  hash) lists them, and chain 22's row is the 5-of-6 treasury `51d02a90…439a`. The list goes into
+  `Ledger::custody_accounts` (outside the root, set by `Genesis::build`, restored by
+  `reload_ledger`). A new custody account (bridge admin) needs its id added to the row.
+- **Report:** `Ledger::pq_legacy_keys` feeds the startup warning (silent while unscheduled),
+  `rand_getPqLegacyKeys` (`NodeCommand::PqLegacyKeys`, operator-only) and `rand-node pq-legacy-keys`.
+- **Key files:** a non-Dilithium2 file has `"scheme"` and is checked against its `public_key`. A
+  Dilithium2 file has no field and is byte-identical. `NodeConfig` gained `scheme`, and the node
+  builds its key with `NodeConfig::keypair()`; never `Keypair::from_seed(cfg.seed)`. The wallet's
+  `load_authority_key` follows the file. The msauth signer refuses a non-Dilithium2 file.
+- `rand-node bench sig` measures sign/verify and QC sizes per scheme.
+- Still open from #213: the length-ambiguous preimages (`bridge::gov` rotations,
+  `multisig::account_id`, vesting and multisig state bytes) must be length-prefixed before either
+  height is scheduled.
+
 ### v0.8.9: the hardening fork, chain 22 block 900 000 (monorepo #93, #94, #98, #100; 2026-11-29, branch `fix/atk-consensus-hardening`, PR #206; not tagged, signed or rolled as of this writing)
 
 Seven rule changes behind ONE activation height, the open-mint fork's twin:

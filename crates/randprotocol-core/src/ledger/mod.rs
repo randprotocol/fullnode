@@ -860,6 +860,11 @@ pub struct Ledger {
     /// `reload_ledger`, outside the state root and equality. Unscheduled on every chain today:
     /// Dilithium2 only.
     pq_policy: crate::pq_policy::PqPolicy,
+    /// Issue #214: the custody multisig accounts whose signer sets level 3 holds
+    /// ([`crate::pq_policy::custody_accounts`], this build's table by genesis hash). `pq_policy`'s
+    /// twin: set by `Genesis::build`, restored by `reload_ledger`, outside the state root and
+    /// equality. Read only from the level-3 height, which is unscheduled everywhere.
+    custody_accounts: Vec<[u8; 32]>,
     /// Issue #168: genesis `program_state.reference_block_window` — how many closed blocks an
     /// `InvokeAt` may name as its reference block; 0, chain 21 and every chain cut before the
     /// field, is off. A parameter like `refuse_panicked_invokes`: outside the state root and
@@ -935,6 +940,30 @@ pub struct Ledger {
 /// `Ledger::from_parts` cannot know them, so a rebuilt ledger would never compare equal to the
 /// one it was rebuilt from. A node audits its stored copy of them separately, by replay
 /// (`Storage::verify_chain`).
+/// What level 3 (issue #214) asks the state: keys already holding a role are never new.
+impl crate::pq_policy::KeysInState for Ledger {
+    fn holds(&self, role: crate::pq_policy::Level3Role, key: &crate::crypto::PublicKey) -> bool {
+        use crate::pq_policy::Level3Role;
+        match role {
+            Level3Role::Validator => self.validators().get(&key.address()).is_some_and(|v| v.public_key == *key),
+            Level3Role::Guardian => self.bridge().is_some_and(|b| {
+                b.pq_guardians.contains(key) || b.pending_pq.as_ref().is_some_and(|p| p.keys.contains(key))
+            }),
+            Level3Role::PauseKey => self.bridge().is_some_and(|b| {
+                b.pause_key.as_ref() == Some(key) || b.pending_pause.as_ref().is_some_and(|p| p.key == *key)
+            }),
+            // Asked per account, through `custody_signers`.
+            Level3Role::CustodySigner => false,
+        }
+    }
+
+    fn custody_signers(&self, account: &[u8; 32]) -> Option<Vec<crate::crypto::PublicKey>> {
+        self.custody_accounts
+            .contains(account)
+            .then(|| self.multisig().and_then(|r| r.get(account)).map(|a| a.signers.clone()).unwrap_or_default())
+    }
+}
+
 impl PartialEq for Ledger {
     fn eq(&self, o: &Ledger) -> bool {
         self.chain_id == o.chain_id
@@ -1060,6 +1089,7 @@ impl Ledger {
             open_mint_from: None,
             hardening_from: None,
             pq_policy: crate::pq_policy::PqPolicy::unscheduled(),
+            custody_accounts: Vec::new(),
             reference_block_window: 0,
             block_facts: VecDeque::new(),
             proof_window_blocks: None,
@@ -1141,6 +1171,7 @@ impl Ledger {
             open_mint_from: None,
             hardening_from: None,
             pq_policy: crate::pq_policy::PqPolicy::unscheduled(),
+            custody_accounts: Vec::new(),
             reference_block_window: 0,
             block_facts: VecDeque::new(),
             proof_window_blocks: None,
@@ -2094,6 +2125,49 @@ impl Ledger {
         self.pq_policy = policy;
     }
 
+    /// The custody multisig accounts level 3 holds (issue #214).
+    pub fn custody_accounts(&self) -> &[[u8; 32]] {
+        &self.custody_accounts
+    }
+
+    /// Set by `Genesis::build` from [`crate::pq_policy::custody_accounts`] of the genesis hash, and
+    /// by `reload_ledger` on every restart; a devnet or a test lists its own.
+    pub fn set_custody_accounts(&mut self, accounts: Vec<[u8; 32]>) {
+        self.custody_accounts = accounts;
+    }
+
+    /// The keys still holding a level-3 role with a scheme below level 3, at the tip (issue
+    /// #214): registered validators with stake (bonded or unbonding), the current PQ guardians and
+    /// pause key, the current signers of every custody account. Nothing refuses them; the node
+    /// logs them and serves them (`rand_getPqLegacyKeys`).
+    pub fn pq_legacy_keys(&self) -> crate::pq_policy::LegacyKeyReport {
+        use crate::pq_policy::Level3Role;
+        let mut roles: Vec<(Level3Role, String, crate::crypto::PublicKey)> = Vec::new();
+        for (addr, v) in self.validators() {
+            if v.stake > 0 || !v.pending.is_empty() {
+                roles.push((Level3Role::Validator, addr.to_base58(), v.public_key.clone()));
+            }
+        }
+        if let Some(b) = self.bridge() {
+            for (i, k) in b.pq_guardians.iter().enumerate() {
+                roles.push((Level3Role::Guardian, format!("guardian {i}"), k.clone()));
+            }
+            if let Some(k) = &b.pause_key {
+                roles.push((Level3Role::PauseKey, "pause key".to_string(), k.clone()));
+            }
+        }
+        if let Some(reg) = self.multisig() {
+            for id in &self.custody_accounts {
+                if let Some(a) = reg.get(id) {
+                    for (i, k) in a.signers.iter().enumerate() {
+                        roles.push((Level3Role::CustodySigner, format!("{} signer {i}", hex::encode(id)), k.clone()));
+                    }
+                }
+            }
+        }
+        crate::pq_policy::LegacyKeyReport::new(&self.pq_policy, self.height, &self.custody_accounts, roles)
+    }
+
     /// Whether the block being applied (`height`) is at or past the hardening fork's height
     /// (monorepo #93, #94, #98, #100; the rules are listed at `staking::HARDENING_ACTIVATIONS`).
     /// `false` on every chain without an activation, where nothing the fork adds is read.
@@ -2881,6 +2955,10 @@ impl Ledger {
         // an unscheduled policy this refuses only what a verify or a length rule below refused
         // anyway (every key in state is Dilithium2), so no chain-22 verdict moves.
         crate::pq_policy::check_transaction(&self.pq_policy, tx, pq_height)?;
+        // Level 3 (issue #214): from its height a key entering the validator, guardian, pause-key
+        // or custody-signer role must be ML-DSA-65 or -87; a key already in state is not new.
+        // Lookups only, and nothing at all is read below the height (unscheduled on every chain).
+        crate::pq_policy::check_new_keys(&self.pq_policy, tx, pq_height, self)?;
         // HB-3: room in the commitment tree for every leaf this transaction may append — a
         // bundle's four, plus the one note the ledger derives for a withdraw, an attestation, a
         // mint, a claim or an aggregate payout ([`MAX_LEAVES_PER_TX`]) — before anything is

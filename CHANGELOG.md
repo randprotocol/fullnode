@@ -27,6 +27,20 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
   takes ML-DSA, and the `SlashEquivocation` cap rises to 2 MiB. Admission judges the policy at
   the next block's height (`Ledger::validate_for_admission`); a refusal of a scheme the chain
   allows at no height is a cached `Reject`, as the length or verify refusal of the same bytes was.
+- **Level 3 for custody roles; ML-DSA tooling** (issue #214;
+  [`docs/pq-schemes.md`](docs/pq-schemes.md#level-3-issue-214)). Behind a second height, keyed
+  by genesis hash like the first (**`pq_policy::PQ_LEVEL3_ACTIVATIONS`**; chain 22's row
+  `CHAIN_22_PQ_LEVEL3_HEIGHT` unset; never below the chain's agility height): from it a key that
+  *enters* the validator, PQ guardian or pause-key role, or the signer set of a custody multisig account,
+  must be ML-DSA-65 or ML-DSA-87. Keys already in state are never refused. Custody accounts are
+  listed by this build per genesis hash (`pq_policy::CUSTODY_ACCOUNTS`; chain 22: the 5-of-6
+  treasury `51d02a90…439a`). The node logs the legacy keys still in those roles at startup once
+  the height is set, and serves them as `rand_getPqLegacyKeys` (`rand-node pq-legacy-keys`).
+  `rand-node keygen --scheme {dilithium2,ml-dsa-44,ml-dsa-65,ml-dsa-87}` (default dilithium2:
+  file and output byte-identical); a non-legacy key file records `"scheme"`, and every command
+  that loads a key file — the node itself, rotations, `bridge-gov`, multisig, and the wallet's
+  authority and trading keys — signs with its scheme. `rand-node bench sig` measures sign/verify
+  time and QC size per scheme. With both heights unset nothing on chain 22 changes.
 
 ## v0.8.9 — 2026-11-29 (chain 22, **fork at block 900 000**: the hardening fork; same genesis, rolled host by host before the height)
 

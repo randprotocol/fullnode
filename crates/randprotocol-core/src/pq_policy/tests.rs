@@ -105,6 +105,7 @@ fn tagged_keys_and_signatures_are_refused_until_activation() {
                     assert_eq!((r, scheme, height), (role, SigScheme::MlDsa65, h), "{:?}", t.action)
                 }
                 Ok(()) => panic!("admitted before activation: {:?}", t.action),
+                Err(e @ PqPolicyError::BelowLevel3 { .. }) => panic!("the stateless walk has no level 3: {e}"),
             }
         }
         assert_eq!(check_transaction(&scheduled, &t, ACTIVATION), Ok(()), "{:?}", t.action);
@@ -176,4 +177,195 @@ fn a_refusal_says_whether_the_scheme_is_ever_allowed() {
     let e = p.check_key(KeyRole::MsAuthSigner, k.public_key(), 5).unwrap_err();
     assert!(e.never(), "the msauth role takes ML-DSA at no height");
     assert!(e.to_string().contains("nor at any height"), "{e}");
+}
+
+// ------------------------------------------------------------------ level 3 (issue #214)
+
+const LEVEL3: u64 = 200;
+
+/// A state that holds the keys it is given, per role, and one custody account.
+#[derive(Default)]
+struct Held {
+    keys: Vec<(Level3Role, PublicKey)>,
+    custody: Option<([u8; 32], Vec<PublicKey>)>,
+}
+
+impl KeysInState for Held {
+    fn holds(&self, role: Level3Role, key: &PublicKey) -> bool {
+        self.keys.iter().any(|(r, k)| *r == role && k == key)
+    }
+    fn custody_signers(&self, account: &[u8; 32]) -> Option<Vec<PublicKey>> {
+        self.custody.as_ref().filter(|(id, _)| id == account).map(|(_, s)| s.clone())
+    }
+}
+
+fn pk(scheme: SigScheme, seed: u8) -> PublicKey {
+    key(scheme, seed).public_key().clone()
+}
+
+fn level3_policy() -> PqPolicy {
+    PqPolicy::with_activation(Some(ACTIVATION)).with_level3(Some(LEVEL3))
+}
+
+/// Unscheduled everywhere: this build has no level-3 height, and a policy without one (or with
+/// one but no activation) never holds a key to it.
+#[test]
+fn level3_is_unscheduled_and_needs_the_activation() {
+    assert_eq!(CHAIN_22_PQ_LEVEL3_HEIGHT, None, "nothing activates by itself");
+    assert_eq!(PqPolicy::for_genesis(CHAIN_22_GENESIS).level3(), None, "chain 22's row is unscheduled");
+    assert_eq!(pq_level3_activation(&"00".repeat(32)), None, "no row: unscheduled");
+    assert_eq!(PqPolicy::unscheduled().level3(), None);
+    let legacy = pk(SigScheme::Dilithium2, 1);
+    for p in [PqPolicy::unscheduled(), PqPolicy::with_activation(Some(0)), PqPolicy::with_activation(None).with_level3(Some(0))] {
+        for h in [0, LEVEL3, u64::MAX] {
+            assert!(!p.level3_active(h), "{p:?} at {h}");
+            assert_eq!(p.check_new_key(Level3Role::Validator, &legacy, h), Ok(()));
+        }
+    }
+    let p = level3_policy();
+    assert!(!p.level3_active(LEVEL3 - 1) && p.level3_active(LEVEL3) && p.level3_active(u64::MAX));
+    // Below the activation a level-3 height has nothing to hold: no ML-DSA scheme is allowed.
+    assert!(!PqPolicy::with_activation(Some(500)).with_level3(Some(LEVEL3)).level3_active(LEVEL3));
+    assert!(SigScheme::ALL.iter().filter(|s| PqPolicy::level3_scheme(**s)).eq([SigScheme::MlDsa65, SigScheme::MlDsa87].iter()));
+}
+
+/// One transaction per way a key enters a level-3 role. At the level-3 height a Dilithium2 or
+/// ML-DSA-44 key is refused naming the role; an ML-DSA-65 or -87 key passes; and the block before
+/// the height takes them all.
+#[test]
+fn from_the_level3_height_a_new_key_must_be_ml_dsa_65_or_87() {
+    let custody_id = crate::ledger::multisig::account_id(1, &[5; 32], 5, &[]);
+    let cases = |s: SigScheme| -> Vec<(Level3Role, Transaction)> {
+        let k = pk(s, 9);
+        let reg = Registration { public_key: k.clone(), payout: crate::notes::ShieldedAddress { pk: [1; 8], kem_ek: vec![1; 8] }, signature: Signature::empty() };
+        let create_signers = vec![k.clone()];
+        vec![
+            (Level3Role::Validator, tx(Action::Bond { validator: k.address(), amount: 1, registration: Some(reg.clone()) })),
+            (
+                Level3Role::Validator,
+                tx(Action::BondVested { entry: [0; 32], validator: k.address(), amount: 1, registration: Some(reg), nonce: 0, signature: Signature::empty() }),
+            ),
+            (Level3Role::Validator, tx(Action::AdmitValidator { candidate: k.clone(), signatures: vec![] })),
+            (Level3Role::Guardian, tx(Action::RotatePqGuardians { new_pq_guardians: vec![k.clone()], nonce: 0, pq_signatures: vec![] })),
+            (Level3Role::Guardian, tx(Action::RotatePqGuardiansV2 { new_pq_guardians: vec![k.clone()], possession: vec![], nonce: 0, pq_signatures: vec![] })),
+            (Level3Role::PauseKey, tx(Action::RotatePauseKey { new_pause_key: k.clone(), nonce: 0, pq_signatures: vec![] })),
+            (Level3Role::PauseKey, tx(Action::RotatePauseKeyV2 { new_pause_key: k.clone(), possession: vec![], nonce: 0, pq_signatures: vec![] })),
+            (
+                Level3Role::CustodySigner,
+                tx(Action::CreateMultisig { salt: [5; 32], signers: create_signers, threshold: 5 }),
+            ),
+            (
+                Level3Role::CustodySigner,
+                tx(Action::MultisigRotate { account: custody_id, nonce: 0, signers: vec![k.clone()], threshold: 1, signatures: vec![] }),
+            ),
+        ]
+    };
+    let p = level3_policy();
+    for s in [SigScheme::Dilithium2, SigScheme::MlDsa44, SigScheme::MlDsa65, SigScheme::MlDsa87] {
+        for (role, t) in cases(s) {
+            // The created account's id depends on its signers: list exactly that id as custody.
+            let id = match &t.action {
+                Action::CreateMultisig { salt, signers, threshold } => crate::ledger::multisig::account_id(t.chain_id, salt, *threshold, signers),
+                _ => custody_id,
+            };
+            let state = Held { keys: vec![], custody: Some((id, vec![])) };
+            assert_eq!(check_new_keys(&p, &t, LEVEL3 - 1, &state), Ok(()), "{s} below the height: {:?}", t.action);
+            let at = check_new_keys(&p, &t, LEVEL3, &state);
+            if PqPolicy::level3_scheme(s) {
+                assert_eq!(at, Ok(()), "{s}: {:?}", t.action);
+            } else {
+                assert_eq!(at, Err(PqPolicyError::BelowLevel3 { role, scheme: s, height: LEVEL3 }), "{:?}", t.action);
+            }
+        }
+    }
+}
+
+/// A key already in state is never refused: re-listing the current legacy guardians beside one
+/// new ML-DSA-65 key passes (a new legacy key beside them does not), re-naming the current pause
+/// key passes, a custody rotation that keeps five legacy signers and adds an ML-DSA-65 sixth
+/// passes, and a multisig account that is not custody is not held at all. Signatures by legacy
+/// keys in state (the quorum, a validator's unbond, the signers of a pay) are never read.
+#[test]
+fn keys_already_in_state_keep_their_roles() {
+    let p = level3_policy();
+    let old: Vec<PublicKey> = (0..6u8).map(|i| pk(SigScheme::Dilithium2, 0x40 + i)).collect();
+    let account = [7; 32];
+    let state = Held {
+        keys: old.iter().map(|k| (Level3Role::Guardian, k.clone())).chain([(Level3Role::PauseKey, old[0].clone())]).collect(),
+        custody: Some((account, old.clone())),
+    };
+    let guardians = |extra: PublicKey| {
+        let mut set = old[..5].to_vec();
+        set.push(extra);
+        tx(Action::RotatePqGuardians { new_pq_guardians: set, nonce: 0, pq_signatures: vec![] })
+    };
+    assert_eq!(check_new_keys(&p, &guardians(pk(SigScheme::MlDsa65, 1)), LEVEL3, &state), Ok(()));
+    assert!(check_new_keys(&p, &guardians(pk(SigScheme::Dilithium2, 1)), LEVEL3, &state).is_err());
+    let same_pause = tx(Action::RotatePauseKey { new_pause_key: old[0].clone(), nonce: 0, pq_signatures: vec![] });
+    assert_eq!(check_new_keys(&p, &same_pause, LEVEL3, &state), Ok(()));
+
+    let rotate = |extra: PublicKey, account: [u8; 32]| {
+        let mut set = old[..5].to_vec();
+        set.push(extra);
+        tx(Action::MultisigRotate { account, nonce: 0, signers: set, threshold: 5, signatures: vec![] })
+    };
+    assert_eq!(check_new_keys(&p, &rotate(pk(SigScheme::MlDsa65, 2), account), LEVEL3, &state), Ok(()), "5 of 6, one new ML-DSA-65");
+    assert_eq!(
+        check_new_keys(&p, &rotate(pk(SigScheme::Dilithium2, 2), account), LEVEL3, &state),
+        Err(PqPolicyError::BelowLevel3 { role: Level3Role::CustodySigner, scheme: SigScheme::Dilithium2, height: LEVEL3 })
+    );
+    assert_eq!(check_new_keys(&p, &rotate(pk(SigScheme::Dilithium2, 2), [8; 32]), LEVEL3, &state), Ok(()), "not a custody account");
+
+    let legacy = key(SigScheme::Dilithium2, 0x40);
+    let signed = legacy.sign(b"m");
+    for t in [
+        tx(Action::Unbond { validator: legacy.address(), amount: 1, nonce: 0, signature: signed.clone() }),
+        tx(Action::PauseMints { nonce: 0, signature: signed.clone() }),
+        tx(Action::UnpauseMints { nonce: 0, pq_signatures: vec![PqSignature { index: 0, signature: signed.as_bytes().to_vec() }] }),
+        tx(Action::MultisigPay { account, nonce: 0, time: 0, pays: vec![], signatures: vec![SignerSignature { index: 0, signature: signed.clone() }] }),
+    ] {
+        assert_eq!(check_new_keys(&p, &t, u64::MAX, &state), Ok(()), "{:?}", t.action);
+    }
+}
+
+/// The report lists exactly the keys below level 3, with their holders.
+#[test]
+fn the_legacy_report_lists_keys_below_level3() {
+    let p = level3_policy();
+    let roles = vec![
+        (Level3Role::Validator, "v".to_string(), pk(SigScheme::Dilithium2, 1)),
+        (Level3Role::Guardian, "guardian 0".to_string(), pk(SigScheme::MlDsa44, 2)),
+        (Level3Role::Guardian, "guardian 1".to_string(), pk(SigScheme::MlDsa65, 3)),
+        (Level3Role::PauseKey, "pause key".to_string(), pk(SigScheme::MlDsa87, 4)),
+    ];
+    let r = LegacyKeyReport::new(&p, LEVEL3, &[[1; 32]], roles);
+    assert_eq!((r.level3_height, r.level3_active, r.agility_height), (Some(LEVEL3), true, Some(ACTIVATION)));
+    assert_eq!(r.custody_accounts, vec![hex::encode([1u8; 32])]);
+    let listed: Vec<(Level3Role, &str, &str)> = r.keys.iter().map(|k| (k.role, k.holder.as_str(), k.scheme.as_str())).collect();
+    assert_eq!(listed, vec![(Level3Role::Validator, "v", "dilithium2"), (Level3Role::Guardian, "guardian 0", "ml-dsa-44")]);
+}
+
+/// The custody table: chain 22's row names its genesis, every id is 32 bytes of hex, and an
+/// unlisted genesis has none.
+#[test]
+fn the_custody_table_is_keyed_by_genesis_hash() {
+    for (chain, genesis, ids) in CUSTODY_ACCOUNTS {
+        assert_eq!(genesis.len(), 64, "chain {chain}");
+        assert_eq!(custody_accounts(genesis).len(), ids.len());
+    }
+    assert!(custody_accounts(&"00".repeat(32)).is_empty());
+}
+
+/// The compile-time order check over the activation tables: a set later row needs a set earlier
+/// row for the same genesis, at or below it; an unset later row is always fine.
+#[test]
+fn activation_tables_are_checked_in_order() {
+    const A: &str = "aa";
+    const B: &str = "bb";
+    assert!(ordered(&[(1, A, Some(10))], &[(1, A, Some(10)), (2, B, None)]));
+    assert!(ordered(&[(1, A, Some(10))], &[(1, A, Some(11))]));
+    assert!(!ordered(&[(1, A, Some(10))], &[(1, A, Some(9))]), "below the earlier height");
+    assert!(!ordered(&[(1, A, None)], &[(1, A, Some(9))]), "earlier unset");
+    assert!(!ordered(&[(1, A, Some(1))], &[(2, B, Some(9))]), "no earlier row");
+    assert!(ordered(&PQ_AGILITY_ACTIVATIONS, &PQ_LEVEL3_ACTIVATIONS));
 }

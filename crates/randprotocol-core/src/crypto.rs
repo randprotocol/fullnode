@@ -40,7 +40,7 @@ pub const ML_DSA_CONTEXT: &[u8] = b"randprotocol";
 /// signature verifies only under a key of the same scheme.
 ///
 /// Every `match` on it is exhaustive, so a new scheme does not compile until its lengths, its
-/// verify arm and its policy (`pq_policy::allowed`) are given.
+/// verify arm and its policy (`PqPolicy::allowed`) are given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SigScheme {
     /// Round-3 CRYSTALS-Dilithium2 — every key and signature on chain 22. Id `0x01`, implicit:

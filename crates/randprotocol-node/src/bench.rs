@@ -352,3 +352,118 @@ mod tests {
         assert!(err.contains("MAX_BLOCK_TXS") && err.contains("2000"), "{err}");
     }
 }
+
+// ------------------------------------------------------------------ `rand-node bench sig`
+
+/// One scheme's row of `rand-node bench sig` (issue #214): per-signature sign and verify time
+/// (median of `iters`, one thread), a `validators`-vote QC's encoded size and its verify time
+/// (the parallel path consensus runs, median), and one vote's encoded size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SigRow {
+    pub scheme: randprotocol_core::crypto::SigScheme,
+    pub public_key_bytes: usize,
+    pub signature_bytes: usize,
+    pub sign_us: f64,
+    pub verify_us: f64,
+    pub vote_bytes: usize,
+    pub qc_bytes: usize,
+    pub qc_verify_ms: f64,
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).expect("no NaN timings"));
+    v[v.len() / 2]
+}
+
+/// Measure every scheme: `iters` sign/verify rounds each, and a QC of `validators` votes (all
+/// of an equal-stake set, so every vote counts) verified `qc_rounds` times. Release builds only
+/// give meaningful numbers.
+pub fn sig_bench(iters: usize, validators: usize, qc_rounds: usize) -> anyhow::Result<Vec<SigRow>> {
+    use randprotocol_core::crypto::SigScheme;
+    use randprotocol_core::types::{QuorumCertificate, SigningDomain, Validator, ValidatorSet, Vote};
+    anyhow::ensure!(iters > 0 && validators > 0 && qc_rounds > 0, "iters, validators and qc rounds must be positive");
+    let domain = SigningDomain { version: 1, genesis: Hash::digest(b"bench-genesis") };
+    let block = Hash::digest(b"bench-block");
+    let mut rows = Vec::new();
+    for scheme in SigScheme::ALL {
+        let key = Keypair::from_seed_with(scheme, [7; 32])?;
+        let msg = Hash::digest(b"bench-message");
+        let (mut sign, mut verify) = (Vec::with_capacity(iters), Vec::with_capacity(iters));
+        let mut sig = key.sign(msg.as_bytes());
+        for i in 0..iters {
+            let m = Hash::digest(&(i as u64).to_le_bytes());
+            let t = Instant::now();
+            sig = key.sign(m.as_bytes());
+            sign.push(t.elapsed().as_secs_f64() * 1e6);
+            let t = Instant::now();
+            let ok = key.public_key().verify(m.as_bytes(), &sig);
+            verify.push(t.elapsed().as_secs_f64() * 1e6);
+            anyhow::ensure!(ok, "{scheme}: a fresh signature does not verify");
+        }
+        let keys: Vec<Keypair> = (0..validators)
+            .map(|i| Keypair::from_seed_with(scheme, Hash::digest(&(i as u64).to_le_bytes()).0))
+            .collect::<Result<_, _>>()?;
+        let set = ValidatorSet::new(keys.iter().map(|k| Validator { public_key: k.public_key().clone(), stake: 1 }).collect());
+        let votes: Vec<Vote> = keys.iter().map(|k| Vote::sign(&domain, 9, block, k)).collect();
+        let vote_bytes = bincode::serialize(&votes[0])?.len();
+        let qc = QuorumCertificate { view: 9, block_hash: block, votes };
+        let qc_bytes = bincode::serialize(&qc)?.len();
+        let mut qc_verify = Vec::with_capacity(qc_rounds);
+        for _ in 0..qc_rounds {
+            let t = Instant::now();
+            let ok = qc.verify(&domain, &set);
+            qc_verify.push(t.elapsed().as_secs_f64() * 1e3);
+            anyhow::ensure!(ok, "{scheme}: the QC does not verify");
+        }
+        rows.push(SigRow {
+            scheme,
+            public_key_bytes: key.public_key().as_bytes().len(),
+            signature_bytes: sig.as_bytes().len(),
+            sign_us: median(sign),
+            verify_us: median(verify),
+            vote_bytes,
+            qc_bytes,
+            qc_verify_ms: median(qc_verify),
+        });
+    }
+    Ok(rows)
+}
+
+/// The table `rand-node bench sig` prints.
+pub fn format_sig_rows(rows: &[SigRow], validators: usize) -> String {
+    let mut out = format!(
+        "{:<11} {:>7} {:>7} {:>9} {:>10} {:>8} {:>12} {:>14}\n",
+        "scheme", "pk B", "sig B", "sign µs", "verify µs", "vote B", format!("QC{validators} B"), format!("QC{validators} verify ms")
+    );
+    for r in rows {
+        out += &format!(
+            "{:<11} {:>7} {:>7} {:>9.1} {:>10.1} {:>8} {:>12} {:>14.2}\n",
+            r.scheme.to_string(),
+            r.public_key_bytes,
+            r.signature_bytes,
+            r.sign_us,
+            r.verify_us,
+            r.vote_bytes,
+            r.qc_bytes,
+            r.qc_verify_ms
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod sig_tests {
+    /// A tiny run: one row per scheme, the encoded sizes exactly the scheme's lengths, and a QC
+    /// whose size is its votes' plus a small header.
+    #[test]
+    fn the_sig_bench_measures_every_scheme() {
+        use randprotocol_core::crypto::SigScheme;
+        let rows = super::sig_bench(2, 4, 1).unwrap();
+        assert_eq!(rows.iter().map(|r| r.scheme).collect::<Vec<_>>(), SigScheme::ALL.to_vec());
+        for r in &rows {
+            assert_eq!((r.public_key_bytes, r.signature_bytes), (r.scheme.public_key_len(), r.scheme.signature_len()));
+            assert!(r.qc_bytes > 4 * r.vote_bytes && r.qc_bytes < 4 * r.vote_bytes + 64, "{r:?}");
+        }
+        assert!(super::format_sig_rows(&rows, 4).contains("ml-dsa-65"));
+    }
+}

@@ -1869,6 +1869,23 @@ Errors: `-32602` for `to` below `from`, or a range of more than 64 views. The co
 before any allocation, so `[0, u64::MAX]` is refused on the count rather than an attempt to
 collect the range first.
 
+### `rand_getPqLegacyKeys`
+Params: `[]`. Operator listener only (not in the public allow-list). Result, at the tip (issue
+#214, [`docs/pq-schemes.md`](pq-schemes.md#level-3-issue-214)):
+```json
+{ "height": 912345, "agility_height": null, "level3_height": null, "level3_active": false,
+  "custody_accounts": ["51d02a90…439a"],
+  "keys": [ { "role": "Validator", "holder": "2nRdFC…", "scheme": "dilithium2" },
+            { "role": "Guardian", "holder": "guardian 0", "scheme": "dilithium2" },
+            { "role": "PauseKey", "holder": "pause key", "scheme": "dilithium2" },
+            { "role": "CustodySigner", "holder": "51d02a90…439a signer 0", "scheme": "dilithium2" } ] }
+```
+`keys` lists every key still holding a level-3 role with a scheme below ML-DSA-65 (`dilithium2`,
+`ml-dsa-44`, or `unknown` for bytes of no scheme): registered validators with stake bonded or
+unbonding, the current PQ guardians and pause key, and the current signers of each custody account
+that exists. Nothing refuses them; from `level3_height` only *new* keys in these roles must be
+ML-DSA-65 or ML-DSA-87. The heights are `null` while unscheduled (every chain today).
+
 ### `rand_getMempoolInfo`
 Params: `[]`. Result:
 ```json
@@ -2191,6 +2208,13 @@ inputs, fetches the anchor and the witnesses, proves the bundle, seals all four 
 the proof's published digest against the one it computed before it submits anything.
 
 ## Changelog
+
+### Unreleased — `rand_getPqLegacyKeys` (issue #214)
+
+- New operator-side method `rand_getPqLegacyKeys`: the legacy keys still holding validator, PQ
+  guardian, pause-key or custody-signer roles, with the scheme policy's heights. Keys, signatures
+  and addresses in every other answer may be the tagged ML-DSA encoding once a chain activates it
+  (`docs/pq-schemes.md`); nothing changes on chain 22 while the heights are unset.
 
 ### v0.8.9 — chain 22's hardening fork at block 900 000; `rand_mint` answers direct loopback callers only; `bridge_attest` renders its source and sequence (monorepo #93, #94, #98, #100, #97)
 

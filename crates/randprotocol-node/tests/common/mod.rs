@@ -145,6 +145,7 @@ pub async fn start_one_validator_shaped(edit: impl FnOnce(&mut Genesis)) -> Test
         viewing_open: false,
         datadir: dir.path().to_path_buf(),
         seed: *key.seed(),
+        scheme: key.scheme(),
         listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
         bootstrap: vec![],
         rpc_addr: "127.0.0.1:0".parse().unwrap(),

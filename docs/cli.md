@@ -13,14 +13,15 @@ on chain (`docs/shielded.md` §1).
 
 ```
 rand-node <COMMAND>
-  keygen    Generate a new Dilithium2 key file (refuses to overwrite an existing one)
+  keygen    Generate a new key file, Dilithium2 unless --scheme names another (refuses to overwrite)
   address   Print the address, public key, and libp2p peer id of a key file
   genesis   Write a genesis.json: every validator key is staked, each --alloc becomes a deposit note
   init      Initialise a data directory from a genesis file
   run       Run the node
   verify    Verify the chain in a data directory without running the node
   status    Show node status
-  bench     Measure the validator hot path at synthetic load (`bench apply`)
+  pq-legacy-keys  List the legacy keys still in validator, guardian, pause and custody roles
+  bench     Measure the validator hot path (`bench apply`) and the signature schemes (`bench sig`)
   register  Print this node's Registration, for the wallet that bonds it in
   unbond    Move bonded stake into unbonding
   withdraw  Pay released stake and rewards into a note at the payout address
@@ -45,9 +46,21 @@ neither.
 | argument | default | meaning |
 |---|---|---|
 | `--out <OUT>` | `node.key.json` | where to write the key file |
+| `--scheme <SCHEME>` | `dilithium2` | `dilithium2`, `ml-dsa-44`, `ml-dsa-65` or `ml-dsa-87` (issue #214, [`docs/pq-schemes.md`](pq-schemes.md)) |
 
 Writes `{ "seed": <32-byte hex>, "address": <base58>, "public_key": <hex> }` with mode 0600. Only the
-seed is secret; the Dilithium2 key pair is re-derived from it on every load.
+seed is secret; the key pair is re-derived from it on every load.
+
+With the default scheme the file and the output (`wrote <OUT>` / `address: …`) are exactly what
+every earlier build wrote. Any other scheme adds `"scheme": "ml-dsa-65"` (its name) to the file and
+a third output line, `scheme: ml-dsa-65`; the public key is the tagged encoding (one scheme byte,
+then the raw key). Every command that reads a key file — `run`, `address` (which then prints a
+`scheme:` line), `register`, `unbond`, `withdraw`, `admit`, `price`, `multisig … sign`,
+`bridge-gov … sign`, and the wallet's token-authority and perps trading keys — signs with the
+file's scheme. A file that names a scheme must carry the public key its seed derives under it, or
+it is refused. Builds before this field ignore it and would derive the seed's Dilithium2 key — a
+different key and address — so never hand an ML-DSA key file to an older binary. A chain accepts
+ML-DSA keys only from its activation height, and the default moves only when that is scheduled.
 
 **The file is the only copy of the seed — back it up before it controls anything.** The same command
 writes a validator's key, a token authority's, a vesting beneficiary's and the pause key, and the key
@@ -470,6 +483,14 @@ takes about 100 seconds, and its anchor is only valid for 256 blocks. At the def
 is a little over four minutes of headroom; a chain paced much faster than that will reject honest
 transfers whose anchor expired mid-proof.
 
+### `rand-node bench sig`
+
+The signature schemes side by side (issue #214): per-signature sign and verify time (median of
+`--iters`, default 500, one thread), one vote's encoded size, and a QC of `--validators` votes
+(default 100) — its encoded size and its verify time on consensus's parallel path (median of
+`--qc-rounds`, default 20). Build with `--release`. The measured table is in
+[`docs/pq-schemes.md`](pq-schemes.md#measured-cost).
+
 ### `rand-node bench apply`
 
 The validator hot path at synthetic load: one validator on the `StubExecutor`, `--bundles` bundles
@@ -557,6 +578,18 @@ rand-node safety release-lock --datadir <dir> --i-give-up-this-validators-lock
   node logs once when a quorum attests the block unheld. `release-lock` lowers the persisted lock
   to the committed head's certificate; it prints what is given up and needs the flag to write.
   One validator at a time, and only when the block is lost for good.
+
+### `rand-node pq-legacy-keys`
+
+| argument | default | meaning |
+|---|---|---|
+| `--rpc <URL>` | `http://127.0.0.1:8545` | node to ask |
+| `--json` | off | print `rand_getPqLegacyKeys` verbatim |
+
+Level 3 (issue #214, [`docs/pq-schemes.md`](pq-schemes.md#level-3-issue-214)): one
+`<role> <holder> <scheme>` line per key still holding a validator, PQ guardian, pause-key or
+custody-signer role with a scheme below ML-DSA-65, then the policy's heights and the chain's
+custody accounts. Nothing refuses these keys; they are what must rotate.
 
 ### `rand-node status`
 

@@ -532,12 +532,44 @@ fn test_fri_profile_allowed(cli: &Cli) -> bool {
     cli.allow_test_fri_profile || std::env::var("RAND_ALLOW_TEST_FRI_PROFILE").is_ok_and(|v| v == "1")
 }
 
+/// `rand-node pq-legacy-keys`'s text: one `role holder scheme` line per legacy key, then the
+/// policy line.
+fn pq_legacy_keys_text(r: &randprotocol_core::pq_policy::LegacyKeyReport) -> String {
+    let h = |x: Option<u64>| x.map_or_else(|| "unscheduled".to_string(), |h| h.to_string());
+    let mut out: String = r.keys.iter().map(|k| format!("{:?} {} {}\n", k.role, k.holder, k.scheme)).collect();
+    out += &format!(
+        "{} legacy key(s) at height {}; agility height {}, level-3 height {} ({}); custody accounts: {}\n",
+        r.keys.len(),
+        r.height,
+        h(r.agility_height),
+        h(r.level3_height),
+        if r.level3_active { "in force" } else { "not in force" },
+        if r.custody_accounts.is_empty() { "none".to_string() } else { r.custody_accounts.join(", ") }
+    );
+    out
+}
+
+/// `--scheme`: a signature scheme's name (`dilithium2`, `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`).
+fn parse_scheme(s: &str) -> Result<randprotocol_core::crypto::SigScheme> {
+    s.parse().map_err(|_| {
+        anyhow::anyhow!("{s:?} is not a scheme: one of {}", randprotocol_core::crypto::SigScheme::ALL.map(|k| k.to_string()).join(", "))
+    })
+}
+
 #[derive(Subcommand)]
 enum Cmd {
-    /// Generate a new Dilithium2 key file (refuses to overwrite an existing one).
+    /// Generate a new key file (refuses to overwrite an existing one). Dilithium2 unless
+    /// `--scheme` names another (issue #214, `docs/pq-schemes.md`).
     Keygen {
         #[arg(long, default_value = "node.key.json")]
         out: PathBuf,
+        /// The signature scheme: dilithium2 (the default, every chain today), ml-dsa-44,
+        /// ml-dsa-65 or ml-dsa-87. A chain accepts an ML-DSA key only from its activation height
+        /// (`pq_policy`); from the level-3 height a new validator, guardian, pause or custody
+        /// signer key must be ml-dsa-65 or ml-dsa-87. The default moves when activation is
+        /// scheduled.
+        #[arg(long, default_value = "dilithium2", value_parser = parse_scheme)]
+        scheme: randprotocol_core::crypto::SigScheme,
     },
     /// Print the address, public key, and libp2p peer id of a key file.
     Address {
@@ -1109,6 +1141,16 @@ enum Cmd {
         #[arg(long, default_value = "http://127.0.0.1:8545")]
         rpc: String,
     },
+    /// Level 3 (issue #214, `docs/pq-schemes.md`): the keys still holding a validator, PQ guardian,
+    /// pause-key or custody-signer role with a scheme below ML-DSA-65 (`rand_getPqLegacyKeys`).
+    /// One line per key, then the policy's heights; `--json` prints the report as the node serves
+    /// it.
+    PqLegacyKeys {
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Print this node's `Registration` (hex) for a wallet to attach to the bond that registers
     /// it. The bond itself is a wallet transaction: it burns the stake out of the wallet's own
     /// notes, which a node has none of.
@@ -1300,6 +1342,17 @@ enum BenchCmd {
         #[arg(long, default_value_t = 300)]
         fail_over_ms: u64,
     },
+    /// Signature schemes side by side (issue #214, `docs/pq-schemes.md`): per-signature sign and
+    /// verify time (median, one thread), one vote's and a `--validators`-vote QC's encoded size,
+    /// and that QC's verify time on consensus's parallel path. Build with `--release`.
+    Sig {
+        #[arg(long, default_value_t = 500)]
+        iters: usize,
+        #[arg(long, default_value_t = 100)]
+        validators: usize,
+        #[arg(long, default_value_t = 20)]
+        qc_rounds: usize,
+    },
 }
 
 /// `rand-node db …`: offline maintenance, run with the node stopped (RocksDB's lock refuses a
@@ -1423,7 +1476,7 @@ enum BridgeGovCmd {
     },
 }
 
-/// The new keys a rotation brings in: each a hex Dilithium2 public key, or `@path` to a file
+/// The new keys a rotation brings in: each a hex public key of any scheme, or `@path` to a file
 /// holding one in hex, or a key file (its public key is read; the seed is never needed).
 #[derive(clap::Args, Clone)]
 struct NewKeys {
@@ -2056,7 +2109,7 @@ enum MultisigCmd {
         salt: String,
         #[arg(long)]
         threshold: u8,
-        /// A Dilithium2 public key, hex; repeatable, in the account's order.
+        /// A public key (Dilithium2 or a tagged ML-DSA key), hex; repeatable, in the account's order.
         #[arg(long = "signer", required = true, value_name = "PUBKEY_HEX")]
         signers: Vec<String>,
         /// The chain the account lives on: the same inputs name another account on another chain.
@@ -2152,7 +2205,7 @@ enum RotateCmd {
         /// The account id, 64 hex characters.
         #[arg(long)]
         account: String,
-        /// A new signer's Dilithium2 public key, hex; repeatable, in the new order.
+        /// A new signer's public key (any scheme), hex; repeatable, in the new order.
         #[arg(long = "signer", required = true, value_name = "PUBKEY_HEX")]
         signers: Vec<String>,
         /// The new threshold.
@@ -2379,7 +2432,7 @@ struct RotateProposal {
     /// The account id, hex.
     account: String,
     nonce: u64,
-    /// The new set, Dilithium2 public keys, hex, in order.
+    /// The new set, public keys (any scheme), hex, in order.
     new_signers: Vec<String>,
     new_threshold: u8,
     #[serde(default)]
@@ -2807,6 +2860,10 @@ async fn main() -> Result<()> {
         }
     }
     match cli.cmd {
+        Cmd::Bench { cmd: BenchCmd::Sig { iters, validators, qc_rounds } } => {
+            let rows = randprotocol_node::bench::sig_bench(iters, validators, qc_rounds)?;
+            print!("{}", randprotocol_node::bench::format_sig_rows(&rows, validators));
+        }
         Cmd::Bench { cmd: BenchCmd::Apply { bundles, blocks, report_every, incremental_nullifier_root, fail_over_ms } } => {
             let v = randprotocol_node::bench::run(&randprotocol_node::bench::BenchArgs { bundles, blocks, report_every, incremental_nullifier_root, fail_over_ms })?;
             if !v.passed {
@@ -2855,16 +2912,23 @@ async fn main() -> Result<()> {
                 anyhow::bail!("keygen-perp-vk: give --profile P --out-dir DIR, --check FILE, --print-pinned P or --genesis-json DIR");
             }
         }
-        Cmd::Keygen { out } => {
-            let kp = Keypair::generate();
+        Cmd::Keygen { out, scheme } => {
+            let kp = Keypair::generate_with(scheme);
             // Never over an existing file (VK-7): the key at `out` may be the only copy of a seed.
             KeyFile::from_keypair(&kp).write_new(&out)?;
             println!("wrote {}\naddress: {}", out.display(), kp.address());
+            // A Dilithium2 key prints exactly the two lines it always did (issue #214).
+            if !scheme.is_legacy() {
+                println!("scheme: {scheme}");
+            }
         }
         Cmd::Address { key } => {
             let kp = load_keypair(&key)?;
             let id = libp2p::identity::Keypair::ed25519_from_bytes(kp.derive_subkey(b"rand-p2p-identity"))?;
             println!("address: {}\npublic_key: {}\npeer_id: {}", kp.address(), kp.public_key().to_hex(), id.public().to_peer_id());
+            if !kp.scheme().is_legacy() {
+                println!("scheme: {}", kp.scheme());
+            }
         }
         Cmd::Genesis {
             chain_id,
@@ -3445,6 +3509,7 @@ async fn main() -> Result<()> {
                 viewing_open: rpc_viewing_open,
                 datadir,
                 seed: *kp.seed(),
+                scheme: kp.scheme(),
                 listen,
                 bootstrap,
                 rpc_addr: rpc,
@@ -3600,6 +3665,15 @@ async fn main() -> Result<()> {
         Cmd::Status { rpc } => {
             let v = RpcClient::new(rpc).status().await?;
             println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        Cmd::PqLegacyKeys { rpc, json } => {
+            let v = RpcClient::new(rpc).call("rand_getPqLegacyKeys", serde_json::json!([])).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                let r: randprotocol_core::pq_policy::LegacyKeyReport = serde_json::from_value(v)?;
+                print!("{}", pq_legacy_keys_text(&r));
+            }
         }
         Cmd::Register { key, payout, rpc, v2 } => {
             let kp = load_keypair(&key)?;
@@ -5234,6 +5308,33 @@ mod tests {
     /// message for that price and nonce before anything is sent — another genesis, price or nonce
     /// is named, a voter listed twice refused — and orders the votes ascending. Prices are dollars
     /// with at most six decimals.
+    /// Issue #214: `keygen --scheme` takes the four scheme names and defaults to dilithium2;
+    /// `pq-legacy-keys` parses and its text names every key and the heights.
+    #[test]
+    fn keygen_takes_a_scheme_and_pq_legacy_keys_parses() {
+        use randprotocol_core::crypto::SigScheme;
+        let scheme = |args: &[&str]| match Cli::try_parse_from(args).unwrap().cmd {
+            Cmd::Keygen { scheme, .. } => scheme,
+            _ => unreachable!(),
+        };
+        assert_eq!(scheme(&["rand-node", "keygen"]), SigScheme::Dilithium2);
+        for s in SigScheme::ALL {
+            assert_eq!(scheme(&["rand-node", "keygen", "--scheme", &s.to_string()]), s);
+        }
+        assert!(Cli::try_parse_from(["rand-node", "keygen", "--scheme", "ml-dsa-66"]).is_err());
+        assert!(matches!(Cli::try_parse_from(["rand-node", "pq-legacy-keys", "--json"]).unwrap().cmd, Cmd::PqLegacyKeys { json: true, .. }));
+        let r = randprotocol_core::pq_policy::LegacyKeyReport::new(
+            &randprotocol_core::pq_policy::PqPolicy::with_activation(Some(5)).with_level3(Some(9)),
+            9,
+            &[[1; 32]],
+            vec![(randprotocol_core::pq_policy::Level3Role::PauseKey, "pause key".into(), Keypair::from_seed([1; 32]).unwrap().public_key().clone())],
+        );
+        assert_eq!(
+            pq_legacy_keys_text(&r),
+            format!("PauseKey pause key dilithium2\n1 legacy key(s) at height 9; agility height 5, level-3 height 9 (in force); custody accounts: {}\n", hex::encode([1u8; 32]))
+        );
+    }
+
     #[test]
     fn the_price_commands_parse_sign_check_and_order_the_votes() {
         let cli = Cli::try_parse_from([

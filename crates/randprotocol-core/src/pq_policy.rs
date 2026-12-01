@@ -20,6 +20,14 @@
 //! A key or signature whose bytes are no scheme's encoding (`scheme()` is `None`) is not this
 //! module's to refuse: the rule that reads it refuses it as it always has (a length check, a
 //! failed verify), so every refusal of chain 22 keeps its error.
+//!
+//! **Level 3** (issue #214): from the chain's [`PQ_LEVEL3_ACTIVATIONS`] height a key that *enters* a custody role —
+//! [`Level3Role::Validator`], [`Level3Role::Guardian`], [`Level3Role::PauseKey`], or a signer of a
+//! custody multisig account ([`custody_accounts`]) — must be ML-DSA-65 or ML-DSA-87. A key already
+//! in state keeps working: refusing it would halt the chain. [`check_new_keys`] is that rule over
+//! a transaction (stateful: it asks [`KeysInState`] what is already held), and
+//! [`LegacyKeyReport`] lists the legacy keys still holding those roles, for the node's startup
+//! warning and `rand_getPqLegacyKeys`.
 
 use crate::crypto::{PublicKey, SigScheme, Signature};
 use crate::types::{Action, Transaction};
@@ -49,6 +57,108 @@ pub const PQ_AGILITY_ACTIVATIONS: [(u64, &str, Option<u64>); 1] = [(22, CHAIN_22
 /// has a row and the row's height is set ([`PQ_AGILITY_ACTIVATIONS`]).
 pub fn pq_agility_activation(genesis_hex: &str) -> Option<u64> {
     PQ_AGILITY_ACTIVATIONS.iter().find(|(_, h, _)| *h == genesis_hex).and_then(|(_, _, height)| *height)
+}
+
+/// Chain 22's level-3 height (issue #214). `None`: listed, not scheduled — no level-3 rule, chain
+/// 22 byte for byte. **The one place it is set**; [`PQ_LEVEL3_ACTIVATIONS`] reads it.
+pub const CHAIN_22_PQ_LEVEL3_HEIGHT: Option<u64> = None;
+
+/// The level-3 height (issue #214), by genesis hash (hex): `(chain id, genesis hash, height)`, the
+/// [`PQ_AGILITY_ACTIVATIONS`] shape. From the height on (the block at it included) a key that
+/// enters the validator, PQ guardian or pause-key role, or the signer set of a custody multisig
+/// account ([`custody_accounts`]), must be ML-DSA-65 or ML-DSA-87 ([`PqPolicy::level3_scheme`]).
+/// Keys already active in those roles are never refused. `None` (or no row) is "unscheduled": no
+/// level-3 rule, which is chain 22 byte for byte.
+///
+/// A set row must be at or after the same genesis's agility row, which must be set (checked at
+/// compile time): level 3 needs ML-DSA allowed.
+pub const PQ_LEVEL3_ACTIVATIONS: [(u64, &str, Option<u64>); 1] = [(22, CHAIN_22_GENESIS, CHAIN_22_PQ_LEVEL3_HEIGHT)];
+
+/// The level-3 height of the chain whose genesis hash is `genesis_hex`, if it has a row and the
+/// row's height is set ([`PQ_LEVEL3_ACTIVATIONS`]).
+pub fn pq_level3_activation(genesis_hex: &str) -> Option<u64> {
+    PQ_LEVEL3_ACTIVATIONS.iter().find(|(_, h, _)| *h == genesis_hex).and_then(|(_, _, height)| *height)
+}
+
+const fn same_str(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn row_height(table: &[(u64, &str, Option<u64>)], genesis: &str) -> Option<u64> {
+    let mut i = 0;
+    while i < table.len() {
+        if same_str(table[i].1, genesis) {
+            return table[i].2;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Every set row of `later` is at or after the set row of `earlier` for the same genesis hash.
+const fn ordered(earlier: &[(u64, &str, Option<u64>)], later: &[(u64, &str, Option<u64>)]) -> bool {
+    let mut i = 0;
+    while i < later.len() {
+        match (row_height(earlier, later[i].1), later[i].2) {
+            (_, None) => {}
+            (Some(e), Some(l)) if l >= e => {}
+            _ => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = assert!(
+    ordered(&PQ_AGILITY_ACTIVATIONS, &PQ_LEVEL3_ACTIVATIONS),
+    "a PQ_LEVEL3_ACTIVATIONS row needs its genesis's PQ_AGILITY_ACTIVATIONS row set, at or below it"
+);
+
+/// The custody multisig accounts (issue #214) — the treasury and the bridge admin — whose signer
+/// sets are held to level 3 from the chain's [`PQ_LEVEL3_ACTIVATIONS`] height. Nothing in a genesis file or in state marks
+/// an account as custody (a multisig account is a signer set and a threshold, nothing else), so
+/// this build lists them: `(chain id, genesis hash hex, account ids hex)`, keyed by the genesis
+/// hash like `staking::HARDENING_ACTIVATIONS`. An id may be listed before its account exists (an
+/// id is derived from its salt, threshold and signers, `multisig::account_id`), so a custody
+/// account created by `CreateMultisig` is held to level 3 from its creation.
+///
+/// Chain 22: the treasury, 5 of 6, seeded at genesis (`deploy/genesis-chain22.json`'s only
+/// multisig account; `the_custody_table_is_chain_22s_treasury` in the node's `constraint_set`
+/// tests derives it from the committed file). Chain 22 has no bridge-admin multisig on this
+/// chain: the bridge is governed by the PQ guardian quorum and the pause key, both level-3 roles.
+pub const CUSTODY_ACCOUNTS: [(u64, &str, &[&str]); 1] = [(
+    22,
+    CHAIN_22_GENESIS,
+    &[CHAIN_22_TREASURY],
+)];
+
+/// Chain 22's treasury multisig account id (5 of 6).
+pub const CHAIN_22_TREASURY: &str = "51d02a902e9a4e01499858a0a907cbce7e483d855e59b0fccf45073f7a39439a";
+
+/// The custody accounts this build lists for the chain whose genesis hash is `genesis_hex`
+/// ([`CUSTODY_ACCOUNTS`]); empty for every other chain.
+pub fn custody_accounts(genesis_hex: &str) -> Vec<[u8; 32]> {
+    CUSTODY_ACCOUNTS
+        .iter()
+        .filter(|(_, h, _)| *h == genesis_hex)
+        .flat_map(|(_, _, ids)| ids.iter())
+        .map(|id| {
+            let mut out = [0u8; 32];
+            hex::decode_to_slice(id, &mut out).expect("CUSTODY_ACCOUNTS holds 64-hex ids");
+            out
+        })
+        .collect()
 }
 
 /// What a key does on this chain. Every place a key enters state or signs maps to exactly one.
@@ -94,30 +204,39 @@ impl KeyRole {
     ];
 }
 
-/// The scheme policy a ledger (or a node component) runs with: the activation height, nothing
-/// else. A chain's ledger takes [`PqPolicy::for_genesis`] (its row in [`PQ_AGILITY_ACTIVATIONS`]);
-/// a devnet or a test passes its own ([`PqPolicy::with_activation`]).
+/// The scheme policy a ledger (or a node component) runs with: the activation height and the
+/// level-3 height, nothing else. A chain's ledger takes [`PqPolicy::for_genesis`] (its rows in
+/// [`PQ_AGILITY_ACTIVATIONS`] and [`PQ_LEVEL3_ACTIVATIONS`]); a devnet or a test passes its own
+/// ([`PqPolicy::with_activation`], [`PqPolicy::with_level3`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct PqPolicy {
     activation: Option<u64>,
+    level3: Option<u64>,
 }
 
 impl PqPolicy {
-    /// Nothing scheduled: Dilithium2 only, at every height — every chain without a row, and a
-    /// ledger before `Genesis::build` has set its chain's policy.
+    /// Nothing scheduled: Dilithium2 only and no level-3 rule, at every height — every chain
+    /// without a row, and a ledger before `Genesis::build` has set its chain's policy.
     pub const fn unscheduled() -> PqPolicy {
-        PqPolicy { activation: None }
+        PqPolicy { activation: None, level3: None }
     }
 
-    /// This build's policy for the chain whose genesis hash is `genesis_hex`: its row in
-    /// [`PQ_AGILITY_ACTIVATIONS`], unscheduled when it has none.
+    /// This build's policy for the chain whose genesis hash is `genesis_hex`: its rows in
+    /// [`PQ_AGILITY_ACTIVATIONS`] and [`PQ_LEVEL3_ACTIVATIONS`], unscheduled where it has none.
     pub fn for_genesis(genesis_hex: &str) -> PqPolicy {
-        PqPolicy::with_activation(pq_agility_activation(genesis_hex))
+        PqPolicy::with_activation(pq_agility_activation(genesis_hex)).with_level3(pq_level3_activation(genesis_hex))
     }
 
-    /// A policy activating at `activation` (`None`: never) — a devnet's or a test's.
+    /// A policy activating at `activation` (`None`: never), with no level-3 height — a devnet's
+    /// or a test's.
     pub const fn with_activation(activation: Option<u64>) -> PqPolicy {
-        PqPolicy { activation }
+        PqPolicy { activation, level3: None }
+    }
+
+    /// This policy with the level-3 height `level3` (`None`: never). Level 3 is in force only
+    /// where the policy is also active ([`PqPolicy::level3_active`]).
+    pub const fn with_level3(self, level3: Option<u64>) -> PqPolicy {
+        PqPolicy { activation: self.activation, level3 }
     }
 
     /// The activation height, `None` when unscheduled.
@@ -125,9 +244,40 @@ impl PqPolicy {
         self.activation
     }
 
+    /// The level-3 height, `None` when unscheduled.
+    pub const fn level3(&self) -> Option<u64> {
+        self.level3
+    }
+
     /// Whether the block at `height` is at or past the activation height.
     pub fn is_active(&self, height: u64) -> bool {
         self.activation.is_some_and(|a| height >= a)
+    }
+
+    /// Whether the block at `height` is at or past the level-3 height (and the activation
+    /// height, without which no level-3 scheme is allowed at all).
+    pub fn level3_active(&self, height: u64) -> bool {
+        self.is_active(height) && self.level3.is_some_and(|l| height >= l)
+    }
+
+    /// The schemes level 3 accepts for a new key: ML-DSA-65 and ML-DSA-87 (NIST categories 3 and
+    /// 5). Task 3's hybrid joins them.
+    pub const fn level3_scheme(scheme: SigScheme) -> bool {
+        match scheme {
+            SigScheme::MlDsa65 | SigScheme::MlDsa87 => true,
+            SigScheme::Dilithium2 | SigScheme::MlDsa44 => false,
+        }
+    }
+
+    /// A key entering `role` at `height`: refused when level 3 is in force and the key is of a
+    /// scheme below it. A key of no scheme is another rule's to refuse.
+    pub fn check_new_key(&self, role: Level3Role, key: &PublicKey, height: u64) -> Result<(), PqPolicyError> {
+        match key.scheme() {
+            Some(scheme) if self.level3_active(height) && !Self::level3_scheme(scheme) => {
+                Err(PqPolicyError::BelowLevel3 { role, scheme, height })
+            }
+            Some(_) | None => Ok(()),
+        }
     }
 
     /// Whether `scheme` is allowed for `role` in the block at `height`.
@@ -203,14 +353,186 @@ pub enum Carrier {
 pub enum PqPolicyError {
     #[error("a {scheme} {carrier:?} is not allowed for the {role:?} role at height {height}{}", .never.then_some(" (nor at any height on this chain)").unwrap_or(""))]
     NotAllowed { role: KeyRole, scheme: SigScheme, carrier: Carrier, height: u64, never: bool },
+    /// Issue #214: a new key for a level-3 role, of a scheme below level 3.
+    #[error("a new {role:?} key must be ml-dsa-65 or ml-dsa-87 from the level-3 height; this one is {scheme} (height {height})")]
+    BelowLevel3 { role: Level3Role, scheme: SigScheme, height: u64 },
+}
+
+/// The roles level 3 holds (issue #214): who signs for custody. A custody signer is a
+/// [`KeyRole::MultisigSigner`] of one of the [`custody_accounts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Level3Role {
+    Validator,
+    Guardian,
+    PauseKey,
+    CustodySigner,
+}
+
+/// What [`check_new_keys`] asks the state: whether a key already holds a level-3 role (then it
+/// is not new, and is never refused), and the current signers of a custody account.
+pub trait KeysInState {
+    /// Whether `key` already holds `role`: a registered validator's key, a current or pending PQ
+    /// guardian, the current or pending pause key. (Custody signers are asked through
+    /// [`KeysInState::custody_signers`].)
+    fn holds(&self, role: Level3Role, key: &PublicKey) -> bool;
+    /// `None` when `account` is not a custody account; otherwise its current signers (empty when
+    /// the account does not exist yet).
+    fn custody_signers(&self, account: &[u8; 32]) -> Option<Vec<PublicKey>>;
+}
+
+/// The level-3 rule over a transaction (issue #214): from [`PqPolicy::level3_active`], every key
+/// `tx` brings into a level-3 role that the state does not already hold there must be ML-DSA-65
+/// or ML-DSA-87. Keys entering a role:
+///
+/// - **Validator**: a `Bond` / `BondVested` registration's key (a registration is refused for a
+///   known validator), an `AdmitValidator` candidate;
+/// - **Guardian**: every key of a PQ-set rotation (v1 and V2) not in the current or pending set —
+///   so a rotation that replaces one guardian re-lists the others unrefused;
+/// - **PauseKey**: a pause-key rotation's key, unless it is the current or pending one;
+/// - **CustodySigner**: a `CreateMultisig` signer when the id it creates is a custody account,
+///   a `MultisigRotate` signer of a custody account who is not one of its current signers.
+///
+/// Every other key is a signature by a key already in state, or a role level 3 does not hold.
+/// The `match` names every [`Action`] variant with no wildcard. Cheap — scheme bytes and set
+/// lookups — so it runs before any verify. Nothing at all is read below the level-3 height.
+pub fn check_new_keys(policy: &PqPolicy, tx: &Transaction, height: u64, state: &dyn KeysInState) -> Result<(), PqPolicyError> {
+    if !policy.level3_active(height) {
+        return Ok(());
+    }
+    use Level3Role::*;
+    let new = |role, k: &PublicKey| if state.holds(role, k) { Ok(()) } else { policy.check_new_key(role, k, height) };
+    let registration = |r: &Option<crate::types::actions::Registration>| match r {
+        Some(r) => new(Validator, &r.public_key),
+        None => Ok(()),
+    };
+    let custody = |account: &[u8; 32], signers: &[PublicKey]| match state.custody_signers(account) {
+        Some(current) => signers
+            .iter()
+            .filter(|k| !current.contains(k))
+            .try_for_each(|k| policy.check_new_key(CustodySigner, k, height)),
+        None => Ok(()),
+    };
+    match &tx.action {
+        Action::None
+        | Action::Deploy { .. }
+        | Action::Call { .. }
+        | Action::BridgeBurn { .. }
+        | Action::TokenBurn { .. }
+        | Action::Invoke { .. }
+        | Action::InvokeAt { .. }
+        | Action::PerpStateProof { .. }
+        | Action::MultisigDeposit { .. }
+        | Action::BeaconReveal { .. }
+        // Signatures by keys already in state (validators, the guardian quorum, the pause key,
+        // signers), or keys of roles level 3 does not hold (accounts, aggregators).
+        | Action::Mint { .. }
+        | Action::Unbond { .. }
+        | Action::Withdraw { .. }
+        | Action::BeaconCommit { .. }
+        | Action::BridgeAttest { .. }
+        | Action::UnpauseMints { .. }
+        | Action::RegisterBridgedToken { .. }
+        | Action::ListBacking { .. }
+        | Action::RegisterAggregator { .. }
+        | Action::UnbondAggregator { .. }
+        | Action::WithdrawAggregator { .. }
+        | Action::Aggregate { .. }
+        | Action::SlashAggregator { .. }
+        | Action::RegisterToken { .. }
+        | Action::TokenMint { .. }
+        | Action::SetAuthority { .. }
+        | Action::PauseMints { .. }
+        | Action::CancelRotation { .. }
+        | Action::ClaimVested { .. }
+        | Action::UnbondVested { .. }
+        | Action::RevokeVesting { .. }
+        | Action::SetRandPrice { .. }
+        | Action::SlashEquivocation { .. }
+        | Action::PerpDeposit { .. }
+        | Action::PerpOrder { .. }
+        | Action::PerpCancel { .. }
+        | Action::PerpWithdraw { .. }
+        | Action::PerpOracle { .. }
+        | Action::MultisigPay { .. } => Ok(()),
+        Action::Bond { registration: r, .. } | Action::BondVested { registration: r, .. } => registration(r),
+        Action::AdmitValidator { candidate, .. } => new(Validator, candidate),
+        Action::RotatePqGuardians { new_pq_guardians, .. } | Action::RotatePqGuardiansV2 { new_pq_guardians, .. } => {
+            new_pq_guardians.iter().try_for_each(|k| new(Guardian, k))
+        }
+        Action::RotatePauseKey { new_pause_key, .. } | Action::RotatePauseKeyV2 { new_pause_key, .. } => {
+            new(PauseKey, new_pause_key)
+        }
+        Action::CreateMultisig { salt, signers, threshold } => {
+            custody(&crate::ledger::multisig::account_id(tx.chain_id, salt, *threshold, signers), signers)
+        }
+        Action::MultisigRotate { account, signers, .. } => custody(account, signers),
+    }
+}
+
+/// One key still holding a level-3 role with a scheme below level 3 ([`LegacyKeyReport`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyKey {
+    pub role: Level3Role,
+    /// Who holds it: a validator's address (base58), `guardian <i>`, `pause key`, or
+    /// `<account id hex> signer <i>`.
+    pub holder: String,
+    /// The key's scheme (`dilithium2`, `ml-dsa-44`), or `unknown` for bytes of no scheme.
+    pub scheme: String,
+}
+
+/// The legacy keys still active in level-3 roles (issue #214): what must rotate before (or since)
+/// the chain's level-3 height. Nothing refuses them; the node logs them at startup once the height is
+/// set and serves them as `rand_getPqLegacyKeys` (`rand-node pq-legacy-keys`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyKeyReport {
+    /// The height the report was taken at (the tip).
+    pub height: u64,
+    pub agility_height: Option<u64>,
+    pub level3_height: Option<u64>,
+    /// Whether level 3 is in force at `height`.
+    pub level3_active: bool,
+    /// Custody accounts this build lists for the chain, hex (whether or not they exist yet).
+    pub custody_accounts: Vec<String>,
+    pub keys: Vec<LegacyKey>,
+}
+
+impl LegacyKeyReport {
+    /// The report over `roles`: each `(role, holder, key)` whose key is below level 3.
+    pub fn new(
+        policy: &PqPolicy,
+        height: u64,
+        custody: &[[u8; 32]],
+        roles: impl IntoIterator<Item = (Level3Role, String, PublicKey)>,
+    ) -> LegacyKeyReport {
+        let keys = roles
+            .into_iter()
+            .filter(|(_, _, k)| !k.scheme().is_some_and(PqPolicy::level3_scheme))
+            .map(|(role, holder, k)| LegacyKey {
+                role,
+                holder,
+                scheme: k.scheme().map_or_else(|| "unknown".to_string(), |s| s.to_string()),
+            })
+            .collect();
+        LegacyKeyReport {
+            height,
+            agility_height: policy.activation(),
+            level3_height: policy.level3(),
+            level3_active: policy.level3_active(height),
+            custody_accounts: custody.iter().map(hex::encode).collect(),
+            keys,
+        }
+    }
 }
 
 impl PqPolicyError {
     /// Whether the policy allows the refused scheme for its role at no height: a permanent
     /// verdict on the bytes (see the type's doc).
+    ///
+    /// A level-3 refusal is never permanent: whether a key is *new* is read off the state.
     pub fn never(&self) -> bool {
         match self {
             PqPolicyError::NotAllowed { never, .. } => *never,
+            PqPolicyError::BelowLevel3 { .. } => false,
         }
     }
 }
@@ -316,14 +638,27 @@ pub fn check_transaction(policy: &PqPolicy, tx: &Transaction, height: u64) -> Re
 /// The policy over a genesis file, at height 0: every key it seeds — validators, the bridge's PQ
 /// guardians and pause key, vesting beneficiaries and revokers, multisig signers — must be
 /// allowed for its role at the genesis block. Under an unscheduled policy (or one activating
-/// after 0) that is Dilithium2 only.
+/// after 0) that is Dilithium2 only. Under a policy at level 3 from block 0, validators, PQ
+/// guardians and the pause key must be ML-DSA-65 or -87 as well ([`check_genesis_custody`] holds
+/// the custody accounts, which only the genesis hash identifies).
 pub fn check_genesis(policy: &PqPolicy, g: &crate::genesis::Genesis) -> Result<(), PqPolicyError> {
     use KeyRole::*;
     let key = |role, k: &PublicKey| policy.check_key(role, k, 0);
-    g.validators.iter().try_for_each(|v| key(Validator, &v.public_key))?;
+    // Level 3 at the genesis block (issue #214): every key a genesis seeds enters its role there.
+    let level3 = |role, k: &PublicKey| policy.check_new_key(role, k, 0);
+    for v in &g.validators {
+        key(Validator, &v.public_key)?;
+        level3(Level3Role::Validator, &v.public_key)?;
+    }
     if let Some(b) = &g.bridge {
-        b.pq_guardians.iter().try_for_each(|k| key(Guardian, k))?;
-        b.pause_key.as_ref().map_or(Ok(()), |k| key(PauseKey, k))?;
+        for k in &b.pq_guardians {
+            key(Guardian, k)?;
+            level3(Level3Role::Guardian, k)?;
+        }
+        if let Some(k) = &b.pause_key {
+            key(PauseKey, k)?;
+            level3(Level3Role::PauseKey, k)?;
+        }
     }
     if let Some(v) = &g.vesting {
         for e in &v.entries {
@@ -335,6 +670,17 @@ pub fn check_genesis(policy: &PqPolicy, g: &crate::genesis::Genesis) -> Result<(
         for a in &m.accounts {
             a.signers.iter().try_for_each(|k| key(MultisigSigner, k))?;
         }
+    }
+    Ok(())
+}
+
+/// Level 3 over a genesis's custody accounts (issue #214): under a policy at level 3 from block 0,
+/// every signer of a genesis multisig account whose id is in `custody` must be ML-DSA-65 or -87.
+/// Called by `Genesis::build` once the genesis hash (which keys [`custody_accounts`]) is known.
+pub fn check_genesis_custody(policy: &PqPolicy, g: &crate::genesis::Genesis, custody: &[[u8; 32]]) -> Result<(), PqPolicyError> {
+    let Some(m) = &g.multisig else { return Ok(()) };
+    for a in m.accounts.iter().filter(|a| custody.contains(&a.id(g.chain_id))) {
+        a.signers.iter().try_for_each(|k| policy.check_new_key(Level3Role::CustodySigner, k, 0))?;
     }
     Ok(())
 }

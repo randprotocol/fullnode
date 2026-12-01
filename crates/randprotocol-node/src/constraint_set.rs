@@ -541,4 +541,32 @@ mod tests {
             }
         }
     }
+
+    /// Level 3's custody table (issue #214, `pq_policy::CUSTODY_ACCOUNTS`) names chain 22's listed
+    /// genesis and, in it, exactly the treasury: the committed `deploy/genesis-chain22.json`'s only
+    /// multisig account, 5 of 6. The ledger it builds carries the list; no other committed
+    /// genesis has a row.
+    #[test]
+    fn the_custody_table_is_chain_22s_treasury() {
+        use randprotocol_core::pq_policy::{custody_accounts, CHAIN_22_TREASURY, CUSTODY_ACCOUNTS};
+        for (chain, hash, _) in CUSTODY_ACCOUNTS {
+            assert_eq!(listed(hash).map(|(c, _)| c), Some(chain), "the custody row names chain {chain}'s listed genesis");
+        }
+        let deploy = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy");
+        let file = randprotocol_core::genesis::Genesis::from_json(&std::fs::read_to_string(format!("{deploy}/genesis-chain22.json")).unwrap()).unwrap();
+        let accounts = &file.multisig.as_ref().expect("chain 22 seeds the treasury").accounts;
+        assert_eq!(accounts.len(), 1, "the treasury is chain 22's only genesis multisig account");
+        assert_eq!((accounts[0].threshold, accounts[0].signers.len()), (5, 6), "5 of 6");
+        assert_eq!(hex::encode(accounts[0].id(22)), CHAIN_22_TREASURY);
+        let executor = crate::node::executor_for_profile(&file.fri_profile).unwrap();
+        let gs = file.build(executor.as_ref()).unwrap();
+        assert_eq!(gs.hash().to_hex(), "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0", "chain 22's genesis is unchanged");
+        assert_eq!(gs.ledger.custody_accounts(), &[accounts[0].id(22)]);
+        assert_eq!(gs.ledger.pq_policy().level3(), None, "level 3 is unscheduled");
+        for (chain, hash) in committed_genesis_files() {
+            if chain != 22 {
+                assert!(custody_accounts(&hash).is_empty(), "chain {chain}");
+            }
+        }
+    }
 }

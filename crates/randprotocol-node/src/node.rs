@@ -58,6 +58,8 @@ pub(crate) const SYNC_GIVE_UP: Duration = network::SYNC_REQUEST_TIMEOUT;
 pub struct NodeConfig {
     pub datadir: PathBuf,
     pub seed: [u8; 32],
+    /// The key file's signature scheme (issue #214): the node's key is `seed` under it.
+    pub scheme: randprotocol_core::crypto::SigScheme,
     pub listen: Vec<Multiaddr>,
     pub bootstrap: Vec<Multiaddr>,
     pub rpc_addr: SocketAddr,
@@ -104,6 +106,13 @@ pub struct NodeConfig {
     /// CON-601: where the pinned perps state-proof key files are read from (consulted only on a
     /// chain whose genesis lists `perps.state_proof_keys`).
     pub perps_keys: crate::perps_key::PerpsKeyOptions,
+}
+
+impl NodeConfig {
+    /// The node's key: `seed` under the key file's scheme (issue #214).
+    pub fn keypair(&self) -> Result<Keypair, randprotocol_core::crypto::CryptoError> {
+        Keypair::from_seed_with(self.scheme, self.seed)
+    }
 }
 
 /// Handles returned by `Node::start` so tests and the CLI can observe the node.
@@ -284,6 +293,10 @@ pub fn reload_ledger_from(
     // And the scheme policy (issue #213; `pq_policy::PQ_AGILITY_ACTIVATIONS`, by genesis hash): a node that came back
     // without it would refuse, from the activation height, every ML-DSA key its peers admit.
     ledger.set_pq_policy(gs.ledger.pq_policy());
+    // And level 3's custody accounts (issue #214; `pq_policy::CUSTODY_ACCOUNTS`, keyed by the
+    // genesis hash): a node that came back without them would admit, from the level-3 height, a
+    // legacy custody signer its peers refuse.
+    ledger.set_custody_accounts(gs.ledger.custody_accounts().to_vec());
     // And the proof window (issue #118; genesis `proof_window_blocks`), with the anchor rows past
     // the 256 `load_ledger` reads: a node that came back at 256 would refuse every bundle whose
     // anchor or `time` is older than that and inside the genesis window — applied by its peers,
@@ -2714,6 +2727,24 @@ pub async fn start(cfg: NodeConfig) -> Result<NodeHandle> {
     start_with(cfg, RpcOptions::default(), NetOptions::default()).await
 }
 
+/// The startup warning lines for level 3 (issue #214): nothing while the level-3 height is
+/// unscheduled; otherwise one line saying how many legacy keys hold level-3 roles (before or
+/// past the height) and one per key.
+pub fn pq_legacy_key_warnings(r: &randprotocol_core::pq_policy::LegacyKeyReport) -> Vec<String> {
+    let Some(level3) = r.level3_height else { return Vec::new() };
+    if r.keys.is_empty() {
+        return Vec::new();
+    }
+    let when = if r.level3_active { format!("past the level-3 height {level3}") } else { format!("before the level-3 height {level3}") };
+    let mut out = vec![format!(
+        "pq level 3: {} legacy key(s) still hold validator/guardian/pause/custody roles at height {} ({when}); new keys in these roles must be ml-dsa-65 or ml-dsa-87 — rotate these (`rand-node pq-legacy-keys`)",
+        r.keys.len(),
+        r.height
+    )];
+    out.extend(r.keys.iter().map(|k| format!("pq level 3: legacy {:?} key {} ({})", k.role, k.holder, k.scheme)));
+    out
+}
+
 pub async fn start_with(cfg: NodeConfig, rpc_options: RpcOptions, net_options: NetOptions) -> Result<NodeHandle> {
     // The public listener is its own socket (audit v6): the same address as the operator's
     // would make one of them unreachable, and a wildcard operator port beside it would put the
@@ -2723,7 +2754,7 @@ pub async fn start_with(cfg: NodeConfig, rpc_options: RpcOptions, net_options: N
             anyhow::bail!("--public-rpc {public} collides with --rpc {}: the public listener needs its own port", cfg.rpc_addr);
         }
     }
-    let key = Keypair::from_seed(cfg.seed).context("bad key seed")?;
+    let key = cfg.keypair().context("bad key seed")?;
     let (gs, executor) = load_genesis(&cfg.datadir)?;
     // Every verifier the node runs, on every path, through one digest-keyed cache
     // (docs/compute-optimization.md §3.3): admission fills it, apply reads it.
@@ -2813,8 +2844,15 @@ pub async fn start_with(cfg: NodeConfig, rpc_options: RpcOptions, net_options: N
     // that refused the key at startup would have nothing to vote with. `HotStuff::resume` keeps a
     // signer that is in no current set and observes until an epoch admits it; what the RPC
     // reports as *in the current set* is `active_validator`.
-    let signer = if cfg.validator { Some(Keypair::from_seed(cfg.seed)?) } else { None };
+    let signer = if cfg.validator { Some(cfg.keypair()?) } else { None };
     let mut hs = resume_consensus_from(&storage, &gs, signer, cfg.base_timeout, cfg.max_timeout, executor.clone(), stored)?;
+    // Level 3 (issue #214): once a level-3 height is set, the legacy keys still holding a
+    // validator, guardian, pause-key or custody-signer role are said here, every start. Nothing
+    // refuses them (that would halt the chain); they are what must rotate. Silent while the
+    // height is unscheduled — every chain today.
+    for line in pq_legacy_key_warnings(&hs.committed_ledger().pq_legacy_keys()) {
+        tracing::warn!("{line}");
+    }
     // The covered source (spec §3.2): on a chain that aggregates, proposals and candidates
     // carrying an `Aggregate` apply through the covered-carrying path, answered from the store.
     // Set once, before the loop's first proposal; a chain without the section never consults it.
@@ -3190,7 +3228,7 @@ pub async fn start_with(cfg: NodeConfig, rpc_options: RpcOptions, net_options: N
     if let Some(p) = cfg.gas_policy {
         mempool.set_gas_policy(p);
     }
-    let binding_signer = if cfg.validator { Some(Keypair::from_seed(cfg.seed)?) } else { None };
+    let binding_signer = if cfg.validator { Some(cfg.keypair()?) } else { None };
     let apply_inline = cfg.apply_inline;
     if apply_inline {
         tracing::info!("incoming proposals are applied on the consensus loop (--apply-proposals-inline)");
@@ -4530,6 +4568,9 @@ impl Node {
                 let epoch = self.hs.tip_ledger().epoch();
                 let _ = reply.send((epoch, views.iter().map(|v| self.hs.leader(*v)).collect()));
             }
+            NodeCommand::PqLegacyKeys { reply } => {
+                let _ = reply.send(self.hs.tip_ledger().pq_legacy_keys());
+            }
         }
         Ok(())
     }
@@ -4550,7 +4591,7 @@ impl Node {
     /// predicate `rand_status.faucet` reports) — refused here, naming the minter set, before
     /// anything is built, rather than by the pool after.
     async fn mint(&mut self, to: ShieldedAddress, amount: u64) -> std::result::Result<Hash, String> {
-        let key = Keypair::from_seed(self.cfg.seed).expect("seed validated at startup");
+        let key = self.cfg.keypair().expect("seed validated at startup");
         if let Some(why) = admission::faucet_refusal_at(&self.gs, self.hs.tip_ledger(), self.hs.is_validator(), &key.address()) {
             return Err(why);
         }
@@ -5989,7 +6030,7 @@ impl Node {
         ccfg.domain = self.gs.signing_domain();
         ccfg.base_timeout = self.cfg.base_timeout;
         ccfg.max_timeout = self.cfg.max_timeout;
-        let signer = if self.hs.is_validator() { Some(Keypair::from_seed(self.cfg.seed)?) } else { None };
+        let signer = if self.hs.is_validator() { Some(self.cfg.keypair()?) } else { None };
         let safety = self.hs.safety_state();
         // The certified chain the replica being replaced holds (audit v5, CON-4): what extends
         // the new head is put back, the rest — at or under it, or off the synced branch — is
@@ -6101,6 +6142,23 @@ pub fn faucet_mint_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #214: the startup warning says nothing while the level-3 height is unscheduled, and
+    /// once it is set names every legacy key, before the height and past it.
+    #[test]
+    fn the_level3_startup_warning_names_legacy_keys_once_scheduled() {
+        use randprotocol_core::pq_policy::{LegacyKeyReport, Level3Role, PqPolicy};
+        let legacy = || vec![(Level3Role::Validator, "v1".to_string(), Keypair::from_seed([1; 32]).unwrap().public_key().clone())];
+        assert!(pq_legacy_key_warnings(&LegacyKeyReport::new(&PqPolicy::unscheduled(), 9, &[], legacy())).is_empty());
+        let scheduled = PqPolicy::with_activation(Some(0)).with_level3(Some(10));
+        let before = pq_legacy_key_warnings(&LegacyKeyReport::new(&scheduled, 9, &[], legacy()));
+        assert_eq!(before.len(), 2);
+        assert!(before[0].contains("1 legacy key(s)") && before[0].contains("before the level-3 height 10"), "{before:?}");
+        assert_eq!(before[1], "pq level 3: legacy Validator key v1 (dilithium2)");
+        let past = pq_legacy_key_warnings(&LegacyKeyReport::new(&scheduled, 10, &[], legacy()));
+        assert!(past[0].contains("past the level-3 height 10"));
+        assert!(pq_legacy_key_warnings(&LegacyKeyReport::new(&scheduled, 10, &[], vec![])).is_empty(), "nothing left to rotate");
+    }
 
     /// Constraint set 9 (the MODQ chip) moved every verifier key and the proof encoding, so a
     /// set-9-or-later build verifies none of chain 18's, 19's or 20's proofs and must refuse their
@@ -8407,6 +8465,7 @@ mod tests {
             viewing_open: false,
             datadir: PathBuf::new(),
             seed: *key(1).seed(),
+            scheme: key(1).scheme(),
             listen: Vec::new(),
             bootstrap: Vec::new(),
             rpc_addr: "127.0.0.1:0".parse().unwrap(),

@@ -134,3 +134,151 @@ count real encoded lengths and have room for ML-DSA-87. The consensus cap on `Sl
 (`staking::MAX_EVIDENCE_BYTES`, 1 MiB) does not fit two headers of 100 ML-DSA-87 votes each
 (about 1.46 MB). From the activation height it is `MAX_EVIDENCE_BYTES_PQ` (2 MiB), checked at
 compile time against `staking::evidence_bound()`. Below the height it is 1 MiB, as before.
+
+## Level 3 (issue #214)
+
+CIRG Statement 1 recommends the highest security level each application can support, and names
+the smallest lattice sets as the first exposed. Level 3 moves the roles that hold custody or run
+consensus to NIST category 3 or 5. Code: `pq_policy::PQ_LEVEL3_ACTIVATIONS`, `PqPolicy::with_level3`,
+`check_new_keys`, `KeysInState`, `LegacyKeyReport`, `CUSTODY_ACCOUNTS`.
+
+The level-3 height is the second height, keyed by genesis hash like the first:
+`pq_policy::PQ_LEVEL3_ACTIVATIONS: [(chain id, genesis hash, Option<u64>)]`, chain 22's row
+`CHAIN_22_PQ_LEVEL3_HEIGHT: Option<u64> = None`, every chain without a row unscheduled. A set row
+must be at or after the same genesis's agility row, which must be set (a compile-time check over
+both tables), and it is in force only where the agility height is too. `PqPolicy::for_genesis`
+reads both rows; like the agility height it is held in `Ledger::pq_policy`, outside the state
+root, equality and genesis hash. A devnet or a test sets its own with
+`PqPolicy::with_activation(Some(a)).with_level3(Some(l))`.
+
+From the level-3 height (that block included), a key that **enters** one of these roles must be
+ML-DSA-65 or ML-DSA-87:
+
+| role | where a key enters it |
+|---|---|
+| Validator | a `Bond` or `BondVested` registration, an `AdmitValidator` candidate; genesis validators |
+| Guardian | every key of `RotatePqGuardians` / `RotatePqGuardiansV2`; genesis `pq_guardians` |
+| PauseKey | `RotatePauseKey` / `RotatePauseKeyV2`; genesis `pause_key` |
+| CustodySigner | `CreateMultisig` whose id is a custody account, `MultisigRotate` of a custody account; genesis signers of a custody account |
+
+A key already in state is not new and is **never refused**: refusing it would halt the chain. A
+validator key in the register, a key in the current or pending PQ guardian set, the current or
+pending pause key, and a current signer of the custody account all pass. So a rotation that
+replaces one guardian, or one of the treasury's six signers, re-lists the others unrefused, and
+the legacy keys keep signing (votes, QCs, the guardian quorum, the treasury's 5 of 6) until they
+are rotated out. A candidate admitted by vote before the height but registering after it is a new
+key at registration. Only signatures by keys already in state, and roles level 3 does not hold
+(accounts, aggregators, ordinary multisig signers, peer bindings), are untouched.
+
+The rule is `check_new_keys`, one `match` over every `Action` variant with no wildcard. It runs in
+`Ledger::validate_inner` right after `check_transaction`, before any signature or proof, and reads
+nothing below the height. Its refusal is `PqPolicyError::BelowLevel3 { role, scheme, height }`. It
+is not cached as permanent at admission, because state decides it.
+
+### Custody accounts
+
+Nothing in a genesis file or in state marks a multisig account as custody. An account is a signer
+list and a threshold, nothing else. So this build lists them in `pq_policy::CUSTODY_ACCOUNTS`:
+`(chain id, genesis hash, account ids)`, keyed by the genesis hash like
+`staking::HARDENING_ACTIVATIONS`. `Genesis::build` reads the row into `Ledger::custody_accounts`
+(outside the root), and the node's `reload_ledger` restores it. An id can be listed before its
+account exists, because `multisig::account_id` is derived from the salt, threshold and signers. A
+custody account opened later by `CreateMultisig` is therefore held from its creation.
+
+- **Chain 22:** one row, the treasury `51d02a902e9a4e01499858a0a907cbce7e483d855e59b0fccf45073f7a39439a`
+  (5 of 6, the only multisig account in `deploy/genesis-chain22.json`).
+  `constraint_set::tests::the_custody_table_is_chain_22s_treasury` derives the id from the
+  committed file.
+- **Bridge admin:** chain 22 has no bridge-admin multisig account. The bridge is governed by the PQ
+  guardian quorum and the pause key, which are level-3 roles themselves. A bridge-admin account
+  created later is added to the row by its id. Treasury and bridge-admin sets are 5 of 6.
+- **A new chain:** its row is added once its genesis hash is known, as the hardening height is.
+
+### The report
+
+The legacy keys still in level-3 roles are listed by `Ledger::pq_legacy_keys`. A key is listed
+when its scheme is below ML-DSA-65 (Dilithium2, ML-DSA-44), or when its bytes are no scheme's. The
+list covers registered validators with stake bonded or unbonding, the current PQ guardians and
+pause key, and the current signers of each custody account. It is available in three places:
+
+- the node's startup log: one warning line per key, every start, once a level-3 height is set
+  (before or past it), and nothing while it is unset;
+- `rand_getPqLegacyKeys` (operator listener, [`docs/rpc.md`](rpc.md#rand_getpqlegacykeys));
+- `rand-node pq-legacy-keys [--json]`.
+
+### Migration
+
+1. Schedule the chain's agility row (`CHAIN_22_PQ_AGILITY_HEIGHT`, F): ML-DSA is accepted for
+   every role, and Dilithium2 still is.
+2. Schedule its level-3 row (`CHAIN_22_PQ_LEVEL3_HEIGHT`, F or later): new validator, guardian,
+   pause and custody keys must be ML-DSA-65 or -87.
+3. Rotate with the existing actions. Validators re-register under new keys (`rand-node keygen
+   --scheme ml-dsa-65`). Guardians and the pause key use `rand-node bridge-gov rotate-pq|rotate-pause`
+   with ML-DSA-65 key files. Treasury signers use `rand-node multisig rotate`, keeping 5 of 6.
+   `rand-node pq-legacy-keys` shows what is left.
+4. A later fork (F2) refuses Dilithium2 for those roles outright. That is not built.
+
+## Key files and tools
+
+`rand-node keygen --scheme {dilithium2,ml-dsa-44,ml-dsa-65,ml-dsa-87}`. The default is
+`dilithium2`, and its file (`seed`, `address`, `public_key`) and output are byte-identical to
+earlier builds. Any other scheme adds `"scheme": "<name>"` to the file and a `scheme:` line to the
+output. The key is the seed under that scheme. A file that names a scheme must carry the public key
+its seed derives under it, or every reader refuses it. Every key-file reader follows the file's
+scheme:
+
+- the node's own key (`NodeConfig::scheme`);
+- `address`, `register`, `unbond`, `withdraw`, `admit`, `price`, `multisig … sign`;
+- `bridge-gov … sign`, including possession lines;
+- the wallet's token-authority and perps trading keys (`wallet::load_authority_key`).
+
+The private multisig signer (`msauth`) refuses a non-Dilithium2 key file by name. Public keys
+given as hex (`--new-key`, `--signer`, `--candidate`) may be of any scheme. A binary older than
+this field ignores `scheme` and derives the seed's Dilithium2 key, which is a different key and
+address. Do not hand an ML-DSA key file to one.
+
+## Measured cost
+
+Measured with `rand-node bench sig --iters 2000 --validators 100 --qc-rounds 50` (release build,
+Apple M4 Max, 16 cores, 2026-12-01). Sign and verify are the median of 2 000 rounds on one thread.
+The QC is 100 equal-stake votes, encoded with bincode as it travels in a block header (each vote
+carries its voter's key and signature). QC verify is consensus's parallel path, median of 50; it
+varied by up to 2× between runs on a loaded machine.
+
+| scheme | pk B | sig B | sign µs | verify µs | vote B | QC of 100, B | QC of 100 verify, ms |
+|---|---|---|---|---|---|---|---|
+| dilithium2 | 1 312 | 2 420 | 95 | 32 | 3 788 | 378 848 | 6.7 |
+| ml-dsa-44 | 1 313 | 2 421 | 87 | 31 | 3 790 | 379 048 | 6.5 |
+| ml-dsa-65 | 1 953 | 3 310 | 154 | 51 | 5 319 | 531 948 | 9.2 (one run 19.6) |
+| ml-dsa-87 | 2 593 | 4 628 | 205 | 92 | 7 277 | 727 748 | 12.5–14.9 |
+
+- **Verify:** ML-DSA-65 is 1.6× Dilithium2 per signature (51 vs 32 µs) and ML-DSA-87 is 2.9×.
+  For 100 validators ML-DSA-65 adds about 2 ms of single-thread verify per QC (5.1 vs 3.2 ms).
+  That is small against the 56 ms acceptance budget of the hot-path work. Quorum-sized (67-vote)
+  QCs measured 3.0 / 4.7 / 6.0 ms verify for Dilithium2 / ML-DSA-65 / ML-DSA-87.
+- **QC size:** 100 votes grow from 379 KB to 532 KB (+40 %) under ML-DSA-65, and to 728 KB under
+  ML-DSA-87. The issue's 242 → 331 KB counts signatures alone. A QC also carries each voter's key.
+  A quorum QC of 67 votes is 254 / 356 / 488 KB.
+- **Brakes:** `max_block_bytes` counts transactions only, so a header's QC rides in the headroom.
+  - Gossip allows `max_block_bytes + 1 MiB`. That fits a 100-vote QC of any scheme. The headroom
+    runs out at about 276 Dilithium2, 197 ML-DSA-65 or 144 ML-DSA-87 votes.
+  - Sync budgets 2 MiB for a block's two QCs and its receipts. Two 100-vote ML-DSA-65 QCs are
+    1.06 MB, and two ML-DSA-87 QCs are 1.46 MB.
+  - Chain 22 runs 25 validators, so it is far inside all of these. The mempool and the block cap
+    weigh transactions by their encoded bytes, so a tagged signature is charged what it weighs.
+  - The vote cache's per-entry estimate (about 3.8 KB) becomes 5.3 KB under ML-DSA-65.
+- **Verify caches distinguish schemes.** `VerifiedQcs` keys a QC by its bincode bytes and the
+  validator set's, which include every tagged key and signature.
+  The proof verdict cache (`verify_cache.rs`, `verify_auth`) keys an auth verdict by the
+  transaction's binding. The binding keeps every key and signature of the action in its encoded,
+  tagged form. Test: `verify_cache::tests::a_keys_scheme_is_in_the_auth_key`.
+
+### Still open before any activation
+
+The fixed-layout preimages noted under issue #213 are still open. They concatenate keys without
+lengths: `bridge::gov` rotation messages, `multisig::account_id`, and the vesting and multisig
+state bytes. They stay unambiguous only while every key is 1 312 bytes. With mixed tagged lengths,
+two multisets of key lengths can have the same count and total. For example, two ML-DSA-65 keys
+(2 × 1 953) and one ML-DSA-87 key plus one ML-DSA-44 key (2 593 + 1 313) both make 3 906 bytes. These
+preimages should be length-prefixed from the activation height before either height is
+scheduled.
