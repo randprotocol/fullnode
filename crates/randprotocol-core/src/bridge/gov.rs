@@ -14,6 +14,10 @@
 //! M_rotate_pause = b"rand-bridge-pq-rotate-pause-1" ‖ chain_id u64 ‖ nonce u64 ‖ key [1312]
 //! ```
 //!
+//! A new PQ set holding any key that is not 1 312 bytes (a scheme-tagged key, issue #213) is
+//! signed as `b"rand-bridge-pq-rotate-pq-3" ‖ chain_id u64 ‖ nonce u64 ‖ u32 count ‖ (u32 len ‖
+//! key)*` (genesis-bound: `…-4`), so keys of different lengths cannot be split two ways.
+//!
 //! `M_rotate_pq` and `M_rotate_pause` (audit v4, bridge rules v2 — `docs/bridge.md` §21) carry the
 //! bridge's `rotation_nonce` and are signed by a PQ guardian quorum of the *current* set; the keys
 //! are Dilithium2 public keys, exactly 1 312 raw bytes each, in index order (the count is the
@@ -42,6 +46,11 @@ pub const REGISTER_DOMAIN: &[u8] = b"rand-bridge-pq-register-1";
 pub const ROTATE_PQ_DOMAIN: &[u8] = b"rand-bridge-pq-rotate-pq-1";
 /// `M_rotate_pause`'s domain tag: 29 ASCII bytes, no terminator.
 pub const ROTATE_PAUSE_DOMAIN: &[u8] = b"rand-bridge-pq-rotate-pause-1";
+/// `M_rotate_pq`'s tag when the new set holds a key that is not 1 312 bytes (issue #213): each key
+/// then rides behind a `u32` length. 26 bytes, the last differing from `…-1` and `…-2`.
+pub const ROTATE_PQ_DOMAIN_KEYED: &[u8] = b"rand-bridge-pq-rotate-pq-3";
+/// [`ROTATE_PQ_DOMAIN_KEYED`]'s genesis-bound form.
+pub const ROTATE_PQ_DOMAIN_KEYED_V2: &[u8] = b"rand-bridge-pq-rotate-pq-4";
 
 /// `domain ‖ chain_id (u64 BE) ‖ nonce (u64 BE)` — the head every governance message starts with.
 fn head(domain: &[u8], chain_id: u64, nonce: u64) -> Vec<u8> {
@@ -109,20 +118,28 @@ pub fn register_message(
 
 /// `M_rotate_pq`: what a PQ guardian quorum of the current set signs to replace the whole PQ set
 /// with `new_pq_guardians` at `rotation_nonce` (bridge rules v2). A `u32` count of keys, then each
-/// key's raw bytes in index order — `PublicKey::as_bytes`, which admission has held to exactly
-/// [`crate::bridge::PQ_PUBLIC_KEY_LEN`] (1 312) each before this is built.
+/// key's raw bytes in index order — `PublicKey::as_bytes`, 1 312 bytes each for a legacy
+/// Dilithium2 set.
+///
+/// Issue #213: a set holding any key that is not 1 312 bytes (a scheme-tagged key) is written
+/// under [`ROTATE_PQ_DOMAIN_KEYED`] (`…-3`) with each key as `u32 BE length ‖ bytes`
+/// ([`crate::crypto::KeyLayout`]): back to back, keys of different lengths could be split two
+/// ways. The tag differs from `…-1` and `…-2` in its last byte, so such a message is never a
+/// legacy one. A legacy set's message is byte for byte what it was.
 pub fn rotate_pq_message(chain_id: u64, rotation_nonce: u64, new_pq_guardians: &[crate::crypto::PublicKey]) -> Vec<u8> {
-    let mut m = head(ROTATE_PQ_DOMAIN, chain_id, rotation_nonce);
+    let layout = crate::crypto::KeyLayout::of(new_pq_guardians);
+    let mut m = head(layout.domain(ROTATE_PQ_DOMAIN, ROTATE_PQ_DOMAIN_KEYED), chain_id, rotation_nonce);
     m.extend_from_slice(&(new_pq_guardians.len() as u32).to_be_bytes());
     for k in new_pq_guardians {
-        m.extend_from_slice(k.as_bytes());
+        layout.put(&mut m, k);
     }
     m
 }
 
 /// `M_rotate_pause`: what a PQ guardian quorum signs to replace the pause key with
-/// `new_pause_key` at `rotation_nonce` (bridge rules v2). The key's raw bytes, held to 1 312 by
-/// admission before this is built.
+/// `new_pause_key` at `rotation_nonce` (bridge rules v2). The key's raw bytes, 1 312 for a legacy
+/// key. Unlike `M_rotate_pq` this needs no length (issue #213): the key is the one variable field
+/// and the last, so the message's length fixes it, for a tagged key as for a legacy one.
 pub fn rotate_pause_message(chain_id: u64, rotation_nonce: u64, new_pause_key: &crate::crypto::PublicKey) -> Vec<u8> {
     let mut m = head(ROTATE_PAUSE_DOMAIN, chain_id, rotation_nonce);
     m.extend_from_slice(new_pause_key.as_bytes());
@@ -223,7 +240,11 @@ pub fn rotate_pq_message_in(
     rotation_nonce: u64,
     new_pq_guardians: &[crate::crypto::PublicKey],
 ) -> Vec<u8> {
-    rebind(domain, ROTATE_PQ_DOMAIN, ROTATE_PQ_DOMAIN_V2, rotate_pq_message(chain_id, rotation_nonce, new_pq_guardians))
+    let (tag, tag_v2) = match crate::crypto::KeyLayout::of(new_pq_guardians) {
+        crate::crypto::KeyLayout::Legacy => (ROTATE_PQ_DOMAIN, ROTATE_PQ_DOMAIN_V2),
+        crate::crypto::KeyLayout::LengthPrefixed => (ROTATE_PQ_DOMAIN_KEYED, ROTATE_PQ_DOMAIN_KEYED_V2),
+    };
+    rebind(domain, tag, tag_v2, rotate_pq_message(chain_id, rotation_nonce, new_pq_guardians))
 }
 
 /// [`rotate_pause_message`] on a chain of `domain`.
@@ -482,6 +503,47 @@ pub(crate) mod tests {
         // Neither is the other, nor a message of another kind at the same nonce.
         assert_ne!(rotate_pq_message(7, 1, &keys[1..]), rotate_pause_message(7, 1, &keys[1]));
         assert_ne!(&rotate_pq_message(7, 1, &keys)[..24], &unpause_message(7, 1)[..24]);
+    }
+
+    /// Issue #213: a new PQ set holding a key that is not 1 312 bytes is `…-3` (`…-4` bound to
+    /// the genesis) with every key behind a `u32` length, so the two sets of
+    /// `split_collision_pair` — the same count and the same bytes back to back — are two messages
+    /// (back to back they were one). A legacy set is `…-1` / `…-2` byte for byte as before, and a
+    /// tagged pause key needs no length: it is the message's last field.
+    #[test]
+    fn a_tagged_pq_set_is_length_prefixed_under_its_own_tag() {
+        let (a, b) = crate::crypto::split_collision_pair();
+        let (ma, mb) = (rotate_pq_message(22, 5, &a), rotate_pq_message(22, 5, &b));
+        assert_ne!(ma, mb);
+        let old = |l: &[PublicKey]| {
+            let mut m = head(ROTATE_PQ_DOMAIN, 22, 5);
+            m.extend_from_slice(&(l.len() as u32).to_be_bytes());
+            l.iter().for_each(|k| m.extend_from_slice(k.as_bytes()));
+            m
+        };
+        assert_eq!(old(&a), old(&b), "the ambiguity this fixes");
+        assert_eq!(&ma[..26], b"rand-bridge-pq-rotate-pq-3");
+        assert_eq!(&ma[26..42], &old(&a)[26..42], "chain id and nonce as before");
+        assert_eq!(&ma[42..46], &2u32.to_be_bytes());
+        assert_eq!(&ma[46..50], &(a[0].as_bytes().len() as u32).to_be_bytes());
+        assert_eq!(&ma[50..50 + a[0].as_bytes().len()], a[0].as_bytes());
+        assert_eq!(ma.len(), 46 + 8 + 1312 + 1313);
+        assert_eq!((ROTATE_PQ_DOMAIN_KEYED.len(), ROTATE_PQ_DOMAIN_KEYED_V2.len()), (26, 26));
+        let g = BindingDomain::Genesis(crate::crypto::Hash([0xb; 32]));
+        let bound = rotate_pq_message_in(&g, 22, 5, &a);
+        assert_eq!(&bound[..26], b"rand-bridge-pq-rotate-pq-4");
+        assert_eq!(&bound[26..58], &[0xb; 32]);
+        assert_eq!(&bound[58..], &ma[26..]);
+        assert_eq!(rotate_pq_message_in(&BindingDomain::ChainId, 22, 5, &a), ma);
+        assert_ne!(rotate_pq_message_in(&g, 22, 5, &b), bound);
+        // Legacy: unchanged in both bindings.
+        let legacy: Vec<PublicKey> = (0..2u8).map(|i| Keypair::from_seed([0x40 + i; 32]).unwrap().public_key().clone()).collect();
+        assert_eq!(rotate_pq_message(22, 5, &legacy), old(&legacy));
+        assert_eq!(&rotate_pq_message_in(&g, 22, 5, &legacy)[..26], b"rand-bridge-pq-rotate-pq-2");
+        // The pause key: the bytes after the head are the key, whatever its length.
+        let t = Keypair::from_seed_with(crate::crypto::SigScheme::MlDsa65, [3; 32]).unwrap().public_key().clone();
+        let p = rotate_pause_message(22, 5, &t);
+        assert_eq!((&p[..29], &p[45..]), (ROTATE_PAUSE_DOMAIN, t.as_bytes()));
     }
 
     /// Every vector of the `governance` section, counted: the four kinds the bridge repo ships

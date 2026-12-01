@@ -264,6 +264,10 @@ pub enum TxError {
     /// its user which upgrade it is waiting for rather than "invalid transaction".
     #[error("{0}")]
     UnsupportedAction(&'static str),
+    /// Crypto agility (issue #213): a key or signature of a scheme its role may not use at this
+    /// height ([`crate::pq_policy::check_transaction`]).
+    #[error("{0}")]
+    SchemeNotAllowed(#[from] crate::pq_policy::PqPolicyError),
     #[error("invalid proof: {0}")]
     InvalidProof(ConfidentialError),
     #[error("the bundle's digest is not what its proof published")]
@@ -856,6 +860,17 @@ pub struct Ledger {
     /// genesis hash exists, restored by `reload_ledger`, outside the state root and equality.
     /// `None` on every chain without one; chain 22's is block 1 000 000 (v0.8.10).
     perps_engine_v2: Option<perps::EngineV2Fork>,
+    /// Crypto agility (issue #213): the scheme policy — which signature scheme each key role may
+    /// use from which height ([`crate::pq_policy`]). `hardening_from`'s twin: this build's row
+    /// for the genesis hash ([`crate::pq_policy::PQ_AGILITY_ACTIVATIONS`]), set by `Genesis::build`, restored by
+    /// `reload_ledger`, outside the state root and equality. Unscheduled on every chain today:
+    /// Dilithium2 only.
+    pq_policy: crate::pq_policy::PqPolicy,
+    /// Issue #214: the custody multisig accounts whose signer sets level 3 holds
+    /// ([`crate::pq_policy::custody_accounts`], this build's table by genesis hash). `pq_policy`'s
+    /// twin: set by `Genesis::build`, restored by `reload_ledger`, outside the state root and
+    /// equality. Read only from the level-3 height, which is unscheduled everywhere.
+    custody_accounts: Vec<[u8; 32]>,
     /// Issue #168: genesis `program_state.reference_block_window` — how many closed blocks an
     /// `InvokeAt` may name as its reference block; 0, chain 21 and every chain cut before the
     /// field, is off. A parameter like `refuse_panicked_invokes`: outside the state root and
@@ -931,6 +946,33 @@ pub struct Ledger {
 /// `Ledger::from_parts` cannot know them, so a rebuilt ledger would never compare equal to the
 /// one it was rebuilt from. A node audits its stored copy of them separately, by replay
 /// (`Storage::verify_chain`).
+/// What level 3 (issue #214) asks the state: keys already holding a role are never new.
+impl crate::pq_policy::KeysInState for Ledger {
+    /// Only an active key holds a role (`pq_policy::KeysInState`): a validator row with bonded
+    /// stake, a current PQ guardian, the current pause key — never a pending rotation's key, never
+    /// a fully unbonded row.
+    fn holds(&self, role: crate::pq_policy::Level3Role, key: &crate::crypto::PublicKey) -> bool {
+        use crate::pq_policy::Level3Role;
+        match role {
+            Level3Role::Validator => self.validators().get(&key.address()).is_some_and(|v| v.public_key == *key && v.stake > 0),
+            Level3Role::Guardian => self.bridge().is_some_and(|b| b.pq_guardians.contains(key)),
+            Level3Role::PauseKey => self.bridge().is_some_and(|b| b.pause_key.as_ref() == Some(key)),
+            // Asked per account, through `custody_signers`.
+            Level3Role::CustodySigner => false,
+        }
+    }
+
+    fn validator_key(&self, validator: &Address) -> Option<crate::crypto::PublicKey> {
+        self.validators().get(validator).map(|v| v.public_key.clone())
+    }
+
+    fn custody_signers(&self, account: &[u8; 32]) -> Option<Vec<crate::crypto::PublicKey>> {
+        self.custody_accounts
+            .contains(account)
+            .then(|| self.multisig().and_then(|r| r.get(account)).map(|a| a.signers.clone()).unwrap_or_default())
+    }
+}
+
 impl PartialEq for Ledger {
     fn eq(&self, o: &Ledger) -> bool {
         self.chain_id == o.chain_id
@@ -1056,6 +1098,8 @@ impl Ledger {
             open_mint_from: None,
             hardening_from: None,
             perps_engine_v2: None,
+            pq_policy: crate::pq_policy::PqPolicy::unscheduled(),
+            custody_accounts: Vec::new(),
             reference_block_window: 0,
             block_facts: VecDeque::new(),
             proof_window_blocks: None,
@@ -1137,6 +1181,8 @@ impl Ledger {
             open_mint_from: None,
             hardening_from: None,
             perps_engine_v2: None,
+            pq_policy: crate::pq_policy::PqPolicy::unscheduled(),
+            custody_accounts: Vec::new(),
             reference_block_window: 0,
             block_facts: VecDeque::new(),
             proof_window_blocks: None,
@@ -2091,6 +2137,75 @@ impl Ledger {
         self.perps_engine_v2 = fork;
     }
 
+    /// The scheme policy this ledger runs with (issue #213, [`crate::pq_policy`]).
+    pub fn pq_policy(&self) -> crate::pq_policy::PqPolicy {
+        self.pq_policy
+    }
+
+    /// Set by `Genesis::build` from [`crate::pq_policy::PqPolicy::for_genesis`], and by
+    /// `reload_ledger` on every restart; a devnet or a test sets its own activation.
+    pub fn set_pq_policy(&mut self, policy: crate::pq_policy::PqPolicy) {
+        self.pq_policy = policy;
+    }
+
+    /// The custody multisig accounts level 3 holds (issue #214).
+    pub fn custody_accounts(&self) -> &[[u8; 32]] {
+        &self.custody_accounts
+    }
+
+    /// Set by `Genesis::build` from [`crate::pq_policy::custody_accounts`] of the genesis hash, and
+    /// by `reload_ledger` on every restart; a devnet or a test lists its own.
+    pub fn set_custody_accounts(&mut self, accounts: Vec<[u8; 32]>) {
+        self.custody_accounts = accounts;
+    }
+
+    /// The keys still holding a level-3 role with a scheme below level 3, at the tip (issue
+    /// #214): registered validators with stake (bonded or unbonding), the current PQ guardians and
+    /// pause key, the current signers of every custody account — then, marked `pending`, the keys
+    /// of the PQ-set and pause-key rotations accepted and not yet in effect. Nothing refuses the
+    /// active ones; the node logs them and serves them (`rand_getPqLegacyKeys`).
+    pub fn pq_legacy_keys(&self) -> crate::pq_policy::LegacyKeyReport {
+        use crate::pq_policy::Level3Role;
+        let mut roles: Vec<(Level3Role, String, crate::crypto::PublicKey)> = Vec::new();
+        for (addr, v) in self.validators() {
+            if v.stake > 0 || !v.pending.is_empty() {
+                roles.push((Level3Role::Validator, addr.to_base58(), v.public_key.clone()));
+            }
+        }
+        if let Some(b) = self.bridge() {
+            for (i, k) in b.pq_guardians.iter().enumerate() {
+                roles.push((Level3Role::Guardian, format!("guardian {i}"), k.clone()));
+            }
+            if let Some(k) = &b.pause_key {
+                roles.push((Level3Role::PauseKey, "pause key".to_string(), k.clone()));
+            }
+        }
+        if let Some(reg) = self.multisig() {
+            for id in &self.custody_accounts {
+                if let Some(a) = reg.get(id) {
+                    for (i, k) in a.signers.iter().enumerate() {
+                        roles.push((Level3Role::CustodySigner, format!("{} signer {i}", hex::encode(id)), k.clone()));
+                    }
+                }
+            }
+        }
+        // And the keys of rotations accepted and not yet in effect, marked pending: from the
+        // level-3 height such a rotation is dropped when due if it would seat one of them
+        // (`BridgeState::drop_due_rotations_below_level3`).
+        let mut pending: Vec<(Level3Role, String, crate::crypto::PublicKey)> = Vec::new();
+        if let Some(b) = self.bridge() {
+            if let Some(p) = &b.pending_pq {
+                for (i, k) in p.keys.iter().enumerate() {
+                    pending.push((Level3Role::Guardian, format!("pending guardian {i}"), k.clone()));
+                }
+            }
+            if let Some(p) = &b.pending_pause {
+                pending.push((Level3Role::PauseKey, "pending pause key".to_string(), p.key.clone()));
+            }
+        }
+        crate::pq_policy::LegacyKeyReport::new(&self.pq_policy, self.height, &self.custody_accounts, roles).with_pending(pending)
+    }
+
     /// Whether the block being applied (`height`) is at or past the hardening fork's height
     /// (monorepo #93, #94, #98, #100; the rules are listed at `staking::HARDENING_ACTIVATIONS`).
     /// `false` on every chain without an activation, where nothing the fork adds is read.
@@ -2826,8 +2941,24 @@ impl Ledger {
 
     /// Check a transaction against the current state without applying it. This is admission's
     /// full check — every proof verifies, as it does at apply.
+    ///
+    /// Every height-dependent rule is judged at [`Self::height`], the block being applied — what
+    /// block apply sees. Admission, which runs on the tip's ledger, uses
+    /// [`Self::validate_for_admission`].
     pub fn validate(&self, tx: &Transaction, executor: &dyn ConfidentialExecutor) -> Result<(), TxError> {
-        self.validate_inner(tx, executor).map(|_| ())
+        self.validate_inner(tx, executor, self.height).map(|_| ())
+    }
+
+    /// [`Self::validate`] on the tip's ledger for a transaction that would be included in the
+    /// **next** block: the scheme policy (issue #213, [`crate::pq_policy::check_transaction`]
+    /// and the `SlashEquivocation` cap it sizes) is judged at `height + 1`, the height the
+    /// transaction can land at — the height `HotStuff` judges votes and new-views at and the
+    /// node judges peer bindings at, and the height the next proposal's trial apply uses. So a
+    /// transaction offered in the block before an activation that is valid in the activation
+    /// block is admitted, not ignored for one block. Every other rule is judged as
+    /// [`Self::validate`] judges it (the hardening fork's at the tip, `AGENTS.md`).
+    pub fn validate_for_admission(&self, tx: &Transaction, executor: &dyn ConfidentialExecutor) -> Result<(), TxError> {
+        self.validate_inner(tx, executor, self.height.saturating_add(1)).map(|_| ())
     }
 
     /// Spec §7, in order: cheap before expensive. Returns what it verified so `apply_tx`
@@ -2838,7 +2969,10 @@ impl Ledger {
     /// B5 verified set). A proof admission already verified costs a node no second verify at
     /// apply: its executor is `randprotocol-node`'s `CachingExecutor`, which answers the same
     /// arguments from admission's verdict.
-    fn validate_inner(&self, tx: &Transaction, executor: &dyn ConfidentialExecutor) -> Result<Verified, TxError> {
+    ///
+    /// `pq_height` is the height the scheme policy is judged at: the block's own at apply, the
+    /// next block's at admission ([`Self::validate_for_admission`]).
+    fn validate_inner(&self, tx: &Transaction, executor: &dyn ConfidentialExecutor, pq_height: u64) -> Result<Verified, TxError> {
         // RPL-3: the `perps` gate comes before any other check of a state proof — every size cap
         // included — so a chain without the section refuses each one as `Disabled`, whatever it
         // carries. (Its other rules are `perps::validate`'s, at step 7.)
@@ -2855,6 +2989,15 @@ impl Ledger {
         if encoded_len > self.max_block_bytes {
             return Err(TxError::TransactionTooLarge { size: encoded_len, max: self.max_block_bytes });
         }
+        // Crypto agility (issue #213): every key and signature the transaction carries must be of
+        // a scheme its role may use at this height — before any signature or proof work. Under
+        // an unscheduled policy this refuses only what a verify or a length rule below refused
+        // anyway (every key in state is Dilithium2), so no chain-22 verdict moves.
+        crate::pq_policy::check_transaction(&self.pq_policy, tx, pq_height)?;
+        // Level 3 (issue #214): from its height a key entering the validator, guardian, pause-key
+        // or custody-signer role must be ML-DSA-65 or -87; a key already in state is not new.
+        // Lookups only, and nothing at all is read below the height (unscheduled on every chain).
+        crate::pq_policy::check_new_keys(&self.pq_policy, tx, pq_height, self)?;
         // HB-3: room in the commitment tree for every leaf this transaction may append — a
         // bundle's four, plus the one note the ledger derives for a withdraw, an attestation, a
         // mint, a claim or an aggregate payout ([`MAX_LEAVES_PER_TX`]) — before anything is
@@ -2949,8 +3092,11 @@ impl Ledger {
             }
             // Audit v6, STAKE-1: two headers with their certificates, and no more (a byte length,
             // before either signature is looked at).
-            Action::SlashEquivocation { .. } if encoded_len > staking::MAX_EVIDENCE_BYTES => {
-                return Err(StakingError::EvidenceTooLarge { size: encoded_len, max: staking::MAX_EVIDENCE_BYTES }.into())
+            // Issue #213: from the crypto-agility height the cap is sized for ML-DSA-87 votes
+            // (`staking::max_evidence_bytes`); below it, 1 MiB as ever.
+            Action::SlashEquivocation { .. } if encoded_len > staking::max_evidence_bytes(self.pq_policy.is_active(pq_height)) => {
+                let max = staking::max_evidence_bytes(self.pq_policy.is_active(pq_height));
+                return Err(StakingError::EvidenceTooLarge { size: encoded_len, max }.into())
             }
             _ => {}
         }
@@ -3330,7 +3476,7 @@ impl Ledger {
         proposer: &Address,
         executor: &dyn ConfidentialExecutor,
     ) -> Result<Option<CallReceiptData>, ApplyFailure> {
-        let verified = self.validate_inner(tx, executor).map_err(ApplyFailure::Refused)?;
+        let verified = self.validate_inner(tx, executor, self.height).map_err(ApplyFailure::Refused)?;
         let split = match &tx.bundle {
             Some(b) => Some(self.bundle_fee_split(tx, b, proposer, verified.call.as_ref()).map_err(ApplyFailure::Refused)?),
             None => None,
@@ -3939,7 +4085,14 @@ impl Ledger {
         // run this on the same timestamp, so the root both compute already carries the new set,
         // and the next block's attestations verify under it. A no-op without `bridge.rotation`.
         let now = self.now_secs();
+        // Level 3 (issue #214): from its height a due rotation that would seat a key below level
+        // 3 not already active in its role is dropped instead (the current keys stay; nothing
+        // fails, so no block is refused for it). Unscheduled on every chain: never read.
+        let level3 = self.pq_policy.level3_active(height);
         if let Some(bridge) = self.bridge.as_mut() {
+            if level3 {
+                bridge.drop_due_rotations_below_level3(now);
+            }
             bridge.activate_due_rotations(now);
         }
         if self.perps.is_some() {

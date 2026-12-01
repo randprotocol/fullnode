@@ -601,3 +601,105 @@ fn a_rotation_is_prepared_signed_and_submitted_and_a_wrong_chain_is_refused() {
     );
     assert_eq!(sent(&calls).len(), before);
 }
+
+/// Issue #214: a treasury-shaped 5-of-6 account whose sixth signer is an ML-DSA-65 key file
+/// (`keygen --scheme ml-dsa-65`). `multisig id` takes the tagged key and gives the ledger's id;
+/// a rotation that swaps the first legacy signer for a new ML-DSA-65 key is prepared, signed by
+/// five current signers — four Dilithium2 files and the ML-DSA-65 one, each signing with its own
+/// file's scheme — and submitted; every signature verifies under its signer's key.
+#[test]
+fn a_5_of_6_treasury_rotates_in_an_ml_dsa_65_signer_and_each_file_signs_with_its_scheme() {
+    use randprotocol_core::crypto::SigScheme;
+    let dir = tempfile::tempdir().unwrap();
+    let mut set: Vec<Signer> = (0..5).map(|i| signer(dir.path(), &format!("s{i}"))).collect();
+    set.push(signer_with(dir.path(), "s5", "ml-dsa-65"));
+    let refs: Vec<&Signer> = set.iter().collect();
+    let id = id_of(&refs, 5);
+    let keys: Vec<_> = set.iter().map(|s| randprotocol_core::PublicKey::from_hex(&s.public).unwrap()).collect();
+    assert_eq!(keys[5].scheme(), Some(SigScheme::MlDsa65));
+    assert_eq!(id, hex::encode(randprotocol_core::ledger::multisig::account_id(14, &[7; 32], 5, &keys)));
+    let (url, calls) = fake(account_reply(&id, &refs, 5, 0, 0));
+    let fresh = signer_with(dir.path(), "fresh", "ml-dsa-65");
+    let rot = dir.path().join("rotate.json");
+    let r = rot.to_str().unwrap();
+    let mut args = vec!["multisig", "rotate", "prepare", "--account", &id, "--signer", &fresh.public];
+    for s in &set[1..] {
+        args.extend(["--signer", s.public.as_str()]);
+    }
+    args.extend(["--threshold", "5", "--out", r, "--rpc", &url]);
+    let prep = node(&args);
+    assert!(prep.ok, "{}", prep.err);
+    let lines: Vec<String> = (1..6usize)
+        .map(|i| {
+            let index = i.to_string();
+            let s = node(&["multisig", "rotate", "sign", "--proposal", r, "--key", set[i].key.to_str().unwrap(), "--index", &index]);
+            assert!(s.ok, "{}", s.err);
+            s.out.trim().to_string()
+        })
+        .collect();
+    let mut sub = vec!["multisig", "rotate", "submit", "--proposal", r, "--rpc", &url, "--no-wait"];
+    for l in &lines {
+        sub.extend(["--signature", l.as_str()]);
+    }
+    let sub = node(&sub);
+    assert!(sub.ok, "{}", sub.err);
+    let randprotocol_core::Action::MultisigRotate { signers, signatures, threshold, .. } = &sent(&calls)[0].action else {
+        panic!("{:?}", sent(&calls)[0].action)
+    };
+    assert_eq!((*threshold, signers.len(), signers[0].scheme()), (5, 6, Some(SigScheme::MlDsa65)));
+    let schemes: Vec<_> = signatures.iter().map(|s| (s.index, s.signature.scheme())).collect();
+    assert_eq!(
+        schemes,
+        vec![(1, Some(SigScheme::Dilithium2)), (2, Some(SigScheme::Dilithium2)), (3, Some(SigScheme::Dilithium2)), (4, Some(SigScheme::Dilithium2)), (5, Some(SigScheme::MlDsa65))]
+    );
+}
+
+/// Issue #216: a 5-of-6 custody account whose six signers are all custody-hybrid key files
+/// (`keygen --scheme hybrid-ml-dsa-65-slh-dsa-128s`). `multisig id` takes the 1 985-byte keys, a
+/// rotation to a fresh hybrid key is prepared, five signers each sign with their hybrid file, and
+/// the submitted action carries five 11 166-byte hybrid signatures.
+#[test]
+fn a_5_of_6_custody_account_of_hybrid_files_signs_a_rotation() {
+    use randprotocol_core::crypto::SigScheme;
+    const HYBRID: &str = "hybrid-ml-dsa-65-slh-dsa-128s";
+    let dir = tempfile::tempdir().unwrap();
+    let set: Vec<Signer> = (0..6).map(|i| signer_with(dir.path(), &format!("h{i}"), HYBRID)).collect();
+    let refs: Vec<&Signer> = set.iter().collect();
+    let id = id_of(&refs, 5);
+    let keys: Vec<_> = set.iter().map(|s| randprotocol_core::PublicKey::from_hex(&s.public).unwrap()).collect();
+    assert!(keys.iter().all(|k| k.scheme() == Some(SigScheme::HybridMlDsa65SlhDsa128s) && k.as_bytes().len() == 1985));
+    assert_eq!(id, hex::encode(randprotocol_core::ledger::multisig::account_id(14, &[7; 32], 5, &keys)));
+    let (url, calls) = fake(account_reply(&id, &refs, 5, 0, 0));
+    let fresh = signer_with(dir.path(), "fresh", HYBRID);
+    let rot = dir.path().join("rotate.json");
+    let r = rot.to_str().unwrap();
+    let mut args = vec!["multisig", "rotate", "prepare", "--account", &id, "--signer", &fresh.public];
+    for s in &set[1..] {
+        args.extend(["--signer", s.public.as_str()]);
+    }
+    args.extend(["--threshold", "5", "--out", r, "--rpc", &url]);
+    let prep = node(&args);
+    assert!(prep.ok, "{}", prep.err);
+    let lines: Vec<String> = (0..5usize)
+        .map(|i| {
+            let index = i.to_string();
+            let s = node(&["multisig", "rotate", "sign", "--proposal", r, "--key", set[i].key.to_str().unwrap(), "--index", &index]);
+            assert!(s.ok, "{}", s.err);
+            s.out.trim().to_string()
+        })
+        .collect();
+    let mut sub = vec!["multisig", "rotate", "submit", "--proposal", r, "--rpc", &url, "--no-wait"];
+    for l in &lines {
+        sub.extend(["--signature", l.as_str()]);
+    }
+    let sub = node(&sub);
+    assert!(sub.ok, "{}", sub.err);
+    let randprotocol_core::Action::MultisigRotate { signers, signatures, threshold, .. } = &sent(&calls)[0].action else {
+        panic!("{:?}", sent(&calls)[0].action)
+    };
+    assert_eq!((*threshold, signers.len()), (5, 6));
+    assert!(signatures
+        .iter()
+        .enumerate()
+        .all(|(i, s)| s.index as usize == i && s.signature.scheme() == Some(SigScheme::HybridMlDsa65SlhDsa128s) && s.signature.as_bytes().len() == 11_166));
+}

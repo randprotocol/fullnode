@@ -26,6 +26,25 @@ pub const PEER_TX_BURST: u32 = 16;
 /// peer is far above any honest peer's share of it.
 pub const PEER_TX_PER_SEC: f64 = 4.0;
 
+/// What one custody-hybrid signature (ML-DSA-65 + SLH-DSA-SHA2-128s, issue #216) adds to a
+/// gossiped transaction's cost in the per-peer budget above, in transactions. Measured on an M4
+/// Max (`rand-node bench sig`): a hybrid verify without the memo is ~130 µs (ML-DSA-65 half ~50,
+/// SLH-DSA half ~80) against ~35 µs for Dilithium2, and six guardians' co-signatures ~0.8 ms against ~0.2 ms; half a transaction per
+/// signature prices a six-guardian hybrid attestation at 4 (its verify-time ratio). The 11 KB
+/// each are already charged by the frame byte meter (`network::FrameMeter`).
+pub const HYBRID_SIGNATURE_COST: f64 = 0.5;
+
+/// A gossiped transaction's cost in the per-peer budget: 1, plus [`HYBRID_SIGNATURE_COST`] per
+/// custody-hybrid signature it carries, capped at [`PEER_TX_BURST`] so that any transaction a
+/// peer may send can pass on a full bucket. Exactly 1 for every transaction without one — so
+/// every chain-22 transaction.
+pub fn transaction_cost(tx: &Transaction) -> f64 {
+    match randprotocol_core::pq_policy::hybrid_signatures(tx) {
+        0 => 1.0,
+        n => (1.0 + HYBRID_SIGNATURE_COST * n as f64).min(PEER_TX_BURST as f64),
+    }
+}
+
 /// Faucet mints (`rand_mint`, `NodeCommand::Mint`) this node will hand out back to back, and the
 /// rate it recovers them at (node I4).
 ///
@@ -130,6 +149,17 @@ impl RefusedCache {
 /// token 0 is refused on every state forever. Every *other* index is state — a registration can
 /// create it one block later — and stays out.
 pub fn is_permanent(e: &TxError) -> bool {
+    // Crypto agility (issue #213): a key or signature of a scheme this chain's policy allows for
+    // its role at **no** height (`PqPolicyError::never`; on chain 22 every tagged scheme) is a
+    // verdict on the bytes against this build's constants, so it is cached and rejected — what
+    // the builds before the policy did to the same bytes, which a length or verify rule they
+    // cache refused (`Staking::BadCandidateKey`, `BadEvidenceSignature`, `Beacon::BadSignature`,
+    // `Price::BadVote`, `Vesting::BadSignature`, `Aggregation::BadSignature`, ...). One refused
+    // only because the height is short of a scheduled activation is not: the same bytes become
+    // valid at it.
+    if let TxError::SchemeNotAllowed(p) = e {
+        return p.never();
+    }
     // Genesis vesting: the register's entries, their keys and whether each is revocable are all
     // fixed at genesis — no action rotates a key or adds an entry — so a bad signature, an
     // unknown entry, a revoke of an irrevocable entry and a bond from a revocable one are
@@ -998,7 +1028,7 @@ impl GossipOutcome {
         now: Instant,
     ) -> GossipOutcome {
         if let Some(b) = bucket {
-            if !limiter.allow(b, now) {
+            if !limiter.allow_n(b, transaction_cost(tx), now) {
                 return GossipOutcome::Limited;
             }
         }
@@ -2582,6 +2612,54 @@ mod tests {
         }
         assert!(!l.allow(&mut b, t0), "and no more until it refills");
         assert!(l.allow(&mut b, t0 + Duration::from_millis(250)), "a quarter second is one token at 4/s");
+    }
+
+    /// Issue #216: a transaction's cost is 1 without a custody-hybrid signature (every legacy
+    /// one, and an ML-DSA-65 quorum), 1 + ½ per hybrid signature with them — a six-guardian hybrid
+    /// attestation costs 4, so a fresh peer gets four of them back to back, not sixteen — and is
+    /// capped at the burst, so even the largest list can pass on a full bucket. A hybrid key that
+    /// is only named (a rotation's new set) costs nothing extra.
+    #[test]
+    fn a_hybrid_signature_costs_half_a_transaction_in_the_peer_budget() {
+        use randprotocol_core::bridge::PqSignature;
+        use randprotocol_core::crypto::{Keypair, SigScheme};
+        use randprotocol_core::types::Action;
+        let unpause = |scheme: SigScheme, n: u8| {
+            let sigs = (0..n)
+                .map(|i| PqSignature { index: i, signature: Keypair::from_seed_with(scheme, [i; 32]).unwrap().sign(b"m").as_bytes().to_vec() })
+                .collect();
+            Transaction { chain_id: 22, bundle: None, action: Action::UnpauseMints { nonce: 0, pq_signatures: sigs } }
+        };
+        assert_eq!(HYBRID_SIGNATURE_COST, 0.5);
+        assert_eq!(transaction_cost(&unpause(SigScheme::Dilithium2, 6)), 1.0);
+        assert_eq!(transaction_cost(&unpause(SigScheme::MlDsa65, 6)), 1.0);
+        let six = unpause(SigScheme::HybridMlDsa65SlhDsa128s, 6);
+        assert_eq!(transaction_cost(&six), 4.0);
+        let one = Keypair::from_seed_with(SigScheme::HybridMlDsa65SlhDsa128s, [9; 32]).unwrap().sign(b"m");
+        let many = Transaction {
+            chain_id: 22,
+            bundle: None,
+            action: Action::UnpauseMints { nonce: 0, pq_signatures: (0..40).map(|i| PqSignature { index: i, signature: one.as_bytes().to_vec() }).collect() },
+        };
+        assert_eq!(transaction_cost(&many), PEER_TX_BURST as f64, "capped at the burst");
+        let named = Transaction {
+            chain_id: 22,
+            bundle: None,
+            action: Action::RotatePqGuardians {
+                new_pq_guardians: vec![Keypair::from_seed_with(SigScheme::HybridMlDsa65SlhDsa128s, [1; 32]).unwrap().public_key().clone()],
+                nonce: 0,
+                pq_signatures: vec![],
+            },
+        };
+        assert_eq!(transaction_cost(&named), 1.0);
+        let l = PeerLimiter::new(PEER_TX_BURST, PEER_TX_PER_SEC);
+        let mut b = TokenBucket::default();
+        let t0 = Instant::now();
+        for i in 0..4 {
+            assert!(l.allow_n(&mut b, transaction_cost(&six), t0), "attestation {i}");
+        }
+        assert!(!l.allow_n(&mut b, transaction_cost(&six), t0), "a fifth waits for the bucket");
+        assert!(l.allow_n(&mut b, transaction_cost(&six), t0 + Duration::from_secs(1)), "one second refills 4");
     }
 
     #[test]

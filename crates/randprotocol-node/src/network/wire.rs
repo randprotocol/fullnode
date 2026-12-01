@@ -100,8 +100,9 @@ impl CompactBlock {
 /// the bound is what keeps a claimed id from being an arbitrary blob before it is parsed.
 pub const MAX_PEER_ID_BYTES: usize = 64;
 
-/// A validator's statement "my node's libp2p identity is `peer_id`", signed with its Dilithium2
-/// validator key (audit v6, NET-1).
+/// A validator's statement "my node's libp2p identity is `peer_id`", signed with its validator
+/// key (audit v6, NET-1) — a Dilithium2 key, or from the crypto-agility height any scheme
+/// `pq_policy` allows the [`randprotocol_core::pq_policy::KeyRole::PeerBinding`] role.
 ///
 /// The identity is `derive_subkey("rand-p2p-identity")` of the validator's secret seed, so
 /// nothing public — not the register, not the validator key — gives it: the validator has to say
@@ -140,11 +141,12 @@ impl PeerBinding {
         PeerBinding { validator: key.public_key().clone(), peer_id, issued_ms, signature }
     }
 
-    /// The key, the signature and the id have the lengths a real one has. Checked before
-    /// anything else reads them: serde puts no bound on either byte vector.
+    /// The key and the signature are one scheme's exact encodings, of the same scheme (issue
+    /// #213; a legacy Dilithium2 pair is 1 312 + 2 420 bytes, every pair at most
+    /// `MAX_PUBLIC_KEY_LEN` + `MAX_SIGNATURE_LEN`), and the id has the length a real one has.
+    /// Checked before anything else reads them: serde puts no bound on either byte vector.
     pub fn well_formed(&self) -> bool {
-        self.validator.as_bytes().len() == randprotocol_core::crypto::PUBLIC_KEY_LEN
-            && self.signature.is_well_formed()
+        self.validator.scheme().is_some_and(|s| self.signature.scheme() == Some(s))
             && !self.peer_id.is_empty()
             && self.peer_id.len() <= MAX_PEER_ID_BYTES
     }

@@ -112,8 +112,13 @@ pub struct Signer {
 }
 
 pub fn signer(dir: &std::path::Path, name: &str) -> Signer {
+    signer_with(dir, name, "dilithium2")
+}
+
+/// A key file of `scheme` (`rand-node keygen --scheme`, issue #214), read back with `address`.
+pub fn signer_with(dir: &std::path::Path, name: &str, scheme: &str) -> Signer {
     let key = dir.join(format!("{name}.key.json"));
-    let k = node(&["keygen", "--out", key.to_str().unwrap()]);
+    let k = node(&["keygen", "--out", key.to_str().unwrap(), "--scheme", scheme]);
     assert!(k.ok, "{}", k.err);
     let a = node(&["address", "--key", key.to_str().unwrap()]);
     let public = a

@@ -132,6 +132,7 @@ pub async fn start_in_verify(
         viewing_open: false,
         datadir: dir.path().to_path_buf(),
         seed: *key.seed(),
+        scheme: key.scheme(),
         listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
         bootstrap,
         rpc_addr: "127.0.0.1:0".parse().unwrap(),

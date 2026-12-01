@@ -636,3 +636,33 @@ fn a_chain_without_a_bridge_or_without_rotation_rules_has_no_rotations() {
         r.err
     );
 }
+
+/// Issue #214: new PQ guardians made with `keygen --scheme ml-dsa-65`, named by key file
+/// (`--new-key @file`) or by hex. The legacy guardian signs the quorum with its Dilithium2 file,
+/// each new key signs its possession line with its own ML-DSA-65 file, and the V2 action carries
+/// the tagged keys and tagged possession signatures.
+#[test]
+fn guardians_rotate_to_ml_dsa_65_key_files() {
+    use randprotocol_core::crypto::SigScheme;
+    let dir = tempfile::tempdir().unwrap();
+    let g0 = signer(dir.path(), "g0");
+    let (n0, n1) = (signer_with(dir.path(), "n0", "ml-dsa-65"), signer_with(dir.path(), "n1", "ml-dsa-65"));
+    let (url, calls) = bridge_node(&[&g0], None, 0, true, true);
+    let at_n0 = format!("@{}", n0.key.display());
+    let new = ["--new-key", at_n0.as_str(), "--new-key", n1.public.as_str(), "--rpc", url.as_str()];
+    let run = |head: &[&str], tail: &[&str]| node(&[head, &new[..], tail].concat());
+    let quorum = run(&["bridge-gov", "rotate-pq", "sign"], &["--key", g0.key.to_str().unwrap(), "--index", "0"]);
+    let p0 = run(&["bridge-gov", "rotate-pq", "sign"], &["--key", n0.key.to_str().unwrap(), "--index", "0", "--possession"]);
+    let p1 = run(&["bridge-gov", "rotate-pq", "sign"], &["--key", n1.key.to_str().unwrap(), "--index", "1", "--possession"]);
+    assert!(quorum.ok && p0.ok && p1.ok, "{}{}{}", quorum.err, p0.err, p1.err);
+    let poss = format!("{} {}", p0.out.trim(), p1.out.trim());
+    let ok = run(&["bridge-gov", "rotate-pq", "submit"], &["--quorum", quorum.out.trim(), "--possession", &poss, "--no-wait"]);
+    assert!(ok.ok, "{}", ok.err);
+    let Action::RotatePqGuardiansV2 { new_pq_guardians, possession, pq_signatures, .. } = &sent(&calls)[0].action else {
+        panic!("{:?}", sent(&calls)[0].action)
+    };
+    assert_eq!(new_pq_guardians, &vec![pk(&n0), pk(&n1)]);
+    assert!(new_pq_guardians.iter().all(|k| k.scheme() == Some(SigScheme::MlDsa65)));
+    assert!(possession.iter().all(|s| SigScheme::of_signature(s) == Some(SigScheme::MlDsa65)));
+    assert_eq!(SigScheme::of_signature(&pq_signatures[0].signature), Some(SigScheme::Dilithium2));
+}

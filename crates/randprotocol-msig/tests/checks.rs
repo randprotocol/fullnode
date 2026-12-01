@@ -276,3 +276,15 @@ fn signing_within_the_fee_limit_applies_the_rule_and_none_overrides_it() {
     assert!(e.contains("more than this signer allows"), "{e}");
     assert!(sign_expecting_within_fee(&p, &pol, &members[0], &to, None).is_ok(), "None is the explicit override");
 }
+
+/// Issue #216: a policy whose signer is a custody-hybrid key is refused by name — the msauth
+/// guest verifies round-3 Dilithium2 only, and the hybrid is never an `MsAuthSigner` scheme.
+#[test]
+fn a_hybrid_signer_key_is_refused_by_name() {
+    use randprotocol_core::crypto::{Keypair, SigScheme};
+    let mut policy: serde_json::Value = serde_json::from_str(&fixture("policy.json")).unwrap();
+    let hybrid = Keypair::from_seed_with(SigScheme::HybridMlDsa65SlhDsa128s, [1; 32]).unwrap();
+    policy["signers"][0] = serde_json::Value::String(hybrid.public_key().to_hex());
+    let e = check_proposal(&fixture("proposal-valid.json"), &policy.to_string()).unwrap_err();
+    assert!(e.to_string().contains("signer 0 is a hybrid-ml-dsa-65-slh-dsa-128s key; a private multisig signer is Dilithium2 only"), "{e}");
+}

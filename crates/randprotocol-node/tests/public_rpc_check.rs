@@ -32,6 +32,7 @@ async fn the_check_passes_on_the_public_listener_and_fails_on_the_operator_one()
             viewing_open: false,
             datadir: dir.path().to_path_buf(),
             seed: *key.seed(),
+            scheme: key.scheme(),
             listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
             bootstrap: vec![],
             rpc_addr: "127.0.0.1:0".parse().unwrap(),

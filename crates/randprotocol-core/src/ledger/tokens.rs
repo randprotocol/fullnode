@@ -1381,7 +1381,9 @@ pub fn check_authority_key(authority: &MintAuthority) -> Result<(), TokenError> 
 /// [`check_authority_key`] for a bare key — what `SetAuthority { new: Some(pk) }` carries.
 pub fn check_public_key(pk: &PublicKey) -> Result<(), TokenError> {
     let got = pk.as_bytes().len();
-    if got != crate::crypto::PUBLIC_KEY_LEN {
+    // Some scheme's key (issue #213): a legacy Dilithium2 key is exactly `PUBLIC_KEY_LEN`, the
+    // error's `expected`; which scheme an authority may use is `pq_policy`'s, earlier.
+    if pk.scheme().is_none() {
         return Err(TokenError::BadAuthorityKey { expected: crate::crypto::PUBLIC_KEY_LEN, got });
     }
     Ok(())

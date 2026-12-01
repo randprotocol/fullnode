@@ -56,6 +56,69 @@ rollback — are [`docs/releases/v0.8.10.md`](docs/releases/v0.8.10.md).
   binary change: about 50 minutes each at about 616 000 blocks (4 minutes at v0.8.8), and the
   public RPC on host E was down from 08:07Z to 08:57Z while it did.
 
+- **Crypto agility: scheme-tagged keys and signatures** (issue #213;
+  [`docs/pq-schemes.md`](docs/pq-schemes.md)). `PublicKey` and `Signature` carry a scheme:
+  1 312 / 2 420 bytes are legacy round-3 Dilithium2 (`0x01`, never tagged). Every other scheme is
+  `scheme_id ‖ raw`: ML-DSA-44 `0x02`, ML-DSA-65 `0x03` and ML-DSA-87 `0x04` (FIPS 204, context
+  `randprotocol`, deterministic). A signature verifies only under a key of its own scheme. A
+  role policy (`pq_policy`: validator, guardian, pause key, multisig signer, msauth signer,
+  account, aggregator, peer binding) is enforced in ledger validity, admission, genesis, HotStuff
+  messages and peer bindings, behind an activation height keyed by genesis hash
+  (**`pq_policy::PQ_AGILITY_ACTIVATIONS`**; chain 22's row `CHAIN_22_PQ_AGILITY_HEIGHT` unset,
+  every other chain unscheduled). Until it is set, only
+  Dilithium2 is allowed anywhere, and chain-22 keys, signatures, addresses, transaction ids,
+  blocks and state roots are byte-identical. From the height, every role but the msauth signer
+  takes ML-DSA, and the `SlashEquivocation` cap rises to 2 MiB. Admission judges the policy at
+  the next block's height (`Ledger::validate_for_admission`); a refusal of a scheme the chain
+  allows at no height is a cached `Reject`, as the length or verify refusal of the same bytes was.
+- **Level 3 for custody roles; ML-DSA tooling** (issue #214;
+  [`docs/pq-schemes.md`](docs/pq-schemes.md#level-3-issue-214)). Behind a second height, keyed
+  by genesis hash like the first (**`pq_policy::PQ_LEVEL3_ACTIVATIONS`**; chain 22's row
+  `CHAIN_22_PQ_LEVEL3_HEIGHT` unset; never below the chain's agility height): from it a key that
+  *enters* the validator, PQ guardian or pause-key role, or the signer set of a custody multisig account,
+  must be ML-DSA-65 or ML-DSA-87. Keys already *active* in a role are never refused (a pending
+  rotation's key and a stake-0 register row are not active); a legacy rotation accepted before the
+  height that comes due at or after it is dropped, never seated, and the report lists pending keys
+  marked `pending`. Custody accounts are
+  listed by this build per genesis hash (`pq_policy::CUSTODY_ACCOUNTS`; chain 22: the 5-of-6
+  treasury `51d02a90…439a`). The node logs the legacy keys still in those roles at startup once
+  the height is set, and serves them as `rand_getPqLegacyKeys` (`rand-node pq-legacy-keys`).
+  `rand-node keygen --scheme {dilithium2,ml-dsa-44,ml-dsa-65,ml-dsa-87}` (default dilithium2:
+  file and output byte-identical); a non-legacy key file records `"scheme"`, and every command
+  that loads a key file — the node itself, rotations, `bridge-gov`, multisig, and the wallet's
+  authority and trading keys — signs with its scheme. `rand-node bench sig` measures sign/verify
+  time and QC size per scheme. With both heights unset nothing on chain 22 changes.
+- **Custody hybrid ML-DSA-65 + SLH-DSA-SHA2-128s** (issue #216;
+  [`docs/pq-schemes.md`](docs/pq-schemes.md#custody-hybrid-issue-216)). Scheme `0x20`: key
+  `ML-DSA-65 pk ‖ SLH-DSA pk` (1 985 bytes encoded), signature `ML-DSA-65 sig ‖ SLH-DSA sig`
+  (11 166), both halves must verify, both derived from one seed under `rand-hybrid-mldsa65` /
+  `rand-hybrid-slhdsa128s`, both halves under their own context `randprotocol-hybrid`
+  (`crypto::HYBRID_CONTEXT`; neither half verifies alone under a non-hybrid key), deterministic. New dependency
+  `slh-dsa = "=0.2.0-rc.5"` (RustCrypto; keygen checked against NIST ACVP). Allowed from
+  the agility height for guardians, the pause key and multisig signers only; behind a third
+  height keyed by genesis hash, **`PQ_CUSTODY_HYBRID_ACTIVATIONS`** (chain 22's row unset; at or after level 3), a new guardian, pause or
+  custody-signer key must be the hybrid (`PqPolicyError::NotHybrid`); keys in state are never
+  refused and validators are not affected. A hybrid guardian co-signs under
+  `rand-bridge-pq-cosign-2` (`-1` otherwise, unchanged); co-signature lists are scheme-checked
+  before any verify. A bounded process-wide memo of positive hybrid verdicts saves the SLH-DSA
+  verify on the proposer's and replicas' re-validation; a gossiped transaction costs
+  `1 + 0.5 per hybrid signature` of the per-peer allowance (1 for every chain-22 transaction).
+  The legacy-key report, `rand_getPqLegacyKeys` (`hybrid_height`, `hybrid_active`, per-key
+  `needs`), `rand-node pq-legacy-keys` and the startup log list non-hybrid custody keys once the
+  height is set. `rand-node keygen --scheme hybrid-ml-dsa-65-slh-dsa-128s`; `bridge-gov` and
+  `multisig` signing take hybrid key files; msauth refuses them. `rand-node bench sig` adds the
+  hybrid, its SLH-DSA half and six-guardian co-signature size and verify time (M4 Max: hybrid
+  verify 129 µs, SLH-DSA half 83 µs, sign ≈ 79 ms; six hybrid co-signatures 67 KB, 0.78 ms).
+  With every height unset nothing on chain 22 changes.
+- **Unambiguous key lists in hashed and signed bytes** (issue #213 follow-up;
+  [`docs/pq-schemes.md`](docs/pq-schemes.md#key-lists-in-hashed-and-signed-bytes)). The multisig
+  id and leaf, the vesting leaf, the genesis commit's vesting and multisig sections and the
+  bridge's `M_rotate_pq` wrote keys back to back, which two lists of tagged keys could share.
+  A list holding any key that is not 1 312 bytes is now written `u32 length ‖ key` per key under
+  a new domain tag (`rand-multisig-id-2`, `rand-multisig-leaf-2`, `rand-vesting-leaf-3`,
+  `rand-genesis-3`, `rand-bridge-pq-rotate-pq-3`/`-4`). All-legacy lists are unchanged byte for
+  byte.
+
 ## v0.8.9 — 2026-11-29 (chain 22, **fork at block 900 000**: the hardening fork; same genesis, rolled host by host before the height)
 
 The release notes — the seven rules, the operator steps and the rollback — are

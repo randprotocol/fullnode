@@ -518,6 +518,8 @@ pub enum NodeCommand {
     /// The leader of each view in `views`, under the current validator set, for
     /// `rand_getProposer`. `epoch` is the tip's epoch, the same for every view in the answer.
     Proposer { views: Vec<u64>, reply: oneshot::Sender<(u64, Vec<randprotocol_core::Address>)> },
+    /// Issue #214: the legacy keys holding level-3 roles at the tip (`rand_getPqLegacyKeys`).
+    PqLegacyKeys { reply: oneshot::Sender<randprotocol_core::pq_policy::LegacyKeyReport> },
 }
 
 /// The most hashes one `rand_getTransactionStatus` call may ask about.
@@ -4438,6 +4440,17 @@ async fn dispatch(st: &RpcState, req: &Request) -> Result<Value, RpcError> {
         }
         // `[view]` or `[from, to]` (inclusive): the leader of each view under the current
         // validator set, which only the node loop's replica derives.
+        // Issue #214 (`docs/pq-schemes.md`): the keys still holding a validator, PQ guardian,
+        // pause-key or custody-signer role with a scheme below level 3 (Dilithium2, ML-DSA-44), at
+        // the tip, beside the policy's heights. All of it is public state already (the register,
+        // the bridge state, the multisig rows); operator-side, like the rest of the node's own
+        // reports.
+        "rand_getPqLegacyKeys" => {
+            let (reply, rx) = oneshot::channel();
+            st.node.send(NodeCommand::PqLegacyKeys { reply }).await.map_err(|_| RpcError::internal("node loop closed"))?;
+            let report = rx.await.map_err(|_| RpcError::internal("node loop dropped reply"))?;
+            Ok(serde_json::to_value(report).map_err(RpcError::internal)?)
+        }
         "rand_getProposer" => {
             let from: u64 = param(p, 0, "view")?;
             let to: u64 = match p.get(1) {
@@ -4805,6 +4818,7 @@ pub(crate) mod tests {
     /// with the node and storage tests that read a fixture chain over the RPC.
     pub(crate) fn state_over(storage: Arc<crate::storage::Storage>, gs: &GenesisState) -> RpcState {
         let limits = ChainLimits::of(&gs.ledger);
+        let pq_report = gs.ledger.pq_legacy_keys();
         let (tx, mut rx) = mpsc::channel(4);
         let info = EpochInfo {
             epoch: 0,
@@ -4853,6 +4867,9 @@ pub(crate) mod tests {
                     }
                     NodeCommand::Proposer { views, reply } => {
                         let _ = reply.send((3, views.iter().map(|v| randprotocol_core::Address([*v as u8; 32])).collect()));
+                    }
+                    NodeCommand::PqLegacyKeys { reply } => {
+                        let _ = reply.send(pq_report.clone());
                     }
                     _ => {}
                 }
@@ -6820,6 +6837,25 @@ pub(crate) mod tests {
     /// node loop's stub); a range wider than `MAX_PROPOSER_VIEWS` is refused, without ever
     /// allocating the range first — `[0, u64::MAX]` must answer promptly rather than try to
     /// build a 2^64-entry `Vec`.
+    /// Issue #214: `rand_getPqLegacyKeys` serves the tip ledger's level-3 report — under this
+    /// build's policy no heights, no custody account on a test chain, and the genesis validators'
+    /// Dilithium2 keys listed as legacy.
+    #[tokio::test]
+    async fn get_pq_legacy_keys_serves_the_level3_report() {
+        let gs = genesis_with(7, vec![alloc_note(20, 1_000)]);
+        let (_d, st) = state_for(&gs);
+        let v = ok(&st, "rand_getPqLegacyKeys", json!([])).await;
+        assert_eq!((v["agility_height"].clone(), v["level3_height"].clone(), v["level3_active"].clone()), (Value::Null, Value::Null, json!(false)));
+        assert_eq!(v["custody_accounts"], json!([]));
+        let keys = v["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), gs.validators.len());
+        assert!(keys.iter().all(|k| k["role"] == "Validator" && k["scheme"] == "dilithium2"), "{keys:?}");
+        // Issue #216: the custody-hybrid fields, unscheduled; every listed key needs level 3.
+        assert_eq!((v["hybrid_height"].clone(), v["hybrid_active"].clone()), (Value::Null, json!(false)));
+        assert!(keys.iter().all(|k| k["needs"] == "level3"), "{keys:?}");
+        assert!(!PUBLIC_METHODS.contains(&"rand_getPqLegacyKeys"), "operator-side");
+    }
+
     #[tokio::test]
     async fn get_proposer_maps_views_under_the_current_set() {
         let gs = genesis_with(7, vec![alloc_note(20, 1_000)]);

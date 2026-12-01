@@ -1101,6 +1101,32 @@ mod tests {
         assert_eq!(inner.count(Kind::Auth), 2);
     }
 
+    /// Issue #214: an auth verdict is keyed by the transaction's binding, which carries every key
+    /// and signature the action holds in its encoded form — scheme tag included. Two
+    /// transactions that differ only in a key's scheme (the same seed as Dilithium2 and as
+    /// ML-DSA-65), or in a signature's, are two entries: neither answers for the other.
+    #[test]
+    fn a_keys_scheme_is_in_the_auth_key() {
+        use randprotocol_core::crypto::{Keypair, SigScheme};
+        use randprotocol_core::types::{Action, BindingDomain, Transaction};
+        let inner = Arc::new(Counting { auth_ok: Some([3; 8]), ..Counting::default() });
+        let ex = CachingExecutor::new(inner.clone());
+        let order = |scheme: SigScheme| {
+            let k = Keypair::from_seed_with(scheme, [7; 32]).unwrap();
+            let deposit = Transaction { chain_id: 1, bundle: None, action: Action::PerpDeposit { trading_key: k.public_key().clone() } };
+            let cancel = Transaction { chain_id: 1, bundle: None, action: Action::PerpCancel { account: [0; 8], nonce: 0, target: 0, signature: k.sign(b"m") } };
+            (deposit.binding(&BindingDomain::ChainId), cancel.binding(&BindingDomain::ChainId))
+        };
+        let (d2_key, d2_sig) = order(SigScheme::Dilithium2);
+        let (pq_key, pq_sig) = order(SigScheme::MlDsa65);
+        assert_ne!(d2_key, pq_key);
+        assert_ne!(d2_sig, pq_sig);
+        for binding in [d2_key, pq_key, d2_sig, pq_sig, d2_key, pq_sig] {
+            assert_eq!(ex.verify_auth(&[1; 8], b"proof", &binding), Ok([3; 8]));
+        }
+        assert_eq!(inner.count(Kind::Auth), 4, "one verify per scheme, then hits");
+    }
+
     #[test]
     fn bundle_and_auth_do_not_share() {
         // Auth accepts these bytes, so both kinds store an entry: were the tags shared, auth's

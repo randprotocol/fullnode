@@ -178,3 +178,19 @@ Regression tests: `a_v1_vote_for_one_chain_does_not_verify_under_another`,
 `a_genesis_with_consensus_domain_1_commits_it_and_one_without_is_unchanged`, and
 `the_consensus_suite_holds_under_signing_domain_v1`, which runs the simulator's commit, restart,
 timeout, lock and epoch test bodies again under version 1 and refuses a v0 vote there.
+
+## Signature schemes (issue #213): unscheduled
+
+Every consensus key and signature (proposals, votes, QCs, new-views and not-held words) is a
+scheme-tagged `PublicKey` / `Signature`. The scheme ids, the encoding and the role policy are
+described in [`pq-schemes.md`](pq-schemes.md). A replica checks each message against the tip
+ledger's `PqPolicy` for the `Validator` role before it verifies the signature. A proposal is
+checked at its block's height, and a vote, a new-view or a QC's votes at the next height (or at
+the certified block's height when the replica holds that block). The gossip precheck rejects a
+key or signature that is malformed, uses two different schemes, or uses a scheme this build never
+allows validators. It ignores one that is allowed only from a later height.
+The activation is keyed by genesis hash (`pq_policy::PQ_AGILITY_ACTIVATIONS`); chain 22's row is
+unset and every other chain has none, so only Dilithium2 is accepted, which is the rule as it
+was. Once a devnet activates the policy, a validator set that mixes Dilithium2 and ML-DSA-65 keys
+forms valid QCs. `consensus::tests::a_mixed_dilithium2_and_ml_dsa_65_set_forms_valid_qcs_when_activated`
+covers this.

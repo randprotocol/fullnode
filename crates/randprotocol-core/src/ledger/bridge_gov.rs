@@ -112,12 +112,12 @@ fn check_nothing_pending(bridge: &BridgeState, kind: RotationKind) -> Result<(),
 }
 
 /// The byte rules of a possession list, before any key is read: one signature per new key, each
-/// exactly a Dilithium2 signature's length.
+/// exactly some scheme's signature encoding (a legacy Dilithium2 one is 2 420 bytes; issue #213).
 fn check_possession_shape(possession: &[Vec<u8>], keys: usize) -> Result<(), TxError> {
     if possession.len() != keys {
         return Err(TxError::Bridge(BridgeError::PossessionCountMismatch { expected: keys, got: possession.len() }));
     }
-    if let Some((index, p)) = possession.iter().enumerate().find(|(_, p)| p.len() != crate::bridge::PQ_SIGNATURE_LEN) {
+    if let Some((index, p)) = possession.iter().enumerate().find(|(_, p)| crate::crypto::SigScheme::of_signature(p).is_none()) {
         return Err(TxError::Bridge(BridgeError::BadPossessionLength { index, len: p.len() }));
     }
     Ok(())
@@ -160,13 +160,13 @@ fn validate_pq_rotation(
     }
     check_nothing_pending(bridge, RotationKind::PqGuardians)?;
     // The new set's shape, the genesis rules over again (`genesis::check_bridge`): one
-    // PQ key per guardian of the current ECDSA set, each exactly a Dilithium2 key, none
+    // PQ key per guardian of the current ECDSA set, each exactly some scheme's key, none
     // repeated, and the pause key held apart. Byte rules and set lookups, before the quorum.
     let expected = bridge.guardian_sets.get(&bridge.current_set).map_or(0, |s| s.keys.len());
     if new_pq_guardians.len() != expected {
         return Err(TxError::Bridge(BridgeError::PqSetLengthMismatch { expected, got: new_pq_guardians.len() }));
     }
-    if let Some((index, k)) = new_pq_guardians.iter().enumerate().find(|(_, k)| k.as_bytes().len() != crate::bridge::PQ_PUBLIC_KEY_LEN) {
+    if let Some((index, k)) = new_pq_guardians.iter().enumerate().find(|(_, k)| k.scheme().is_none()) {
         return Err(TxError::Bridge(BridgeError::BadPqGuardianKey { index, len: k.as_bytes().len() }));
     }
     let unique: std::collections::BTreeSet<&[u8]> = new_pq_guardians.iter().map(|k| k.as_bytes()).collect();
@@ -216,7 +216,7 @@ fn validate_pause_rotation(
     }
     check_nothing_pending(bridge, RotationKind::PauseKey)?;
     let len = new_pause_key.as_bytes().len();
-    if len != crate::bridge::PQ_PUBLIC_KEY_LEN {
+    if new_pause_key.scheme().is_none() {
         return Err(TxError::Bridge(BridgeError::BadPauseKeyLength { len }));
     }
     if bridge.pq_guardians.contains(new_pause_key) {
@@ -1454,5 +1454,87 @@ mod tests {
             apply_as_block(&mut l.clone(), vec![overlapping], &proposer(), h),
             Err(BlockError::InvalidTx { index: 0, error: TxError::Bridge(BridgeError::PauseKeyIsGuardian) })
         );
+    }
+
+    /// Review of #214, pending rotations and level 3. Only an *active* key holds a role: a key in
+    /// a pending rotation does not (`KeysInState::holds`), and the legacy-key report lists it
+    /// marked pending. A legacy rotation accepted before the level-3 height that comes due at or
+    /// after it is **dropped** at the block's end — the current keys stay, no nonce is spent,
+    /// nothing fails — while the same rotation due in a block below the height takes effect as
+    /// before, and a level-3 (ML-DSA-65) rotation due past the height takes effect too.
+    #[test]
+    fn a_legacy_rotation_due_from_the_level3_height_is_dropped_not_seated() {
+        use crate::crypto::SigScheme;
+        use crate::pq_policy::{KeysInState, Level3Role, PqPolicy};
+        const L3: u64 = 10;
+        let p = proposer().address();
+        let old = pq_keys();
+        let pending = |new: Vec<PublicKey>, pause: PublicKey| {
+            let mut l = ledger_rot(Some(3_600), false);
+            l.set_pq_policy(PqPolicy::with_activation(Some(0)).with_level3(Some(L3)));
+            l.set_height(L3 - 5);
+            l.set_timestamp_ms(1_000_000);
+            assert_eq!(rotate_pq(&mut l, new, &old), Ok(()), "accepted below the height");
+            assert_eq!(rotate_pause(&mut l, pause, &old), Ok(()));
+            l.set_timestamp_ms(4_600_000);
+            l
+        };
+        let legacy_set = pks(&fresh_pq_set(6));
+        let legacy_pause = Keypair::from_seed([0x99; 32]).unwrap().public_key().clone();
+        let l = pending(legacy_set.clone(), legacy_pause.clone());
+        assert!(!l.holds(Level3Role::Guardian, &legacy_set[0]), "a pending guardian is not active");
+        assert!(!l.holds(Level3Role::PauseKey, &legacy_pause), "nor a pending pause key");
+        assert!(l.holds(Level3Role::Guardian, old[0].public_key()));
+        let r = l.pq_legacy_keys();
+        let pending_rows: Vec<&str> = r.keys.iter().filter(|k| k.pending).map(|k| k.holder.as_str()).collect();
+        assert_eq!(pending_rows.len(), 7, "six pending guardians and the pending pause key: {pending_rows:?}");
+        assert!(pending_rows.contains(&"pending pause key") && pending_rows.contains(&"pending guardian 0"));
+
+        // Due in the block before the height: seated, as before.
+        let mut below = l.clone();
+        below.close_block(L3 - 1, &p, 0, 0, &StubExecutor);
+        assert_eq!(below.bridge().unwrap().pq_guardians, legacy_set);
+        assert_eq!(below.bridge().unwrap().pause_key.as_ref(), Some(&legacy_pause));
+        // Due in the block at the height: dropped; the current keys stay, no nonce is spent.
+        let mut at = l.clone();
+        let nonce = at.bridge().unwrap().rotation_nonce;
+        at.close_block(L3, &p, 0, 0, &StubExecutor);
+        let b = at.bridge().unwrap();
+        assert_eq!(b.pq_guardians, pks(&old), "the legacy set is not seated");
+        assert_eq!(b.pause_key.as_ref(), Some(Keypair::from_seed([0x7f; 32]).unwrap().public_key()));
+        assert_eq!((b.pending_pq.clone(), b.pending_pause.clone(), b.rotation_nonce), (None, None, nonce));
+        // A level-3 rotation due past the height takes effect.
+        let ml: Vec<PublicKey> = (0..6u8).map(|i| Keypair::from_seed_with(SigScheme::MlDsa65, [0xc0 + i; 32]).unwrap().public_key().clone()).collect();
+        let ml_pause = Keypair::from_seed_with(SigScheme::MlDsa65, [0xcf; 32]).unwrap().public_key().clone();
+        let mut l3 = pending(ml.clone(), ml_pause.clone());
+        assert!(l3.pq_legacy_keys().keys.iter().all(|k| !k.pending), "level-3 pending keys are not legacy");
+        l3.close_block(L3 + 3, &p, 0, 0, &StubExecutor);
+        assert_eq!(l3.bridge().unwrap().pq_guardians, ml);
+        assert_eq!(l3.bridge().unwrap().pause_key.as_ref(), Some(&ml_pause));
+        // Unscheduled (chain 22): the legacy rotation is seated at any height, as before.
+        let mut off = l.clone();
+        off.set_pq_policy(PqPolicy::unscheduled());
+        off.close_block(L3 + 100, &p, 0, 0, &StubExecutor);
+        assert_eq!(off.bridge().unwrap().pq_guardians, legacy_set);
+    }
+
+    /// Review of #214: a register row with no bonded stake does not hold the validator role, so
+    /// from the level-3 height a top-up `Bond` that would put a legacy key back into the set is a
+    /// new key and refused; the same top-up of a bonded row is not.
+    #[test]
+    fn a_stake_0_row_does_not_hold_the_validator_role() {
+        use crate::pq_policy::{KeysInState, Level3Role, PqPolicy, PqPolicyError};
+        let mut l = ledger();
+        l.set_pq_policy(PqPolicy::with_activation(Some(0)).with_level3(Some(1)));
+        let (addr, key) = l.validators().iter().next().map(|(a, v)| (*a, v.public_key.clone())).unwrap();
+        assert!(l.holds(Level3Role::Validator, &key));
+        let top_up = Transaction { chain_id: l.chain_id(), bundle: None, action: Action::Bond { validator: addr, amount: 1, registration: None } };
+        assert_eq!(crate::pq_policy::check_new_keys(&l.pq_policy(), &top_up, 5, &l), Ok(()));
+        l.validators.get_mut(&addr).unwrap().stake = 0;
+        assert!(!l.holds(Level3Role::Validator, &key));
+        assert!(matches!(
+            crate::pq_policy::check_new_keys(&l.pq_policy(), &top_up, 5, &l),
+            Err(PqPolicyError::BelowLevel3 { role: Level3Role::Validator, .. })
+        ));
     }
 }

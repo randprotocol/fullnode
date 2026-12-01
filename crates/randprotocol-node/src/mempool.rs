@@ -1179,7 +1179,7 @@ impl Mempool {
         executor: &dyn ConfidentialExecutor,
     ) -> Result<Hash, MempoolError> {
         let c = self.pool_conflicts(&tx, ledger, executor)?;
-        ledger.validate(&tx, executor).map_err(MempoolError::Invalid)?;
+        ledger.validate_for_admission(&tx, executor).map_err(MempoolError::Invalid)?;
         // PERP-6: after the ledger's own verdict, so a `bound_payouts` chain answers by its rule.
         Self::state_proof_payout_gate(&tx, ledger)?;
         // MSA-4: after the ledger's own verdict (a chain with `max_accounts` answers by its rule).
@@ -1329,6 +1329,16 @@ impl Mempool {
         ledger: &Ledger,
         executor: &dyn ConfidentialExecutor,
     ) -> Result<Claims, MempoolError> {
+        // Crypto agility (issue #213) first: a key or signature of a scheme its role may not use
+        // in the block the transaction would land in (the tip's next, as
+        // `Ledger::validate_for_admission` judges it) is refused here, on the loop, before any
+        // gate that decodes a proof and long before the verify worker. `admission::is_permanent`
+        // caches the refusal only when the policy allows that scheme for that role at no height
+        // (`PqPolicyError::never`) — chain 22's case, where the same bytes were refused by a
+        // length or verify rule that is cached too; a scheme waiting for a scheduled height is
+        // not cached, since the same bytes become valid.
+        randprotocol_core::pq_policy::check_transaction(&ledger.pq_policy(), tx, ledger.height().saturating_add(1))
+            .map_err(|e| MempoolError::Invalid(e.into()))?;
         self.state_proof_tier_gate(tx, executor)?;
         Self::state_proof_payout_gate(tx, ledger)?;
         self.multisig_create_gate(tx, ledger)?;
@@ -3742,6 +3752,38 @@ mod tests {
         );
     }
 
+    /// Issue #216: a pooled attestation co-signed by six custody-hybrid guardians costs its six
+    /// SLH-DSA verifies once, at admission. Every re-verdict after it runs none: `prune` at a tip
+    /// change compares the rotation nonce (BRG-12) and verifies nothing, `candidates` likewise,
+    /// and the proposer's trial apply (`Ledger::validate`, also a replica's validation of the
+    /// block) verifies the same key, message and signature again — a hit in the process-wide
+    /// hybrid verdict memo (`crypto::hybrid_verdicts`).
+    #[test]
+    fn a_pooled_hybrid_attestation_runs_its_slh_dsa_verifies_once() {
+        use randprotocol_core::crypto::{hybrid_verdicts, Keypair, SigScheme};
+        let (mut l, secrets) = bridged_ledger();
+        let hybrid: Vec<Keypair> =
+            (0..6u8).map(|i| Keypair::from_seed_with(SigScheme::HybridMlDsa65SlhDsa128s, [0xc0 + i; 32]).unwrap()).collect();
+        l.bridge_mut().unwrap().pq_guardians = hybrid.iter().map(|k| k.public_key().clone()).collect();
+        l.set_pq_policy(randprotocol_core::pq_policy::PqPolicy::with_activation(Some(0)));
+        let a = attestation(&secrets);
+        let mu = randprotocol_core::bridge::digest(randprotocol_core::bridge::Attestation::body_bytes(&a).unwrap());
+        let mut tx = attest_tx(&l, a, 10);
+        let Action::BridgeAttest { pq_signatures, .. } = &mut tx.action else { unreachable!() };
+        *pq_signatures = hybrid.iter().enumerate().map(|(i, k)| randprotocol_core::bridge::pq_cosign(k, i as u8, l.chain_id(), &mu)).collect();
+        let tx = StubExecutor::bound(tx);
+        let mut m = Mempool::new(100);
+        let n0 = hybrid_verdicts::slh_verifies();
+        m.insert(tx.clone(), &l, &StubExecutor).unwrap();
+        let at_admission = hybrid_verdicts::slh_verifies() - n0;
+        assert!((1..=6).contains(&at_admission), "admission verified the co-signatures: {at_admission}");
+        m.prune(&l);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.candidates(&l, 10).len(), 1);
+        assert_eq!(l.validate(&tx, &StubExecutor), Ok(()));
+        assert_eq!(hybrid_verdicts::slh_verifies() - n0, at_admission, "no SLH-DSA verify after admission");
+    }
+
     /// Audit v6, BRG-14: under `bridge.rotation.delay_secs` a PQ rotation is accepted pending and
     /// takes effect later, at a block's end (`BridgeState::activate_due_rotations`). A pooled
     /// attestation co-signed by the old set must stay while the rotation is only pending — the
@@ -5868,6 +5910,193 @@ mod tests {
     }
 
     // ---- Private multisig phase 4: a multisig auth proof waits for the key (spec §3.5) ----------
+
+    /// Crypto agility (issue #213): admission refuses a key or signature of a scheme its role
+    /// may not use in the next block as the first thing `precheck` decides — before every gate
+    /// that decodes a proof and before the verify worker sees the transaction — with the
+    /// ledger's own verdict, which `insert` (`Ledger::validate_for_admission`) gives too. Under an
+    /// unscheduled policy the scheme is allowed at no height, so the refusal is permanent: a
+    /// `Reject`, cached. Under an activated policy the same transaction is not refused for its
+    /// scheme.
+    #[test]
+    fn admission_refuses_a_disallowed_scheme_before_verifying() {
+        use randprotocol_core::crypto::{Keypair, SigScheme};
+        use randprotocol_core::pq_policy::{Carrier, KeyRole, PqPolicy, PqPolicyError};
+        let mut l = ledger();
+        let pq = Keypair::from_seed_with(SigScheme::MlDsa65, [0x31; 32]).unwrap();
+        let mut tx = fixtures::bundle_tx(&l, [nf(1), nf(2)], [cm(1), cm(2)], fixtures::bundle_fee());
+        tx.action = Action::CreateMultisig { salt: [1; 32], signers: vec![pq.public_key().clone()], threshold: 1 };
+        let refused = MempoolError::Invalid(TxError::SchemeNotAllowed(PqPolicyError::NotAllowed {
+            role: KeyRole::MultisigSigner,
+            scheme: SigScheme::MlDsa65,
+            carrier: Carrier::Key,
+            height: l.height() + 1,
+            never: true,
+        }));
+        assert_eq!(Mempool::new(10).precheck(&tx, &l, &StubExecutor).unwrap_err(), refused);
+        assert_eq!(Mempool::new(10).insert(tx.clone(), &l, &StubExecutor).unwrap_err(), refused);
+        let mut cache = crate::admission::RefusedCache::new(8);
+        assert_eq!(crate::admission::acceptance_for_pool(&refused, tx.hash(), &mut cache), crate::admission::Acceptance::Reject);
+        assert!(cache.get(&tx.hash()).is_some(), "a scheme allowed at no height is cached");
+        // A faucet mint signed by an ML-DSA-65 key, likewise.
+        let mint = fixtures::mint_tx(l.chain_id(), [5; 8], 1, &pq);
+        assert!(matches!(
+            Mempool::new(10).precheck(&mint, &l, &StubExecutor),
+            Err(MempoolError::Invalid(TxError::SchemeNotAllowed(PqPolicyError::NotAllowed { role: KeyRole::Validator, never: true, .. })))
+        ));
+        // Activated at the next block, the scheme is no longer the refusal (whatever else is).
+        l.set_pq_policy(PqPolicy::with_activation(Some(l.height() + 1)));
+        let r = Mempool::new(10).precheck(&tx, &l, &StubExecutor);
+        assert!(!matches!(r, Err(MempoolError::Invalid(TxError::SchemeNotAllowed(_)))), "{r:?}");
+    }
+
+    /// Crypto agility (issue #213), the boundary: admission judges the policy at the height the
+    /// transaction would be included at — the tip's next — as block apply will. With the
+    /// activation at `tip + 1` a tagged key is admitted at the tip (the scheme is no refusal, in
+    /// `precheck` and in `insert`); with it at `tip + 2` it is refused, naming `tip + 1`, and the
+    /// refusal is **not** cached (`Ignore`): one block later the same bytes are valid.
+    #[test]
+    fn admission_judges_the_scheme_policy_at_the_next_blocks_height() {
+        use randprotocol_core::crypto::{Keypair, SigScheme};
+        use randprotocol_core::pq_policy::{PqPolicy, PqPolicyError};
+        let mut l = ledger();
+        l.set_height(41);
+        let pq = Keypair::from_seed_with(SigScheme::MlDsa65, [0x32; 32]).unwrap();
+        let mut tx = fixtures::bundle_tx(&l, [nf(1), nf(2)], [cm(1), cm(2)], fixtures::bundle_fee());
+        tx.action = Action::CreateMultisig { salt: [2; 32], signers: vec![pq.public_key().clone()], threshold: 1 };
+        let scheme_refusal = |r: &Result<_, MempoolError>| matches!(r, Err(MempoolError::Invalid(TxError::SchemeNotAllowed(_))));
+
+        l.set_pq_policy(PqPolicy::with_activation(Some(42)));
+        let p = Mempool::new(10).precheck(&tx, &l, &StubExecutor).map(|_| ());
+        assert!(!scheme_refusal(&p), "activation at tip + 1: admitted at the tip ({p:?})");
+        let i = Mempool::new(10).insert(tx.clone(), &l, &StubExecutor).map(|_| ());
+        assert!(!scheme_refusal(&i), "the full check agrees ({i:?})");
+        assert_eq!(
+            l.validate(&tx, &StubExecutor).map(|_| ()).unwrap_err(),
+            TxError::SchemeNotAllowed(PqPolicyError::NotAllowed {
+                role: randprotocol_core::pq_policy::KeyRole::MultisigSigner,
+                scheme: SigScheme::MlDsa65,
+                carrier: randprotocol_core::pq_policy::Carrier::Key,
+                height: 41,
+                never: false,
+            }),
+            "`validate` is the block at the ledger's own height (41, before the activation)"
+        );
+
+        l.set_pq_policy(PqPolicy::with_activation(Some(43)));
+        let refused = Mempool::new(10).precheck(&tx, &l, &StubExecutor).unwrap_err();
+        match &refused {
+            MempoolError::Invalid(TxError::SchemeNotAllowed(PqPolicyError::NotAllowed { height, never, .. })) => {
+                assert_eq!((*height, *never), (42, false), "judged at tip + 1, allowed later");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(scheme_refusal(&Mempool::new(10).insert(tx.clone(), &l, &StubExecutor).map(|_| ())));
+        let mut cache = crate::admission::RefusedCache::new(8);
+        assert_eq!(crate::admission::acceptance_for_pool(&refused, tx.hash(), &mut cache), crate::admission::Acceptance::Ignore);
+        assert!(cache.get(&tx.hash()).is_none(), "scheduled but not reached: not cached");
+    }
+
+    /// Crypto agility (issue #213) and peer scoring on chain 22: bytes that the builds before the
+    /// policy refused with a verdict `admission::is_permanent` caches — a 1 313-byte ML-DSA-44
+    /// candidate key in `AdmitValidator` (`Staking::BadCandidateKey`), a 2 421-byte ML-DSA-44
+    /// signature in `BeaconCommit` (`Beacon::BadSignature`), a `SetRandPrice` vote
+    /// (`Price::BadVote`), a vesting claim (`Vesting::BadSignature`), an aggregate
+    /// (`Aggregation::BadSignature`) and equivocation evidence (`Staking::BadEvidenceSignature`)
+    /// — are now refused first by the policy, and still earn what they earned there: `Reject`,
+    /// cached, the forwarding peer penalised.
+    #[test]
+    fn scheme_refusals_keep_chain_22s_reject_for_formerly_permanent_cases() {
+        use randprotocol_core::crypto::{Keypair, SigScheme};
+        use randprotocol_core::ledger::{aggregation::AggregationError, beacon::BeaconError, rand_price::PriceError};
+        use randprotocol_core::ledger::{vesting::VestingError, StakingError};
+        use randprotocol_core::pq_policy::PqPolicyError;
+        let l = ledger();
+        let k = Keypair::from_seed_with(SigScheme::MlDsa44, [0x33; 32]).unwrap();
+        assert_eq!(k.public_key().as_bytes().len(), 1313);
+        let sig = k.sign(b"chain 22");
+        assert_eq!(sig.as_bytes().len(), 2421);
+        let legacy = Keypair::from_seed([0x34; 32]).unwrap();
+        let env = || randprotocol_core::notes::Envelope { kem_ct: vec![1; 8], to_receiver: vec![], to_sender: vec![], body: vec![2; 8] };
+        let header = |proposer: &Keypair, signature: randprotocol_core::crypto::Signature| {
+            Box::new(randprotocol_core::types::actions::SignedHeader {
+                header: randprotocol_core::types::BlockHeader {
+                    height: 1,
+                    view: 1,
+                    parent: Hash::ZERO,
+                    proposer: proposer.public_key().clone(),
+                    timestamp_ms: 0,
+                    tx_root: Hash::ZERO,
+                    state_root: Hash::ZERO,
+                    justify: randprotocol_core::types::QuorumCertificate { view: 0, block_hash: Hash::ZERO, votes: vec![] },
+                },
+                signature,
+            })
+        };
+        let tx = |action| Transaction { chain_id: l.chain_id(), bundle: None, action };
+        // (the transaction, main's verdict on the same bytes — every one cached there)
+        let cases: Vec<(Transaction, TxError)> = vec![
+            (
+                tx(Action::AdmitValidator { candidate: k.public_key().clone(), signatures: vec![] }),
+                StakingError::BadCandidateKey { len: 1313 }.into(),
+            ),
+            (
+                tx(Action::BeaconCommit { validator: k.address(), commitment: [1; 32], nonce: 0, signature: sig.clone() }),
+                BeaconError::BadSignature(k.address()).into(),
+            ),
+            (
+                tx(Action::SetRandPrice { price_micros_per_rand: 1, nonce: 1, votes: vec![(legacy.public_key().clone(), sig.clone())] }),
+                PriceError::BadVote(legacy.address()).into(),
+            ),
+            (
+                tx(Action::ClaimVested {
+                    entry: [0; 32],
+                    amount: 1,
+                    nonce: 0,
+                    to: randprotocol_core::notes::ShieldedAddress { pk: [1; 8], kem_ek: vec![1; 8] },
+                    time: 0,
+                    r: [0; 8],
+                    envelope: env(),
+                    signature: sig.clone(),
+                }),
+                VestingError::BadSignature.into(),
+            ),
+            (
+                tx(Action::Aggregate {
+                    covers: vec![],
+                    proof: vec![],
+                    aggregator: legacy.address(),
+                    nonce: 0,
+                    time: 0,
+                    r: [0; 8],
+                    envelope: env(),
+                    signature: sig.clone(),
+                    payout_total: 0,
+                    layout: Default::default(),
+                }),
+                AggregationError::BadSignature.into(),
+            ),
+            (
+                tx(Action::SlashEquivocation { first: header(&legacy, sig.clone()), second: header(&legacy, sig.clone()) }),
+                StakingError::BadEvidenceSignature("first").into(),
+            ),
+        ];
+        for (t, main_verdict) in cases {
+            assert!(crate::admission::is_permanent(&main_verdict), "main cached {main_verdict:?}");
+            let mut main_cache = crate::admission::RefusedCache::new(8);
+            let main = crate::admission::acceptance_for(&Err(main_verdict.clone()), t.hash(), &mut main_cache);
+            let refused = Mempool::new(10).precheck(&t, &l, &StubExecutor).map(|_| ()).unwrap_err();
+            assert!(
+                matches!(&refused, MempoolError::Invalid(TxError::SchemeNotAllowed(PqPolicyError::NotAllowed { never: true, .. }))),
+                "{:?}: {refused:?}",
+                t.action
+            );
+            let mut cache = crate::admission::RefusedCache::new(8);
+            let now = crate::admission::acceptance_for_pool(&refused, t.hash(), &mut cache);
+            assert_eq!((now, main), (crate::admission::Acceptance::Reject, crate::admission::Acceptance::Reject), "{:?}", t.action);
+            assert!(cache.get(&t.hash()).is_some(), "cached, as main cached it: {:?}", t.action);
+        }
+    }
 
     mod msauth_warming {
         use super::*;

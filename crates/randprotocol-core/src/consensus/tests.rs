@@ -151,6 +151,24 @@ fn with_ledger_patch<R>(patch: fn(&mut crate::ledger::Ledger), f: impl FnOnce() 
     r
 }
 
+/// The scheme policy of a fixture genesis and the scheme of fixture key `i`.
+type PqFixture = (crate::pq_policy::PqPolicy, fn(usize) -> crate::crypto::SigScheme);
+
+thread_local! {
+    /// Crypto agility (issue #213): the scheme policy the fixture genesis is built with and the
+    /// scheme of fixture key `i`. `None`, the default, is this build's policy and Dilithium2
+    /// keys — every other test's fixture byte for byte.
+    static PQ_FIXTURE: std::cell::Cell<Option<PqFixture>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn with_pq<R>(policy: crate::pq_policy::PqPolicy, scheme: fn(usize) -> crate::crypto::SigScheme, f: impl FnOnce() -> R) -> R {
+    PQ_FIXTURE.with(|p| p.set(Some((policy, scheme))));
+    let r = f();
+    PQ_FIXTURE.with(|p| p.set(None));
+    r
+}
+
 fn with_domain<R>(version: u32, f: impl FnOnce() -> R) -> R {
     DOMAIN_VERSION.with(|d| d.set(version));
     let r = f();
@@ -159,7 +177,13 @@ fn with_domain<R>(version: u32, f: impl FnOnce() -> R) -> R {
 }
 
 fn build_with(n: u8, validators: u8, epoch_blocks: u64, all_signers: bool, bridged: bool) -> Sim {
-    let keys: Vec<Keypair> = (1..=n).map(|i| Keypair::from_seed([i; 32]).unwrap()).collect();
+    let pq = PQ_FIXTURE.with(|p| p.get());
+    let keys: Vec<Keypair> = (1..=n)
+        .map(|i| match pq {
+            Some((_, scheme)) => Keypair::from_seed_with(scheme(i as usize - 1), [i; 32]).unwrap(),
+            None => Keypair::from_seed([i; 32]).unwrap(),
+        })
+        .collect();
     let beacon = BEACON.with(|b| b.borrow().clone());
     // A beacon needs the reference-block window, which needs bounded block time (a bridge).
     let bridged = bridged || beacon.is_some();
@@ -261,7 +285,10 @@ fn build_with(n: u8, validators: u8, epoch_blocks: u64, all_signers: bool, bridg
             Some(std::sync::Arc::new(TestSeeds(std::sync::Mutex::new(if held { vec![beacon_seed(&keys[i], i, b.links[i])] } else { Vec::new() }))))
         })
         .collect();
-    let mut gs = genesis.build(&StubExecutor).unwrap();
+    let mut gs = match pq {
+        Some((policy, _)) => genesis.build_with_policy(&StubExecutor, policy).unwrap(),
+        None => genesis.build(&StubExecutor).unwrap(),
+    };
     if let Some(patch) = LEDGER_PATCH.with(|p| p.get()) {
         patch(&mut gs.ledger);
     }
@@ -272,7 +299,7 @@ fn build_with(n: u8, validators: u8, epoch_blocks: u64, all_signers: bool, bridg
     let mut addr_to_idx = BTreeMap::new();
     for (i, k) in keys.iter().enumerate() {
         let signer = if all_signers || i < validators as usize {
-            Some(Keypair::from_seed(*k.seed()).unwrap())
+            Some(Keypair::from_seed_with(k.scheme(), *k.seed()).unwrap())
         } else {
             None
         };
@@ -4636,5 +4663,110 @@ fn four_validators_cross_the_engine_v2_fork_and_agree_on_every_state_root() {
                 break;
             }
         }
+    });
+}
+
+// ── crypto agility (issue #213) ─────────────────────────────────────────────────────────────
+
+/// Validators 0 and 1 hold Dilithium2 keys, 2 and 3 ML-DSA-65 keys.
+fn mixed_schemes(i: usize) -> crate::crypto::SigScheme {
+    if i < 2 {
+        crate::crypto::SigScheme::Dilithium2
+    } else {
+        crate::crypto::SigScheme::MlDsa65
+    }
+}
+
+/// A devnet activated at genesis: a validator set of two Dilithium2 and two ML-DSA-65 keys
+/// proposes, votes and commits, every certificate's votes are of both schemes, and each verifies
+/// as a whole against the set — and a faucet mint signed by an ML-DSA-65 validator applies.
+#[test]
+fn a_mixed_dilithium2_and_ml_dsa_65_set_forms_valid_qcs_when_activated() {
+    use crate::crypto::SigScheme;
+    with_pq(crate::pq_policy::PqPolicy::with_activation(Some(0)), mixed_schemes, || {
+        let mut sim = setup(4, 4);
+        let schemes: Vec<_> = sim.keys.iter().map(|k| k.public_key().scheme().unwrap()).collect();
+        assert_eq!(schemes, [SigScheme::Dilithium2, SigScheme::Dilithium2, SigScheme::MlDsa65, SigScheme::MlDsa65]);
+        let tx = mint(&Keypair::from_seed_with(SigScheme::MlDsa65, *sim.keys[2].seed()).unwrap(), 5);
+        sim.step(vec![tx.clone()]);
+        for _ in 0..8 {
+            sim.step(vec![]);
+        }
+        sim.assert_consistent();
+        assert!(sim.committed[0].len() >= 4, "committed {}", sim.committed[0].len());
+        let domain = sim.domain();
+        let mut mixed = 0;
+        for cb in &sim.committed[0] {
+            assert!(cb.qc.verify(&domain, &sim.gs.validators), "every certificate verifies");
+            let qc_schemes: std::collections::BTreeSet<_> = cb.qc.votes.iter().filter_map(|v| v.signature.scheme()).collect();
+            if qc_schemes.len() == 2 {
+                mixed += 1;
+            }
+        }
+        assert!(mixed > 0, "a quorum of 3 of 4 holds both schemes");
+        assert!(
+            sim.committed[0].iter().any(|cb| cb.block.transactions.iter().any(|t| t.hash() == tx.hash())),
+            "the ML-DSA-65 validator's mint is committed"
+        );
+    });
+}
+
+/// A replica holds every consensus message to the scheme policy before its signature: under an
+/// unscheduled policy an ML-DSA-65 key's vote and new-view are refused (`BadVote`,
+/// `BadNewView`), and the gossip precheck rejects them, even from a key whose signature verifies.
+#[test]
+fn an_ml_dsa_vote_is_refused_before_activation() {
+    use crate::crypto::SigScheme;
+    let mut sim = setup(4, 4);
+    for _ in 0..2 {
+        sim.step(vec![]);
+    }
+    let hs = &mut sim.nodes[0];
+    let pq = Keypair::from_seed_with(SigScheme::MlDsa65, [1; 32]).unwrap();
+    let qc = hs.high_qc().clone();
+    let vote = crate::types::Vote::sign(&sim.gs.signing_domain(), qc.view + 1, qc.block_hash, &pq);
+    assert!(vote.verify(&sim.gs.signing_domain()), "the signature itself is good");
+    assert_eq!(
+        hs.precheck_gossip(&ConsensusMessage::Vote(vote.clone())),
+        GossipPrecheck::Reject("vote with a malformed key or signature")
+    );
+    let nv = NewView::sign(&sim.gs.signing_domain(), hs.view() + 1, qc, &pq);
+    assert!(matches!(hs.precheck_gossip(&ConsensusMessage::NewView(nv)), GossipPrecheck::Reject(_)));
+    assert!(!hs.validator_scheme_allowed(&vote.voter, &vote.signature));
+    let legacy = &sim.keys[1];
+    let ok = crate::types::Vote::sign(&sim.gs.signing_domain(), 9, Hash([1; 32]), legacy);
+    assert!(hs.validator_scheme_allowed(&ok.voter, &ok.signature));
+}
+
+/// Ledger validity holds every transaction to the policy at the block's height, ahead of any
+/// signature work: a faucet mint by an ML-DSA-65 validator of the activated fixture is refused
+/// `SchemeNotAllowed` by the same ledger under an unscheduled policy and in the block before a
+/// scheduled height, and admitted from the height on.
+#[test]
+fn ledger_validity_applies_the_scheme_policy_at_the_block_height() {
+    use crate::crypto::SigScheme;
+    use crate::pq_policy::{KeyRole, PqPolicy, PqPolicyError};
+    with_pq(PqPolicy::with_activation(Some(0)), mixed_schemes, || {
+        let sim = setup(4, 4);
+        let minter = Keypair::from_seed_with(SigScheme::MlDsa65, *sim.keys[3].seed()).unwrap();
+        let tx = mint(&minter, 7);
+        let mut l = sim.gs.ledger.clone();
+        l.set_height(1);
+        assert_eq!(l.validate(&tx, &StubExecutor), Ok(()), "active from genesis");
+        let refused = |l: &crate::ledger::Ledger| match l.validate(&tx, &StubExecutor) {
+            Err(crate::ledger::TxError::SchemeNotAllowed(PqPolicyError::NotAllowed { role, scheme, .. })) => (role, scheme),
+            other => panic!("{other:?}"),
+        };
+        l.set_pq_policy(PqPolicy::with_activation(None));
+        assert_eq!(refused(&l), (KeyRole::Validator, SigScheme::MlDsa65));
+        l.set_pq_policy(PqPolicy::with_activation(Some(5)));
+        l.set_height(4);
+        assert_eq!(refused(&l), (KeyRole::Validator, SigScheme::MlDsa65));
+        l.set_height(5);
+        assert_eq!(l.validate(&tx, &StubExecutor), Ok(()), "the block at the height");
+        // The Dilithium2 validators' mints are valid under every policy.
+        let legacy = mint(&Keypair::from_seed(*sim.keys[0].seed()).unwrap(), 8);
+        l.set_pq_policy(PqPolicy::with_activation(None));
+        assert_eq!(l.validate(&legacy, &StubExecutor), Ok(()));
     });
 }
