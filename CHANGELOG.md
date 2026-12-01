@@ -32,7 +32,10 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
   by genesis hash like the first (**`pq_policy::PQ_LEVEL3_ACTIVATIONS`**; chain 22's row
   `CHAIN_22_PQ_LEVEL3_HEIGHT` unset; never below the chain's agility height): from it a key that
   *enters* the validator, PQ guardian or pause-key role, or the signer set of a custody multisig account,
-  must be ML-DSA-65 or ML-DSA-87. Keys already in state are never refused. Custody accounts are
+  must be ML-DSA-65 or ML-DSA-87. Keys already *active* in a role are never refused (a pending
+  rotation's key and a stake-0 register row are not active); a legacy rotation accepted before the
+  height that comes due at or after it is dropped, never seated, and the report lists pending keys
+  marked `pending`. Custody accounts are
   listed by this build per genesis hash (`pq_policy::CUSTODY_ACCOUNTS`; chain 22: the 5-of-6
   treasury `51d02a90…439a`). The node logs the legacy keys still in those roles at startup once
   the height is set, and serves them as `rand_getPqLegacyKeys` (`rand-node pq-legacy-keys`).

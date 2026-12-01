@@ -2741,7 +2741,7 @@ pub fn pq_legacy_key_warnings(r: &randprotocol_core::pq_policy::LegacyKeyReport)
         r.keys.len(),
         r.height
     )];
-    out.extend(r.keys.iter().map(|k| format!("pq level 3: legacy {:?} key {} ({})", k.role, k.holder, k.scheme)));
+    out.extend(r.keys.iter().map(|k| format!("pq level 3: legacy {:?} key {} ({}){}", k.role, k.holder, k.scheme, k.pending_marker())));
     out
 }
 

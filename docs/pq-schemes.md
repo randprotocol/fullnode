@@ -140,7 +140,8 @@ compile time against `staking::evidence_bound()`. Below the height it is 1 MiB, 
 CIRG Statement 1 recommends the highest security level each application can support, and names
 the smallest lattice sets as the first exposed. Level 3 moves the roles that hold custody or run
 consensus to NIST category 3 or 5. Code: `pq_policy::PQ_LEVEL3_ACTIVATIONS`, `PqPolicy::with_level3`,
-`check_new_keys`, `KeysInState`, `LegacyKeyReport`, `CUSTODY_ACCOUNTS`.
+`check_new_keys`, `KeysInState`, `LegacyKeyReport`, `CUSTODY_ACCOUNTS`,
+`BridgeState::drop_due_rotations_below_level3`.
 
 The level-3 height is the second height, keyed by genesis hash like the first:
 `pq_policy::PQ_LEVEL3_ACTIVATIONS: [(chain id, genesis hash, Option<u64>)]`, chain 22's row
@@ -156,14 +157,32 @@ ML-DSA-65 or ML-DSA-87:
 
 | role | where a key enters it |
 |---|---|
-| Validator | a `Bond` or `BondVested` registration, an `AdmitValidator` candidate; genesis validators |
+| Validator | a `Bond` or `BondVested` registration, a top-up `Bond` / `BondVested` of a register row with no bonded stake (the row's key), an `AdmitValidator` candidate; genesis validators |
 | Guardian | every key of `RotatePqGuardians` / `RotatePqGuardiansV2`; genesis `pq_guardians` |
 | PauseKey | `RotatePauseKey` / `RotatePauseKeyV2`; genesis `pause_key` |
 | CustodySigner | `CreateMultisig` whose id is a custody account, `MultisigRotate` of a custody account; genesis signers of a custody account |
 
-A key already in state is not new and is **never refused**: refusing it would halt the chain. A
-validator key in the register, a key in the current or pending PQ guardian set, the current or
-pending pause key, and a current signer of the custody account all pass. So a rotation that
+A key already **active** in its role is not new and is **never refused**: refusing it would halt
+the chain. A validator key whose register row has bonded stake, a key in the current PQ guardian
+set, the current pause key, and a current signer of the custody account all pass. Two things do
+**not** count as active (review of #214):
+
+- **A pending rotation's key.** A key in a PQ-set or pause-key rotation accepted under the delay
+  and not yet in effect does not hold the role, so re-listing it after the height is a new key.
+  And a rotation accepted *before* the height (when the rule did not bind) that comes due at or
+  after it, and would seat a key below level 3 that is not already active in its role, is
+  **dropped** at that block's end (`BridgeState::drop_due_rotations_below_level3`, run by
+  `Ledger::close_block` before `activate_due_rotations`): the pending row is cleared, the current
+  keys stay, no rotation nonce is spent. Rotations come due by block *time*, not height, so the
+  height a rotation will finalise at is unknown when it is submitted, and the rule cannot be
+  applied at submission; dropping is the outcome that neither seats a legacy key after the height
+  nor makes a block fail (which would halt the chain). The holders see such keys in the report,
+  marked pending, and resubmit with level-3 keys. A rotation due below the height is seated as
+  before.
+- **A register row with no bonded stake.** A fully unbonded validator (stake 0, its unbonding
+  rows aside) is not active, so a top-up `Bond` after the height that would bring its legacy key
+  back into the set is a new key and refused. It is a transaction refusal, never a block failure:
+  the validator registers a new ML-DSA-65/87 key instead (a validator key cannot rotate). So a rotation that
 replaces one guardian, or one of the treasury's six signers, re-lists the others unrefused, and
 the legacy keys keep signing (votes, QCs, the guardian quorum, the treasury's 5 of 6) until they
 are rotated out. A candidate admitted by vote before the height but registering after it is a new
@@ -199,7 +218,9 @@ custody account opened later by `CreateMultisig` is therefore held from its crea
 The legacy keys still in level-3 roles are listed by `Ledger::pq_legacy_keys`. A key is listed
 when its scheme is below ML-DSA-65 (Dilithium2, ML-DSA-44), or when its bytes are no scheme's. The
 list covers registered validators with stake bonded or unbonding, the current PQ guardians and
-pause key, and the current signers of each custody account. It is available in three places:
+pause key, and the current signers of each custody account — then the keys of the pending PQ-set
+and pause-key rotations, each marked **pending** (`LegacyKey::pending`; `(pending)` in the log and
+the CLI, `"pending": true` in the RPC). It is available in three places:
 
 - the node's startup log: one warning line per key, every start, once a level-3 height is set
   (before or past it), and nothing while it is unset;
@@ -211,7 +232,8 @@ pause key, and the current signers of each custody account. It is available in t
 1. Schedule the chain's agility row (`CHAIN_22_PQ_AGILITY_HEIGHT`, F): ML-DSA is accepted for
    every role, and Dilithium2 still is.
 2. Schedule its level-3 row (`CHAIN_22_PQ_LEVEL3_HEIGHT`, F or later): new validator, guardian,
-   pause and custody keys must be ML-DSA-65 or -87.
+   pause and custody keys must be ML-DSA-65 or -87. Let any pending legacy rotation come due (or
+   cancel it) before the height, or it is dropped when it comes due.
 3. Rotate with the existing actions. Validators re-register under new keys (`rand-node keygen
    --scheme ml-dsa-65`). Guardians and the pause key use `rand-node bridge-gov rotate-pq|rotate-pause`
    with ML-DSA-65 key files. Treasury signers use `rand-node multisig rotate`, keeping 5 of 6.

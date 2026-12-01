@@ -942,19 +942,22 @@ pub struct Ledger {
 /// (`Storage::verify_chain`).
 /// What level 3 (issue #214) asks the state: keys already holding a role are never new.
 impl crate::pq_policy::KeysInState for Ledger {
+    /// Only an active key holds a role (`pq_policy::KeysInState`): a validator row with bonded
+    /// stake, a current PQ guardian, the current pause key — never a pending rotation's key, never
+    /// a fully unbonded row.
     fn holds(&self, role: crate::pq_policy::Level3Role, key: &crate::crypto::PublicKey) -> bool {
         use crate::pq_policy::Level3Role;
         match role {
-            Level3Role::Validator => self.validators().get(&key.address()).is_some_and(|v| v.public_key == *key),
-            Level3Role::Guardian => self.bridge().is_some_and(|b| {
-                b.pq_guardians.contains(key) || b.pending_pq.as_ref().is_some_and(|p| p.keys.contains(key))
-            }),
-            Level3Role::PauseKey => self.bridge().is_some_and(|b| {
-                b.pause_key.as_ref() == Some(key) || b.pending_pause.as_ref().is_some_and(|p| p.key == *key)
-            }),
+            Level3Role::Validator => self.validators().get(&key.address()).is_some_and(|v| v.public_key == *key && v.stake > 0),
+            Level3Role::Guardian => self.bridge().is_some_and(|b| b.pq_guardians.contains(key)),
+            Level3Role::PauseKey => self.bridge().is_some_and(|b| b.pause_key.as_ref() == Some(key)),
             // Asked per account, through `custody_signers`.
             Level3Role::CustodySigner => false,
         }
+    }
+
+    fn validator_key(&self, validator: &Address) -> Option<crate::crypto::PublicKey> {
+        self.validators().get(validator).map(|v| v.public_key.clone())
     }
 
     fn custody_signers(&self, account: &[u8; 32]) -> Option<Vec<crate::crypto::PublicKey>> {
@@ -2138,8 +2141,9 @@ impl Ledger {
 
     /// The keys still holding a level-3 role with a scheme below level 3, at the tip (issue
     /// #214): registered validators with stake (bonded or unbonding), the current PQ guardians and
-    /// pause key, the current signers of every custody account. Nothing refuses them; the node
-    /// logs them and serves them (`rand_getPqLegacyKeys`).
+    /// pause key, the current signers of every custody account — then, marked `pending`, the keys
+    /// of the PQ-set and pause-key rotations accepted and not yet in effect. Nothing refuses the
+    /// active ones; the node logs them and serves them (`rand_getPqLegacyKeys`).
     pub fn pq_legacy_keys(&self) -> crate::pq_policy::LegacyKeyReport {
         use crate::pq_policy::Level3Role;
         let mut roles: Vec<(Level3Role, String, crate::crypto::PublicKey)> = Vec::new();
@@ -2165,7 +2169,21 @@ impl Ledger {
                 }
             }
         }
-        crate::pq_policy::LegacyKeyReport::new(&self.pq_policy, self.height, &self.custody_accounts, roles)
+        // And the keys of rotations accepted and not yet in effect, marked pending: from the
+        // level-3 height such a rotation is dropped when due if it would seat one of them
+        // (`BridgeState::drop_due_rotations_below_level3`).
+        let mut pending: Vec<(Level3Role, String, crate::crypto::PublicKey)> = Vec::new();
+        if let Some(b) = self.bridge() {
+            if let Some(p) = &b.pending_pq {
+                for (i, k) in p.keys.iter().enumerate() {
+                    pending.push((Level3Role::Guardian, format!("pending guardian {i}"), k.clone()));
+                }
+            }
+            if let Some(p) = &b.pending_pause {
+                pending.push((Level3Role::PauseKey, "pending pause key".to_string(), p.key.clone()));
+            }
+        }
+        crate::pq_policy::LegacyKeyReport::new(&self.pq_policy, self.height, &self.custody_accounts, roles).with_pending(pending)
     }
 
     /// Whether the block being applied (`height`) is at or past the hardening fork's height
@@ -4044,7 +4062,14 @@ impl Ledger {
         // run this on the same timestamp, so the root both compute already carries the new set,
         // and the next block's attestations verify under it. A no-op without `bridge.rotation`.
         let now = self.now_secs();
+        // Level 3 (issue #214): from its height a due rotation that would seat a key below level
+        // 3 not already active in its role is dropped instead (the current keys stay; nothing
+        // fails, so no block is refused for it). Unscheduled on every chain: never read.
+        let level3 = self.pq_policy.level3_active(height);
         if let Some(bridge) = self.bridge.as_mut() {
+            if level3 {
+                bridge.drop_due_rotations_below_level3(now);
+            }
             bridge.activate_due_rotations(now);
         }
         if self.perps.is_some() {

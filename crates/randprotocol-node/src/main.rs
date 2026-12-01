@@ -532,11 +532,11 @@ fn test_fri_profile_allowed(cli: &Cli) -> bool {
     cli.allow_test_fri_profile || std::env::var("RAND_ALLOW_TEST_FRI_PROFILE").is_ok_and(|v| v == "1")
 }
 
-/// `rand-node pq-legacy-keys`'s text: one `role holder scheme` line per legacy key, then the
-/// policy line.
+/// `rand-node pq-legacy-keys`'s text: one `role holder scheme` line per legacy key (`(pending)`
+/// after a key in a rotation not yet in effect), then the policy line.
 fn pq_legacy_keys_text(r: &randprotocol_core::pq_policy::LegacyKeyReport) -> String {
     let h = |x: Option<u64>| x.map_or_else(|| "unscheduled".to_string(), |h| h.to_string());
-    let mut out: String = r.keys.iter().map(|k| format!("{:?} {} {}\n", k.role, k.holder, k.scheme)).collect();
+    let mut out: String = r.keys.iter().map(|k| format!("{:?} {} {}{}\n", k.role, k.holder, k.scheme, k.pending_marker())).collect();
     out += &format!(
         "{} legacy key(s) at height {}; agility height {}, level-3 height {} ({}); custody accounts: {}\n",
         r.keys.len(),

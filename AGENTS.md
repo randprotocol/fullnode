@@ -52,9 +52,16 @@ validated under `PqPolicy::unscheduled()` (no hash exists yet). Tests use
 that *enters* the validator, PQ guardian or pause-key role, or the signer set of a custody multisig
 account, must be ML-DSA-65/87. The rule is `pq_policy::check_new_keys` (exhaustive over `Action`),
 called in `validate_inner` after `check_transaction` (at the same `pq_height`), with `Ledger` as
-its `KeysInState`. A key already in state is never refused. `docs/pq-schemes.md`
+its `KeysInState`. A key already **active** in its role is never refused. `docs/pq-schemes.md`
 "Level 3" is the prose and holds the measured numbers.
 
+- **Active only** (review of #214): `KeysInState::holds` counts a validator row with stake > 0,
+  the current guardians and the current pause key — never a pending rotation's key, never a
+  stake-0 row (a top-up `Bond` of one brings its key back in: `validator_key`). A rotation
+  accepted before the height that comes due at/after it with a key below level 3 not already
+  active is **dropped** in `close_block` (`BridgeState::drop_due_rotations_below_level3`, before
+  `activate_due_rotations`; no nonce spent, never a block failure). Rotations come due by time,
+  so the rule cannot run at submission. The report lists pending keys with `pending: true`.
 
 - **Custody accounts** are not marked anywhere on chain. `pq_policy::CUSTODY_ACCOUNTS` (by genesis
   hash) lists them, and chain 22's row is the 5-of-6 treasury `51d02a90…439a`. The list goes into

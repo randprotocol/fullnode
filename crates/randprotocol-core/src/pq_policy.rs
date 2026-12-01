@@ -370,11 +370,24 @@ pub enum Level3Role {
 
 /// What [`check_new_keys`] asks the state: whether a key already holds a level-3 role (then it
 /// is not new, and is never refused), and the current signers of a custody account.
+///
+/// **Only an active key holds a role** (review of #214): a validator key with bonded stake, a
+/// current PQ guardian, the current pause key. A key that is merely *pending* — in a rotation
+/// accepted under the delay and not yet in effect — does not, nor does a register row with no
+/// bonded stake (a fully unbonded validator): re-listing the one or re-bonding the other after
+/// the level-3 height is a key entering the role, held to level 3 like any other. And a pending
+/// rotation that takes effect at or after the level-3 height with a key below level 3 that is not
+/// already active in its role is dropped when it would take effect
+/// ([`crate::bridge::BridgeState::drop_due_rotations_below_level3`]) — the current keys stay, the
+/// chain goes on; the holders resubmit with level-3 keys.
 pub trait KeysInState {
-    /// Whether `key` already holds `role`: a registered validator's key, a current or pending PQ
-    /// guardian, the current or pending pause key. (Custody signers are asked through
-    /// [`KeysInState::custody_signers`].)
+    /// Whether `key` is active in `role`: a registered validator's key with bonded stake, a
+    /// current PQ guardian, the current pause key — never a pending one. (Custody signers are
+    /// asked through [`KeysInState::custody_signers`].)
     fn holds(&self, role: Level3Role, key: &PublicKey) -> bool;
+    /// The key of `validator`'s register row, if it has one (bonded or not): what a top-up
+    /// `Bond` without a registration brings back into the validator role.
+    fn validator_key(&self, validator: &crate::crypto::Address) -> Option<PublicKey>;
     /// `None` when `account` is not a custody account; otherwise its current signers (empty when
     /// the account does not exist yet).
     fn custody_signers(&self, account: &[u8; 32]) -> Option<Vec<PublicKey>>;
@@ -385,10 +398,11 @@ pub trait KeysInState {
 /// or ML-DSA-87. Keys entering a role:
 ///
 /// - **Validator**: a `Bond` / `BondVested` registration's key (a registration is refused for a
-///   known validator), an `AdmitValidator` candidate;
-/// - **Guardian**: every key of a PQ-set rotation (v1 and V2) not in the current or pending set —
-///   so a rotation that replaces one guardian re-lists the others unrefused;
-/// - **PauseKey**: a pause-key rotation's key, unless it is the current or pending one;
+///   known validator), the row's key on a top-up of a row with no bonded stake, an
+///   `AdmitValidator` candidate;
+/// - **Guardian**: every key of a PQ-set rotation (v1 and V2) not in the current set — so a
+///   rotation that replaces one guardian re-lists the others unrefused;
+/// - **PauseKey**: a pause-key rotation's key, unless it is the current one;
 /// - **CustodySigner**: a `CreateMultisig` signer when the id it creates is a custody account,
 ///   a `MultisigRotate` signer of a custody account who is not one of its current signers.
 ///
@@ -401,9 +415,11 @@ pub fn check_new_keys(policy: &PqPolicy, tx: &Transaction, height: u64, state: &
     }
     use Level3Role::*;
     let new = |role, k: &PublicKey| if state.holds(role, k) { Ok(()) } else { policy.check_new_key(role, k, height) };
-    let registration = |r: &Option<crate::types::actions::Registration>| match r {
+    // A registration's key enters the role; a top-up of an existing row brings that row's key
+    // back into it, which is new unless the row is bonded (a stake-0 row is not active).
+    let bond = |validator: &crate::crypto::Address, r: &Option<crate::types::actions::Registration>| match r {
         Some(r) => new(Validator, &r.public_key),
-        None => Ok(()),
+        None => state.validator_key(validator).map_or(Ok(()), |k| new(Validator, &k)),
     };
     let custody = |account: &[u8; 32], signers: &[PublicKey]| match state.custody_signers(account) {
         Some(current) => signers
@@ -454,7 +470,7 @@ pub fn check_new_keys(policy: &PqPolicy, tx: &Transaction, height: u64, state: &
         | Action::PerpWithdraw { .. }
         | Action::PerpOracle { .. }
         | Action::MultisigPay { .. } => Ok(()),
-        Action::Bond { registration: r, .. } | Action::BondVested { registration: r, .. } => registration(r),
+        Action::Bond { validator, registration: r, .. } | Action::BondVested { validator, registration: r, .. } => bond(validator, r),
         Action::AdmitValidator { candidate, .. } => new(Validator, candidate),
         Action::RotatePqGuardians { new_pq_guardians, .. } | Action::RotatePqGuardiansV2 { new_pq_guardians, .. } => {
             new_pq_guardians.iter().try_for_each(|k| new(Guardian, k))
@@ -478,6 +494,12 @@ pub struct LegacyKey {
     pub holder: String,
     /// The key's scheme (`dilithium2`, `ml-dsa-44`), or `unknown` for bytes of no scheme.
     pub scheme: String,
+    /// The key is in a rotation accepted under the delay and not yet in effect, not active in
+    /// the role. From the level-3 height such a rotation is dropped when it would take effect
+    /// (`BridgeState::drop_due_rotations_below_level3`), so a pending legacy key is one to
+    /// resubmit, not one that will hold the role.
+    #[serde(default)]
+    pub pending: bool,
 }
 
 /// The legacy keys still active in level-3 roles (issue #214): what must rotate before (or since)
@@ -507,11 +529,7 @@ impl LegacyKeyReport {
         let keys = roles
             .into_iter()
             .filter(|(_, _, k)| !k.scheme().is_some_and(PqPolicy::level3_scheme))
-            .map(|(role, holder, k)| LegacyKey {
-                role,
-                holder,
-                scheme: k.scheme().map_or_else(|| "unknown".to_string(), |s| s.to_string()),
-            })
+            .map(|(role, holder, k)| LegacyKey::of(role, holder, &k, false))
             .collect();
         LegacyKeyReport {
             height,
@@ -522,13 +540,41 @@ impl LegacyKeyReport {
             keys,
         }
     }
+
+    /// The report with `pending` — keys in rotations accepted and not yet in effect — added
+    /// after the active ones, each below level 3 marked `pending`.
+    pub fn with_pending(mut self, pending: impl IntoIterator<Item = (Level3Role, String, PublicKey)>) -> LegacyKeyReport {
+        self.keys.extend(
+            pending
+                .into_iter()
+                .filter(|(_, _, k)| !k.scheme().is_some_and(PqPolicy::level3_scheme))
+                .map(|(role, holder, k)| LegacyKey::of(role, holder, &k, true)),
+        );
+        self
+    }
+}
+
+impl LegacyKey {
+    fn of(role: Level3Role, holder: String, k: &PublicKey, pending: bool) -> LegacyKey {
+        LegacyKey { role, holder, scheme: k.scheme().map_or_else(|| "unknown".to_string(), |s| s.to_string()), pending }
+    }
+
+    /// `" (pending)"` for a pending key, empty otherwise — the marker the log and the CLI print.
+    pub fn pending_marker(&self) -> &'static str {
+        if self.pending {
+            " (pending)"
+        } else {
+            ""
+        }
+    }
 }
 
 impl PqPolicyError {
     /// Whether the policy allows the refused scheme for its role at no height: a permanent
     /// verdict on the bytes (see the type's doc).
     ///
-    /// A level-3 refusal is never permanent: whether a key is *new* is read off the state.
+    /// A level-3 refusal is never permanent: whether a key is *new* is read off the state (a
+    /// pending rotation that finalises makes it an active key, which is then re-listed freely).
     pub fn never(&self) -> bool {
         match self {
             PqPolicyError::NotAllowed { never, .. } => *never,

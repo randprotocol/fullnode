@@ -1875,16 +1875,20 @@ Params: `[]`. Operator listener only (not in the public allow-list). Result, at 
 ```json
 { "height": 912345, "agility_height": null, "level3_height": null, "level3_active": false,
   "custody_accounts": ["51d02a90…439a"],
-  "keys": [ { "role": "Validator", "holder": "2nRdFC…", "scheme": "dilithium2" },
-            { "role": "Guardian", "holder": "guardian 0", "scheme": "dilithium2" },
-            { "role": "PauseKey", "holder": "pause key", "scheme": "dilithium2" },
-            { "role": "CustodySigner", "holder": "51d02a90…439a signer 0", "scheme": "dilithium2" } ] }
+  "keys": [ { "role": "Validator", "holder": "2nRdFC…", "scheme": "dilithium2", "pending": false },
+            { "role": "Guardian", "holder": "guardian 0", "scheme": "dilithium2", "pending": false },
+            { "role": "PauseKey", "holder": "pause key", "scheme": "dilithium2", "pending": false },
+            { "role": "CustodySigner", "holder": "51d02a90…439a signer 0", "scheme": "dilithium2", "pending": false },
+            { "role": "Guardian", "holder": "pending guardian 0", "scheme": "dilithium2", "pending": true } ] }
 ```
 `keys` lists every key still holding a level-3 role with a scheme below ML-DSA-65 (`dilithium2`,
 `ml-dsa-44`, or `unknown` for bytes of no scheme): registered validators with stake bonded or
 unbonding, the current PQ guardians and pause key, and the current signers of each custody account
-that exists. Nothing refuses them; from `level3_height` only *new* keys in these roles must be
-ML-DSA-65 or ML-DSA-87. The heights are `null` while unscheduled (every chain today).
+that exists — then, with `"pending": true`, the keys of PQ-set and pause-key rotations accepted
+and not yet in effect. Nothing refuses the active ones; from `level3_height` only *new* keys in
+these roles must be ML-DSA-65 or ML-DSA-87, and a pending rotation that comes due at or after it
+with a key below level 3 is dropped, not seated. The heights are `null` while unscheduled (every
+chain today).
 
 ### `rand_getMempoolInfo`
 Params: `[]`. Result:

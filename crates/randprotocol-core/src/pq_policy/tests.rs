@@ -183,16 +183,21 @@ fn a_refusal_says_whether_the_scheme_is_ever_allowed() {
 
 const LEVEL3: u64 = 200;
 
-/// A state that holds the keys it is given, per role, and one custody account.
+/// A state that holds the keys it is given, per role (active), the register rows it is given
+/// (any stake), and one custody account.
 #[derive(Default)]
 struct Held {
     keys: Vec<(Level3Role, PublicKey)>,
     custody: Option<([u8; 32], Vec<PublicKey>)>,
+    rows: Vec<PublicKey>,
 }
 
 impl KeysInState for Held {
     fn holds(&self, role: Level3Role, key: &PublicKey) -> bool {
         self.keys.iter().any(|(r, k)| *r == role && k == key)
+    }
+    fn validator_key(&self, validator: &crate::crypto::Address) -> Option<PublicKey> {
+        self.rows.iter().find(|k| k.address() == *validator).cloned()
     }
     fn custody_signers(&self, account: &[u8; 32]) -> Option<Vec<PublicKey>> {
         self.custody.as_ref().filter(|(id, _)| id == account).map(|(_, s)| s.clone())
@@ -268,7 +273,7 @@ fn from_the_level3_height_a_new_key_must_be_ml_dsa_65_or_87() {
                 Action::CreateMultisig { salt, signers, threshold } => crate::ledger::multisig::account_id(t.chain_id, salt, *threshold, signers),
                 _ => custody_id,
             };
-            let state = Held { keys: vec![], custody: Some((id, vec![])) };
+            let state = Held { keys: vec![], custody: Some((id, vec![])), rows: vec![] };
             assert_eq!(check_new_keys(&p, &t, LEVEL3 - 1, &state), Ok(()), "{s} below the height: {:?}", t.action);
             let at = check_new_keys(&p, &t, LEVEL3, &state);
             if PqPolicy::level3_scheme(s) {
@@ -293,6 +298,7 @@ fn keys_already_in_state_keep_their_roles() {
     let state = Held {
         keys: old.iter().map(|k| (Level3Role::Guardian, k.clone())).chain([(Level3Role::PauseKey, old[0].clone())]).collect(),
         custody: Some((account, old.clone())),
+        rows: vec![],
     };
     let guardians = |extra: PublicKey| {
         let mut set = old[..5].to_vec();
@@ -354,6 +360,60 @@ fn the_custody_table_is_keyed_by_genesis_hash() {
         assert_eq!(custody_accounts(genesis).len(), ids.len());
     }
     assert!(custody_accounts(&"00".repeat(32)).is_empty());
+}
+
+/// Review of #214: a top-up `Bond` (no registration) of a register row brings the row's key back
+/// into the validator role. With the row bonded the key is active and passes; with the row at
+/// stake 0 (fully unbonded) it is a key entering the role, so a legacy one is refused from the
+/// level-3 height — a re-bond after the height with a legacy key is a new key. A row the state
+/// does not have is the staking rules' to refuse (`RegistrationRequired`), not this one's.
+#[test]
+fn a_top_up_of_an_unbonded_legacy_row_is_a_new_key() {
+    let p = level3_policy();
+    let legacy = pk(SigScheme::Dilithium2, 0x51);
+    let top_up = tx(Action::Bond { validator: legacy.address(), amount: 1, registration: None });
+    let vested = tx(Action::BondVested {
+        entry: [0; 32],
+        validator: legacy.address(),
+        amount: 1,
+        registration: None,
+        nonce: 0,
+        signature: Signature::empty(),
+    });
+    let bonded = Held { keys: vec![(Level3Role::Validator, legacy.clone())], rows: vec![legacy.clone()], ..Held::default() };
+    let unbonded = Held { rows: vec![legacy.clone()], ..Held::default() };
+    for t in [&top_up, &vested] {
+        assert_eq!(check_new_keys(&p, t, LEVEL3, &bonded), Ok(()), "bonded: active");
+        assert_eq!(
+            check_new_keys(&p, t, LEVEL3, &unbonded),
+            Err(PqPolicyError::BelowLevel3 { role: Level3Role::Validator, scheme: SigScheme::Dilithium2, height: LEVEL3 })
+        );
+        assert_eq!(check_new_keys(&p, t, LEVEL3 - 1, &unbonded), Ok(()), "below the height");
+        assert_eq!(check_new_keys(&p, t, LEVEL3, &Held::default()), Ok(()), "no row: not this rule's");
+    }
+    let ml = pk(SigScheme::MlDsa65, 0x52);
+    let unbonded_ml = Held { rows: vec![ml.clone()], ..Held::default() };
+    assert_eq!(check_new_keys(&p, &tx(Action::Bond { validator: ml.address(), amount: 1, registration: None }), LEVEL3, &unbonded_ml), Ok(()));
+}
+
+/// The report lists the keys of pending rotations after the active ones, marked `pending`, and
+/// only those below level 3.
+#[test]
+fn the_legacy_report_marks_pending_keys() {
+    let r = LegacyKeyReport::new(&level3_policy(), LEVEL3, &[], vec![(Level3Role::PauseKey, "pause key".to_string(), pk(SigScheme::Dilithium2, 1))])
+        .with_pending(vec![
+            (Level3Role::Guardian, "pending guardian 0".to_string(), pk(SigScheme::Dilithium2, 2)),
+            (Level3Role::Guardian, "pending guardian 1".to_string(), pk(SigScheme::MlDsa65, 3)),
+            (Level3Role::PauseKey, "pending pause key".to_string(), pk(SigScheme::MlDsa44, 4)),
+        ]);
+    let listed: Vec<(&str, bool, &str)> = r.keys.iter().map(|k| (k.holder.as_str(), k.pending, k.pending_marker())).collect();
+    assert_eq!(
+        listed,
+        vec![("pause key", false, ""), ("pending guardian 0", true, " (pending)"), ("pending pause key", true, " (pending)")]
+    );
+    // A report from a build before the field reads as all-active.
+    let old: LegacyKey = serde_json::from_str(r#"{"role":"Guardian","holder":"guardian 0","scheme":"dilithium2"}"#).unwrap();
+    assert!(!old.pending);
 }
 
 /// The compile-time order check over the activation tables: a set later row needs a set earlier
