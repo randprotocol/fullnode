@@ -20,7 +20,8 @@
 //! `SHA3-256(ss_mlkem ‖ ss_x25519 ‖ ct_x25519 ‖ pk_x25519 ‖ "rand-xwing-1")` (X-Wing's shape).
 //!
 //! Nothing here is consensus: no guest reads a `kem_ek` or a `kem_ct` (a note commits to `pk`,
-//! never to the KEM key), and which schemes the ledger admits is `pq_policy::PQ_KEM_HEIGHT`'s.
+//! never to the KEM key), and which schemes the ledger admits is `pq_policy::PQ_KEM_ACTIVATIONS`'s
+//! (by genesis hash).
 
 use crate::notes::{words_to_bytes, Note, ViewingKey, Word8};
 use crate::viewing::{self, ScanKey, TxKey};

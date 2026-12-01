@@ -586,11 +586,12 @@ fn check_claim(
     envelope: &Envelope,
     signature: &Signature,
     chain_id: u64,
+    kem: crate::pq_policy::KemGate,
 ) -> Result<(), TxError> {
     let e = entry(ledger, id)?;
     check_nonce(e, nonce)?;
     net(amount)?;
-    check_to(to, ledger.kem_gate())?;
+    check_to(to, kem)?;
     let available = claimable(e, ledger.timestamp_ms(), ledger.epoch());
     if amount > available {
         return Err(VestingError::NotYetVested { available, want: amount }.into());
@@ -651,13 +652,14 @@ fn check_revoke(
     envelope: &Envelope,
     signatures: &[RevokerSignature],
     chain_id: u64,
+    kem: crate::pq_policy::KemGate,
 ) -> Result<(), TxError> {
     let e = entry(ledger, id)?;
     if !e.is_revocable() {
         return Err(VestingError::NotRevocable.into());
     }
     net(amount)?;
-    check_to(to, ledger.kem_gate())?;
+    check_to(to, kem)?;
     if e.treasury.as_ref() != Some(to) {
         return Err(VestingError::NotTheTreasury.into());
     }
@@ -759,15 +761,16 @@ pub(super) fn validate(
     tx: &Transaction,
     action: &Action,
     executor: &dyn ConfidentialExecutor,
+    kem: crate::pq_policy::KemGate,
 ) -> Result<(), TxError> {
     ledger.vesting().ok_or(NOT_VESTING)?;
     let chain_id = tx.chain_id;
     match action {
         Action::ClaimVested { entry, amount, nonce, to, time, r, envelope, signature } => {
-            check_claim(ledger, entry, *amount, *nonce, to, *time, r, envelope, signature, chain_id)?;
+            check_claim(ledger, entry, *amount, *nonce, to, *time, r, envelope, signature, chain_id, kem)?;
         }
         Action::RevokeVesting { entry, unvested, nonce, to, time, r, envelope, signatures } => {
-            check_revoke(ledger, entry, *unvested, *nonce, to, *time, r, envelope, signatures, chain_id)?;
+            check_revoke(ledger, entry, *unvested, *nonce, to, *time, r, envelope, signatures, chain_id, kem)?;
         }
         Action::BondVested { entry, validator, amount, registration, nonce, signature } => {
             return check_bond(ledger, entry, validator, *amount, registration.as_ref(), *nonce, signature, chain_id);
@@ -798,7 +801,8 @@ pub(super) fn apply(
     proposer: &Address,
     executor: &dyn ConfidentialExecutor,
 ) -> Result<(), TxError> {
-    validate(ledger, tx, action, executor)?;
+    // At apply, the KEM activation is the block's own height (`Ledger::kem_gate`).
+    validate(ledger, tx, action, executor, ledger.kem_gate())?;
     let now = ledger.timestamp_ms();
     let epoch = ledger.epoch();
     match action {

@@ -269,8 +269,10 @@ pub enum TxError {
     #[error("{0}")]
     SchemeNotAllowed(#[from] crate::pq_policy::PqPolicyError),
     /// KEM agility (issue #217): an address or envelope of a KEM scheme the chain admits only
-    /// from the KEM activation height ([`crate::pq_policy::PQ_KEM_HEIGHT`]), refused below it —
-    /// where its bytes would pass once the height is reached. Never a cached (permanent) verdict.
+    /// from its KEM activation height (the chain's [`crate::pq_policy::PQ_KEM_ACTIVATIONS`] row),
+    /// refused below a scheduled one — where its bytes would pass once the height is reached.
+    /// Never a cached (permanent) verdict; with no height scheduled the value keeps `main`'s
+    /// error instead ([`crate::pq_policy::KemGate::Never`]).
     #[error("a {0} address or envelope is not admitted before the KEM activation height")]
     KemNotAllowed(crate::kem::KemScheme),
     #[error("invalid proof: {0}")]
@@ -2463,14 +2465,17 @@ impl Ledger {
     /// The note-envelope rule: exactly `envelope_bytes` when the genesis sets it, else at most
     /// `MAX_ENVELOPE_BYTES` (today's rule, byte for byte).
     ///
-    /// Issue #217: from the KEM activation ([`crate::pq_policy::PQ_KEM_HEIGHT`]) an envelope
+    /// Issue #217: from the KEM activation ([`crate::pq_policy::PQ_KEM_ACTIVATIONS`]) an envelope
     /// whose `kem_ct` is an ML-KEM-1024 or hybrid ciphertext ([`crate::kem::KemScheme::of_ct`])
     /// is allowed exactly that scheme's longer ciphertext on top of either bound
     /// ([`crate::kem::KemScheme::envelope_overhead`]); the wrapped keys and the body are the
     /// same. Before it, and for every other `kem_ct`, nothing about the rule moves.
-    fn check_note_envelope(&self, e: &Envelope) -> Result<(), TxError> {
+    ///
+    /// `kem` is where the block the envelope would land in stands against the KEM activation
+    /// (`validate_inner`'s `pq_height`: the block's own at apply, the next block's at admission).
+    fn check_note_envelope(&self, e: &Envelope, kem: crate::pq_policy::KemGate) -> Result<(), TxError> {
         let tagged = crate::kem::KemScheme::of_ct(&e.kem_ct).filter(|s| s.is_tagged());
-        let allowed = tagged.filter(|s| self.pq_policy.kem_allowed(*s, self.height));
+        let allowed = tagged.filter(|_| kem.is_active());
         let sized = |extra: usize| match self.envelope_bytes {
             Some(want) if e.len() != want + extra => {
                 Err(TxError::EnvelopeSize { expected: want + extra, got: e.len() })
@@ -2487,7 +2492,7 @@ impl Ledger {
             // permanent size verdict `main` gave it, byte for byte.
             (Err(_), Some(s))
                 if allowed.is_none()
-                    && self.kem_gate() == crate::pq_policy::KemGate::Scheduled
+                    && kem == crate::pq_policy::KemGate::Scheduled
                     && sized(s.envelope_overhead()).is_ok() =>
             {
                 Err(TxError::KemNotAllowed(s))
@@ -2496,18 +2501,25 @@ impl Ledger {
         }
     }
 
-    /// Whether this ledger's next block admits the ML-KEM-1024 schemes' addresses and envelopes
-    /// ([`crate::pq_policy::PqPolicy::kem_active`], issue #217) — `false` on every chain while
-    /// [`crate::pq_policy::PQ_KEM_HEIGHT`] is unset.
+    /// Whether the block at this ledger's height admits the ML-KEM-1024 schemes' addresses and
+    /// envelopes ([`crate::pq_policy::PqPolicy::kem_active`], issue #217) — `false` on every
+    /// chain whose [`crate::pq_policy::PQ_KEM_ACTIVATIONS`] row is unset or absent.
     pub fn kem_active(&self) -> bool {
         self.pq_policy.kem_active(self.height)
     }
 
-    /// Where this ledger's next block stands against the KEM activation
-    /// ([`crate::pq_policy::KemGate`]): `Never` on every chain while
-    /// [`crate::pq_policy::PQ_KEM_HEIGHT`] is unset.
+    /// Where the block at this ledger's height stands against the KEM activation
+    /// ([`crate::pq_policy::KemGate`]) — what block apply judges a KEM length rule by. `Never`
+    /// on every chain whose [`crate::pq_policy::PQ_KEM_ACTIVATIONS`] row is unset or absent.
     pub fn kem_gate(&self) -> crate::pq_policy::KemGate {
         self.pq_policy.kem_gate(self.height)
+    }
+
+    /// [`Self::kem_gate`] for the **next** block, on the tip's ledger: what admission judges a
+    /// KEM length rule by ([`Self::validate_for_admission`], issue #213's tip + 1) — the pool's
+    /// re-checks and the faucet's pre-check included.
+    pub fn kem_gate_for_admission(&self) -> crate::pq_policy::KemGate {
+        self.pq_policy.kem_gate(self.height.saturating_add(1))
     }
 
     /// The aggregator register (spec §2.1): every row that has ever registered, keyed by
@@ -2975,7 +2987,9 @@ impl Ledger {
 
     /// [`Self::validate`] on the tip's ledger for a transaction that would be included in the
     /// **next** block: the scheme policy (issue #213, [`crate::pq_policy::check_transaction`]
-    /// and the `SlashEquivocation` cap it sizes) is judged at `height + 1`, the height the
+    /// and the `SlashEquivocation` cap it sizes) and the KEM activation (issue #217,
+    /// [`Self::kem_gate_for_admission`]: note envelopes and recipient keys) are judged at
+    /// `height + 1`, the height the
     /// transaction can land at — the height `HotStuff` judges votes and new-views at and the
     /// node judges peer bindings at, and the height the next proposal's trial apply uses. So a
     /// transaction offered in the block before an activation that is valid in the activation
@@ -2994,8 +3008,8 @@ impl Ledger {
     /// apply: its executor is `randprotocol-node`'s `CachingExecutor`, which answers the same
     /// arguments from admission's verdict.
     ///
-    /// `pq_height` is the height the scheme policy is judged at: the block's own at apply, the
-    /// next block's at admission ([`Self::validate_for_admission`]).
+    /// `pq_height` is the height the scheme policy and the KEM activation are judged at: the
+    /// block's own at apply, the next block's at admission ([`Self::validate_for_admission`]).
     fn validate_inner(&self, tx: &Transaction, executor: &dyn ConfidentialExecutor, pq_height: u64) -> Result<Verified, TxError> {
         // RPL-3: the `perps` gate comes before any other check of a state proof — every size cap
         // included — so a chain without the section refuses each one as `Disabled`, whatever it
@@ -3022,6 +3036,9 @@ impl Ledger {
         // or custody-signer role must be ML-DSA-65 or -87; a key already in state is not new.
         // Lookups only, and nothing at all is read below the height (unscheduled on every chain).
         crate::pq_policy::check_new_keys(&self.pq_policy, tx, pq_height, self)?;
+        // Issue #217: the KEM activation is judged at the same height — every rule below that
+        // reads a KEM key or ciphertext's length takes this gate, not the ledger's own height.
+        let kem = self.pq_policy.kem_gate(pq_height);
         // HB-3: room in the commitment tree for every leaf this transaction may append — a
         // bundle's four, plus the one note the ledger derives for a withdraw, an attestation, a
         // mint, a claim or an aggregate payout ([`MAX_LEAVES_PER_TX`]) — before anything is
@@ -3032,7 +3049,7 @@ impl Ledger {
         }
         if let Some(b) = &tx.bundle {
             for e in &b.envelopes {
-                self.check_note_envelope(e)?;
+                self.check_note_envelope(e, kem)?;
             }
             // The split-authorisation auth proof is a proof like any other.
             if b.proof.len() > self.max_proof_bytes || b.auth_proof.len() > self.max_proof_bytes {
@@ -3064,8 +3081,8 @@ impl Ledger {
             | Action::TokenMint { envelope, .. }
             // Genesis vesting: a claim's and a revoke's note envelopes, like a withdraw's.
             | Action::ClaimVested { envelope, .. }
-            | Action::RevokeVesting { envelope, .. } => self.check_note_envelope(envelope)?,
-            Action::RegisterToken { initial: Some(m), .. } => self.check_note_envelope(&m.envelope)?,
+            | Action::RevokeVesting { envelope, .. } => self.check_note_envelope(envelope, kem)?,
+            Action::RegisterToken { initial: Some(m), .. } => self.check_note_envelope(&m.envelope, kem)?,
             // RPL-2: every note a transition pays out carries a note envelope. The count is
             // capped first, so a transaction cannot buy unbounded envelope checks.
             Action::Invoke { transition, .. } | Action::InvokeAt { transition, .. } => {
@@ -3074,7 +3091,7 @@ impl Ledger {
                     return Err(program_state::ProgramStateError::TooManyPayouts(payouts).into());
                 }
                 for p in transition.payouts() {
-                    self.check_note_envelope(&p.envelope)?;
+                    self.check_note_envelope(&p.envelope, kem)?;
                 }
             }
             // Multisig: the payout count is capped first (bounded envelope checks), then every
@@ -3087,7 +3104,7 @@ impl Ledger {
                     return Err(multisig::MultisigError::TooManyPayouts(pays.len()).into());
                 }
                 for p in pays {
-                    self.check_note_envelope(&p.envelope)?;
+                    self.check_note_envelope(&p.envelope, kem)?;
                 }
             }
             _ => {}
@@ -3303,7 +3320,7 @@ impl Ledger {
                     return Err(TxError::ConfidentialDisabled);
                 }
                 call_envelope::validate(input_envelope, self.max_call_envelope_bytes)?;
-                program_state::validate(self, tx, a, executor)?;
+                program_state::validate(self, tx, a, executor, kem)?;
                 let min = gas::BUNDLE_BASE.saturating_add(program_state::cell_fee_of(self, a)).saturating_add(self.prove_base());
                 if tx.fee() < min {
                     return Err(TxError::FeeTooLow { min, fee: tx.fee() });
@@ -3315,7 +3332,7 @@ impl Ledger {
             a @ (Action::CreateMultisig { .. }
             | Action::MultisigDeposit { .. }
             | Action::MultisigPay { .. }
-            | Action::MultisigRotate { .. }) => multisig::validate(self, tx, a, executor)?,
+            | Action::MultisigRotate { .. }) => multisig::validate(self, tx, a, executor, kem)?,
             // The RAND price vote: gated on `fees.usd_subsidy`, which the module checks first.
             Action::SetRandPrice { price_micros_per_rand, nonce, votes } => {
                 rand_price::check_set_price(self, *price_micros_per_rand, *nonce, votes)?
@@ -3341,7 +3358,7 @@ impl Ledger {
             | Action::RevokeVesting { .. }
             | Action::BondVested { .. }
             | Action::UnbondVested { .. }) => {
-                vesting::validate(self, tx, a, executor)?;
+                vesting::validate(self, tx, a, executor, kem)?;
             }
             a @ (Action::BridgeAttest { .. } | Action::BridgeBurn { .. }) => {
                 verified.attestation = bridge_notes::validate(self, tx, a, executor)?;
@@ -3358,7 +3375,7 @@ impl Ledger {
             | Action::TokenMint { .. }
             | Action::SetAuthority { .. }
             | Action::TokenBurn { .. }) => {
-                tokens::validate(self, tx, a, executor)?;
+                tokens::validate(self, tx, a, executor, kem)?;
             }
             // Bridge hardening B1/B4: the pause and its lifting, and listing after genesis — gated
             // on the `bridge` section. Bridge rules v2: the two rotations, gated on `rules_v2`.
@@ -3391,7 +3408,7 @@ impl Ledger {
             | Action::PerpWithdraw { .. }
             | Action::PerpOracle { .. }
             | Action::PerpStateProof { .. }) => {
-                perp_segment = perps::validate(self, tx, a, executor)?;
+                perp_segment = perps::validate(self, tx, a, executor, kem)?;
             }
         }
         // 7b. under genesis `hardening_v6`, the canonical-proof rules (INT-5, VERIFIER-1/-2): a
@@ -5711,10 +5728,16 @@ pub(crate) mod tests {
                         }
                     } else if scheduled {
                         assert_eq!(r, Err(TxError::KemNotAllowed(s)), "{s} {exact:?} before the height");
+                        // Admission judges the next block (tip + 1, as the scheme policy is
+                        // judged): the activation at 11 is that block, so the pool admits it.
+                        let ok = l.validate_for_admission(&tx(&l, n, &full), &StubExecutor);
+                        assert_eq!(ok, Ok(()), "{s} {exact:?} admitted for the activation block");
                     } else {
                         // No KEM height on this build (chain 22): `main`'s size verdict, byte for
                         // byte — a permanent one, since nothing can ever admit these bytes.
                         assert_eq!(r, refused(full.len()), "{s} {exact:?} with no height");
+                        let at_admission = l.validate_for_admission(&tx(&l, n, &full), &StubExecutor);
+                        assert_eq!(at_admission, refused(full.len()), "{s} {exact:?} with no height, at admission");
                     }
                     if !active {
                         // Not saved by the height either way: the size error, as before.

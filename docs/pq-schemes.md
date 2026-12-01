@@ -494,11 +494,12 @@ form before a tagged guardian set is rotated in.
 
 Issue #217 (tracker #218). Every shielded address and note envelope on chain 22 uses ML-KEM-768.
 This section describes ML-KEM-1024 and an X25519 + ML-KEM-1024 hybrid for new addresses and
-envelopes. As with the signature schemes, nothing is active: `pq_policy::PQ_KEM_HEIGHT` is unset,
-so chain 22 runs exactly as before.
+envelopes. As with the signature schemes, nothing is active: the KEM activation is keyed by
+genesis hash (`pq_policy::PQ_KEM_ACTIVATIONS`), chain 22's row `CHAIN_22_PQ_KEM_HEIGHT` is
+`None`, and every chain without a row is unscheduled, so chain 22 runs exactly as before.
 
 Code: `crates/randprotocol-core/src/kem.rs` (`KemScheme`, encodings, address prefixes),
-`crates/randprotocol-core/src/pq_policy.rs` (`PQ_KEM_HEIGHT`, `PqPolicy::kem_allowed`),
+`crates/randprotocol-core/src/pq_policy.rs` (`PQ_KEM_ACTIVATIONS`, `PqPolicy::kem_allowed`),
 `crates/randprotocol-zkvm/src/pq_kem.rs` (keys, encapsulation, sealing and opening; node-local,
 not vendored) and `crates/randprotocol-node/src/viewing.rs` (scanning).
 
@@ -609,12 +610,14 @@ So nothing has to change in the circuits or in a guest. The validity rules that 
 are these:
 
 1. **The note-envelope size** (`Ledger::check_note_envelope`): exactly `envelope_bytes` (1 860 on
-   chain 22), or at most 2 048 on a chain without that genesis field. From `PQ_KEM_HEIGHT`, an
+   chain 22), or at most 2 048 on a chain without that genesis field. From the chain's KEM
+   height (its `PQ_KEM_ACTIVATIONS` row), an
    envelope whose `kem_ct` is a tagged ciphertext gets exactly its scheme's growth (+481 / +513)
    on top of either bound. While a height is scheduled and not reached, a tagged envelope that
    only the growth would make valid is refused as `TxError::KemNotAllowed`. The node does not
    cache that refusal, because the height later makes the same bytes valid. With no height on the
-   build (`KemGate::Never`: `PQ_KEM_HEIGHT = None`, chain 22) the same envelope keeps `main`'s
+   build (`KemGate::Never`: the row unset — `CHAIN_22_PQ_KEM_HEIGHT = None` — or no row) the
+   same envelope keeps `main`'s
    size error (`EnvelopeSize` / `EnvelopeTooLarge`), a permanent verdict that is cached and
    penalises the relaying peer, exactly as before. Any other size error is unchanged.
    *Pre-existing, not new:* on a chain **without** `envelope_bytes`, a tagged envelope with the
@@ -640,9 +643,24 @@ are these:
    refused (by the wallet, and by `address::to_research` as an error).
 
 Which of the three a block is in is `PqPolicy::kem_gate(height)` → `KemGate::{Active, Scheduled,
-Never}` (`Ledger::kem_gate`). `PQ_KEM_HEIGHT` is held in `PqPolicy` next to the signature height. `Genesis::build` sets it,
-`reload_ledger` restores it, and it sits outside the root, the equality and the genesis hash. A
-test or devnet sets it with `PqPolicy::with_kem_activation(Some(h))`.
+Never}`, derived from the chain's row in `pq_policy::PQ_KEM_ACTIVATIONS: [(chain id, genesis
+hash, Option<u64>)]`. That table has the shape of `PQ_AGILITY_ACTIVATIONS`: chain 22's row reads
+`CHAIN_22_PQ_KEM_HEIGHT: Option<u64> = None`, the only place its height is set, and a chain
+without a row is unscheduled (`Never`). A compile-time check requires every KEM row to name a chain
+that has an agility row, with a set KEM height at or after that chain's set signature height, so
+the KEM schemes never arrive before ML-DSA. The KEM height is held in `PqPolicy` next to the
+signature height: `PqPolicy::for_genesis` reads both rows in `Genesis::build`, `reload_ledger`
+restores them, and they sit outside the root, the equality and the genesis hash. A test or devnet
+sets it with `PqPolicy::with_kem_activation(Some(h))`.
+
+Heights are judged as the signature policy judges them. Block apply and `Ledger::validate` use the
+block's own height (`Ledger::kem_gate`). Admission on the tip's ledger uses the next block's
+height (`Ledger::kem_gate_for_admission`, tip + 1): `Ledger::validate_for_admission` (mempool
+insert, verify worker), the pool's re-checks (`perps::still_applies`,
+`perps::state_proof_segment_on`), an aggregate's pre-screen and admission
+(`Ledger::preflight_aggregate`, `Ledger::validate_aggregate_for_admission`) and the faucet's
+pre-check in `rand_mint`. So a transaction offered in the block before the KEM height that is
+valid in the activation block is admitted, not ignored for one block.
 
 ### Node-side scanning
 

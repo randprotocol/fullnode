@@ -700,6 +700,7 @@ pub(super) fn validate(
     tx: &Transaction,
     action: &Action,
     executor: &dyn ConfidentialExecutor,
+    kem: crate::pq_policy::KemGate,
 ) -> Result<(), TxError> {
     let Some(crate::types::InvokeParts { program, transition, ref_height, .. }) = action.invoke() else {
         return Err(NOT_PROGRAM_STATE);
@@ -714,7 +715,7 @@ pub(super) fn validate(
     if let Some(h) = ref_height {
         ledger.block_facts_at(h)?;
     }
-    check_shape(tx, transition, ledger.kem_gate())?;
+    check_shape(tx, transition, kem)?;
     // The program, and the segment rule against its public input's length.
     let record = ledger.program(program).ok_or(TxError::UnknownProgram(*program))?;
     let public = record.public_len as usize;

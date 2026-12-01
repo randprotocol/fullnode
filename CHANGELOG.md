@@ -81,8 +81,12 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
   ML-KEM-1024 is `0x02 ‖ raw` and the hybrid is `0x03 ‖ raw`. The hybrid secret is
   `SHA3-256(ss_mlkem ‖ ss_x25519 ‖ ct_x25519 ‖ pk_x25519 ‖ "rand-xwing-1")`. No circuit or guest
   reads the KEM bytes. The ledger rules that see them (the note-envelope size; mint, payout and
-  vesting recipient keys) admit the new schemes only behind **`PQ_KEM_HEIGHT`, unset**, and
-  before it refuse them as `KemNotAllowed`, which is not cached. Validator and aggregator payout
+  vesting recipient keys) admit the new schemes only from the chain's KEM height, keyed by
+  genesis hash (**`pq_policy::PQ_KEM_ACTIVATIONS`**; chain 22's row `CHAIN_22_PQ_KEM_HEIGHT`
+  unset, every other chain unscheduled; each row at or after its chain's agility row, checked at
+  compile time), and before a scheduled height refuse them as `KemNotAllowed`, which is not
+  cached. Admission judges the KEM height at the next block's height, as it judges the signature
+  policy (`Ledger::kem_gate_for_admission`). Validator and aggregator payout
   addresses and the bridge fee recipient stay ML-KEM-768. Node scanning (`rand_getViewingNotes`)
   opens all three schemes at every height. The per-call leaf cap is now a cost budget (a
   1024 leaf costs 1.6× a 768 leaf, a hybrid leaf 2.6×). Measured decapsulation: 20.6 / 31.3 /
@@ -92,7 +96,8 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
   ML-KEM-768 (byte-identical), **`rand2`** is ML-KEM-1024 and **`rand3`** the hybrid;
   `ShieldedAddress::parse_any` refuses a prefix that disagrees with the key, and `parse` is
   `rand1`-only exactly as before (vectors: `kem_addresses` in `address-sharing.json`). With no KEM
-  height on the build (`PQ_KEM_HEIGHT = None`, chain 22), a tagged envelope or recipient key is
+  height for the chain on the build (`CHAIN_22_PQ_KEM_HEIGHT = None`, or no row), a tagged
+  envelope or recipient key is
   refused with `main`'s permanent error again (`EnvelopeSize` / `EnvelopeTooLarge` /
   `BadRecipientKey` / `BadRecipient`: Reject, peer penalised, cached), not the uncached
   `KemNotAllowed`, which is now only for a scheduled height not yet reached

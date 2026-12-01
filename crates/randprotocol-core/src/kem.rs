@@ -17,7 +17,8 @@
 //!
 //! Nothing here is a validity rule by itself. Which schemes the ledger admits, and from which
 //! height, is [`crate::pq_policy::PqPolicy::kem_allowed`] behind
-//! [`crate::pq_policy::PQ_KEM_HEIGHT`] (unset: ML-KEM-768 only, chain 22 byte for byte).
+//! the chain's row in [`crate::pq_policy::PQ_KEM_ACTIVATIONS`], keyed by genesis hash (chain 22's
+//! `CHAIN_22_PQ_KEM_HEIGHT` unset: ML-KEM-768 only, chain 22 byte for byte).
 
 use serde::{Deserialize, Serialize};
 

@@ -1573,6 +1573,7 @@ pub(super) fn validate(
     tx: &Transaction,
     action: &Action,
     executor: &dyn ConfidentialExecutor,
+    kem: crate::pq_policy::KemGate,
 ) -> Result<(), TxError> {
     // Fail closed before anything else, so that this half and [`apply`] answer a mis-routed
     // action alike whether or not the chain has a registry. A discriminant compare, and not a
@@ -1643,7 +1644,7 @@ pub(super) fn validate(
                 // A recipient nobody can seal a note to is not an address — the payout rule of
                 // `staking::check_bond` and `aggregation::check_register`, here for the note this
                 // registration is about to append.
-                check_recipient_under(&m.recipient, ledger.kem_gate())?;
+                check_recipient_under(&m.recipient, kem)?;
             }
             // The state lookups. The id binds every declared field and the *whole* initial mint,
             // so the identical declaration twice is the same asset — and the second is refused
@@ -1696,7 +1697,7 @@ pub(super) fn validate(
                 return Err(TokenError::ZeroAmount.into());
             }
             // Byte-level too, and before the registry: the recipient is the note's owner.
-            check_recipient_under(recipient, ledger.kem_gate())?;
+            check_recipient_under(recipient, kem)?;
             // Registered, `Key`-authorised, at the nonce its row expects — the triple
             // `SetAuthority` shares (see [`key_authority`]).
             let (info, pk) = key_authority(registry, *asset, *nonce)?;
@@ -4356,7 +4357,7 @@ mod action_tests {
                 l.set_tokens(None);
             }
             for a in &strays {
-                assert_eq!(validate(&l, &tx, a, &StubExecutor), Err(TxError::UnsupportedAction("tokens")), "{a:?}");
+                assert_eq!(validate(&l, &tx, a, &StubExecutor, l.kem_gate()), Err(TxError::UnsupportedAction("tokens")), "{a:?}");
                 assert_eq!(apply(&mut l, &tx, a, &StubExecutor), Err(TxError::UnsupportedAction("tokens")), "{a:?}");
             }
         }

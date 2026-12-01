@@ -5798,7 +5798,8 @@ mod tests {
         assert!(Mempool::new(10).insert(tx, &l, &StubExecutor).is_ok());
     }
 
-    /// Issue #217, review: with no KEM height on this build (`PQ_KEM_HEIGHT = None`, chain 22) the
+    /// Issue #217, review: with no KEM height for the chain on this build (its
+    /// `PQ_KEM_ACTIVATIONS` row unset — `CHAIN_22_PQ_KEM_HEIGHT = None` — or no row) the
     /// same envelope can never be admitted, so it is refused exactly as `main` refuses it — the
     /// size error, a permanent verdict: `Reject` (the peer penalised) and cached.
     #[test]

@@ -1506,7 +1506,12 @@ const NOT_PERP: TxError = TxError::UnsupportedAction("not a perp action");
 /// Every rule of a perp action but its signature, in `validate`'s order, against this ledger's
 /// state: map lookups and compares, no hash but a withdrawal's transaction id. Returns the key
 /// the signature must verify under (`None` for a deposit, which the bundle authorises).
-fn check<'a>(ledger: &'a Ledger, tx: &Transaction, action: &PerpAction<'a>) -> Result<Option<&'a PublicKey>, TxError> {
+fn check<'a>(
+    ledger: &'a Ledger,
+    tx: &Transaction,
+    action: &PerpAction<'a>,
+    kem: crate::pq_policy::KemGate,
+) -> Result<Option<&'a PublicKey>, TxError> {
     // The gate is absolute: on a chain without the section nothing about a perp action is read.
     let p = ledger.perps().ok_or(PerpError::Disabled)?;
     match *action {
@@ -1543,8 +1548,8 @@ fn check<'a>(ledger: &'a Ledger, tx: &Transaction, action: &PerpAction<'a>) -> R
             check_withdrawal_room(p)?;
             // The RPL-2 payout checks (the note this becomes is the chain's to append), and the
             // time window a bundle's `time` is held to, by the same function.
-            ledger.check_note_envelope(envelope)?;
-            super::tokens::check_recipient_under(recipient, ledger.kem_gate())?;
+            ledger.check_note_envelope(envelope, kem)?;
+            super::tokens::check_recipient_under(recipient, kem)?;
             ledger.check_time(time)?;
             a.clone().accept_nonce(nonce)?;
             if p.withdrawals.contains_key(&request_id(tx)) {
@@ -1759,7 +1764,7 @@ pub fn state_proof_segment_on(
     executor: &dyn ConfidentialExecutor,
 ) -> Result<Vec<u32>, TxError> {
     let a = PerpAction::of(&tx.action).ok_or(NOT_PERP)?;
-    check(ledger, tx, &a)?;
+    check(ledger, tx, &a, ledger.kem_gate_for_admission())?;
     let PerpAction::StateProof { from, to, new_root, payouts, fees } = a else {
         return Err(NOT_PERP);
     };
@@ -1838,7 +1843,7 @@ pub(super) fn verify_state_proof(
 /// refused is not stale; it stays pooled for the next block.
 pub fn still_applies(ledger: &Ledger, tx: &Transaction) -> Result<(), TxError> {
     match PerpAction::of(&tx.action) {
-        Some(a) => check(ledger, tx, &a).map(|_| ()),
+        Some(a) => check(ledger, tx, &a, ledger.kem_gate_for_admission()).map(|_| ()),
         None => Ok(()),
     }
 }
@@ -1857,9 +1862,10 @@ pub(super) fn validate(
     tx: &Transaction,
     action: &Action,
     executor: &dyn ConfidentialExecutor,
+    kem: crate::pq_policy::KemGate,
 ) -> Result<Option<Vec<u32>>, TxError> {
     let a = PerpAction::of(action).ok_or(NOT_PERP)?;
-    let key = check(ledger, tx, &a)?;
+    let key = check(ledger, tx, &a, kem)?;
     let p = ledger.perps().ok_or(PerpError::Disabled)?;
     if let PerpAction::StateProof { from, to, new_root, payouts, fees } = a {
         return Ok(Some(state_segment(p, from, to, new_root, payouts, fees, executor)?));

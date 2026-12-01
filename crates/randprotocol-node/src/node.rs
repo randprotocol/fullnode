@@ -957,7 +957,7 @@ fn validate_for_pool_with(
     ledger.preflight_aggregate(tx)?;
     let window = ledger.aggregation().expect("preflight checked the gate").window;
     let covered = assemble(window, covers)?;
-    ledger.validate_aggregate(tx, &covered, executor).map(|_| ())
+    ledger.validate_aggregate_for_admission(tx, &covered, executor).map(|_| ())
 }
 
 /// The covered-bundle records an aggregate's admission needs (spec §3.2), assembled from the
@@ -4623,7 +4623,9 @@ impl Node {
         let height = self.hs.tip_ledger().height();
         // Issue #217: an ML-KEM-1024 or hybrid address is sealable, but the chain admits its
         // envelope only from the KEM activation — say so instead of pooling a refused mint.
-        faucet_kem_allowed(&self.hs.tip_ledger().pq_policy(), &to, height)?;
+        // Judged at the next block's height, as the pool's admission judges the mint
+        // (`Ledger::validate_for_admission`).
+        faucet_kem_allowed(&self.hs.tip_ledger().pq_policy(), &to, height.saturating_add(1))?;
         let envelope_bytes = self.hs.tip_ledger().envelope_bytes();
         let domain = *self.hs.tip_ledger().binding_domain();
         let tx = faucet_mint_tx(&domain, self.gs.chain_id, envelope_bytes, &to, amount, height, &key, self.executor.as_ref())?;
@@ -6123,8 +6125,9 @@ impl Node {
     }
 }
 
-/// Issue #217: whether the chain admits a mint to `to` at `height` as far as its KEM scheme
-/// goes (`PqPolicy::kem_allowed`). An address of no scheme passes here and is refused, as
+/// Issue #217: whether the chain admits a mint to `to` in the block at `height` as far as its
+/// KEM scheme goes (`PqPolicy::kem_allowed`; the chain's `pq_policy::PQ_KEM_ACTIVATIONS` row).
+/// The faucet asks for the tip's next block. An address of no scheme passes here and is refused, as
 /// before, when it is sealed.
 pub fn faucet_kem_allowed(
     policy: &randprotocol_core::pq_policy::PqPolicy,
@@ -6133,7 +6136,7 @@ pub fn faucet_kem_allowed(
 ) -> std::result::Result<(), String> {
     match to.kem_scheme() {
         Some(s) if !policy.kem_allowed(s, height) => Err(format!(
-            "a {s} address is not admitted on this chain before the KEM activation height (pq_policy::PQ_KEM_HEIGHT)"
+            "a {s} address is not admitted on this chain before the KEM activation height (pq_policy::PQ_KEM_ACTIVATIONS)"
         )),
         _ => Ok(()),
     }

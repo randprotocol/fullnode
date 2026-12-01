@@ -104,8 +104,13 @@ and X25519 + ML-KEM-1024 is `0x03 ‖ raw` (an X-Wing-style SHA3-256 combiner). 
 code is the node-local `zkvm/src/pq_kem.rs`. The vendored `viewing.rs` is untouched, and
 `deploy/sync-zkvm.sh` excludes the new file. No guest reads KEM bytes. The rules that read them
 (`Ledger::check_note_envelope`, `tokens::check_recipient_under`, `vesting::check_to`) admit
-tagged values only from **`pq_policy::PQ_KEM_HEIGHT = None`** (`PqPolicy::kem_gate` →
-`KemGate::{Active, Scheduled, Never}`). While a height is scheduled and not reached they refuse
+tagged values only from the chain's KEM height, keyed by genesis hash:
+**`pq_policy::PQ_KEM_ACTIVATIONS`**, chain 22's row **`CHAIN_22_PQ_KEM_HEIGHT = None`**, every
+chain without a row unscheduled (a compile-time check holds each KEM row at or after its chain's
+`PQ_AGILITY_ACTIVATIONS` row). `PqPolicy::for_genesis` reads it; `PqPolicy::kem_gate` →
+`KemGate::{Active, Scheduled, Never}`, judged at the block's height at apply and at tip + 1 at
+admission (`Ledger::kem_gate_for_admission`: `validate_for_admission`, the pool's perps
+re-checks, aggregate admission, the faucet). While a height is scheduled and not reached they refuse
 them as `TxError::KemNotAllowed`, which is not cached; with **no** height (`Never`, chain 22)
 they return `main`'s permanent errors (`EnvelopeSize`/`EnvelopeTooLarge`,
 `Token(BadRecipientKey)`, `Vesting(BadRecipient)`: Reject + cached), so chain-22 admission is
