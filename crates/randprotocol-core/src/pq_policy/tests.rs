@@ -154,13 +154,22 @@ fn the_activation_is_keyed_by_genesis_hash() {
     for (chain, hash, height) in PQ_AGILITY_ACTIVATIONS {
         assert_eq!(hash.len(), 64, "chain {chain}");
         assert_eq!(pq_agility_activation(hash), height);
-        assert_eq!(PqPolicy::for_genesis(hash), PqPolicy::with_activation(height));
+        let kem = pq_kem_activation(hash);
+        assert_eq!(PqPolicy::for_genesis(hash), PqPolicy::with_activation(height).with_kem_activation(kem));
+    }
+    for (chain, hash, kem) in PQ_KEM_ACTIVATIONS {
+        assert_eq!(pq_kem_activation(hash), kem, "chain {chain}");
+        assert!(PQ_AGILITY_ACTIVATIONS.iter().any(|(c, h, _)| (*c, *h) == (chain, hash)), "chain {chain} has an agility row");
     }
     assert_eq!(PQ_AGILITY_ACTIVATIONS[0], (22, CHAIN_22_GENESIS, CHAIN_22_PQ_AGILITY_HEIGHT));
     assert_eq!(pq_agility_activation(CHAIN_22_GENESIS), None);
     let other = "00".repeat(32);
     assert_eq!(pq_agility_activation(&other), None);
     assert_eq!(PqPolicy::for_genesis(&other), PqPolicy::unscheduled());
+    assert_eq!(PQ_KEM_ACTIVATIONS[0], (22, CHAIN_22_GENESIS, CHAIN_22_PQ_KEM_HEIGHT));
+    assert_eq!(pq_kem_activation(CHAIN_22_GENESIS), None);
+    assert_eq!(pq_kem_activation(&other), None);
+    assert_eq!(PqPolicy::for_genesis(CHAIN_22_GENESIS).kem_gate(u64::MAX), KemGate::Never, "chain 22: never, as main");
 }
 
 /// A refusal is `never` exactly when the policy allows the scheme for the role at no height:
@@ -563,4 +572,26 @@ fn the_report_lists_non_hybrid_custody_keys_once_the_hybrid_height_is_scheduled(
     let listed: Vec<&str> = level3_only.keys.iter().map(|k| k.holder.as_str()).collect();
     assert_eq!(listed, vec!["w", "pause key"]);
     assert!(level3_only.keys.iter().all(|k| k.needs == "level3"));
+}
+
+/// Issue #217: the KEM activation is its own height. Unset, only ML-KEM-768 is allowed at every
+/// height; set, the ML-KEM-1024 schemes from it on; the signature activation does not move it.
+#[test]
+fn the_kem_schemes_are_allowed_only_from_the_kem_height() {
+    use crate::kem::KemScheme;
+    assert_eq!(CHAIN_22_PQ_KEM_HEIGHT, None, "nothing activates by itself");
+    assert_eq!(PqPolicy::unscheduled().kem_activation(), None);
+    for h in [0, 1, 900_000, u64::MAX] {
+        assert!(PqPolicy::unscheduled().kem_allowed(KemScheme::MlKem768, h));
+        assert!(!PqPolicy::unscheduled().kem_allowed(KemScheme::MlKem1024, h));
+        assert!(!PqPolicy::unscheduled().kem_allowed(KemScheme::XWingMlKem1024, h));
+        assert!(!PqPolicy::with_activation(Some(0)).kem_active(h), "the signature height is not the KEM height");
+    }
+    let p = PqPolicy::unscheduled().with_kem_activation(Some(100));
+    assert_eq!(p.activation(), PqPolicy::unscheduled().activation());
+    for s in KemScheme::ALL {
+        assert_eq!(p.kem_allowed(s, 99), !s.is_tagged());
+        assert!(p.kem_allowed(s, 100));
+        assert!(p.kem_allowed(s, 101));
+    }
 }

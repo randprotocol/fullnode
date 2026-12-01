@@ -119,6 +119,41 @@ rollback — are [`docs/releases/v0.8.10.md`](docs/releases/v0.8.10.md).
   `rand-genesis-3`, `rand-bridge-pq-rotate-pq-3`/`-4`). All-legacy lists are unchanged byte for
   byte.
 
+- **KEM agility: ML-KEM-1024 and X25519 + ML-KEM-1024 for addresses and note envelopes**
+  (issue #217; [`docs/pq-schemes.md`](docs/pq-schemes.md#kem-schemes-viewing-keys-and-note-envelopes)).
+  A `kem_ek` / `kem_ct` of 1 184 / 1 088 bytes is legacy ML-KEM-768 (`0x01`, never tagged).
+  ML-KEM-1024 is `0x02 ‖ raw` and the hybrid is `0x03 ‖ raw`. The hybrid secret is
+  `SHA3-256(ss_mlkem ‖ ss_x25519 ‖ ct_x25519 ‖ pk_x25519 ‖ "rand-xwing-1")`. No circuit or guest
+  reads the KEM bytes. The ledger rules that see them (the note-envelope size; mint, payout and
+  vesting recipient keys) admit the new schemes only from the chain's KEM height, keyed by
+  genesis hash (**`pq_policy::PQ_KEM_ACTIVATIONS`**; chain 22's row `CHAIN_22_PQ_KEM_HEIGHT`
+  unset, every other chain unscheduled; each row at or after its chain's agility row, checked at
+  compile time), and before a scheduled height refuse them as `KemNotAllowed`, which is not
+  cached. Admission judges the KEM height at the next block's height, as it judges the signature
+  policy (`Ledger::kem_gate_for_admission`). Validator and aggregator payout
+  addresses and the bridge fee recipient stay ML-KEM-768. Node scanning (`rand_getViewingNotes`)
+  opens all three schemes at every height. The per-call leaf cap is now a cost budget (a
+  1024 leaf costs 1.6× a 768 leaf, a hybrid leaf 2.6×). Measured decapsulation: 20.6 / 31.3 /
+  52.6 µs. `rand_mint` takes any scheme's address, and the RPC address limit is 2 400
+  characters. Wallet support in the clients repository is a follow-up.
+- **KEM agility, review fixes (issue #217).** Address text names the scheme: **`rand1`** stays
+  ML-KEM-768 (byte-identical), **`rand2`** is ML-KEM-1024 and **`rand3`** the hybrid;
+  `ShieldedAddress::parse_any` refuses a prefix that disagrees with the key, and `parse` is
+  `rand1`-only exactly as before (vectors: `kem_addresses` in `address-sharing.json`). With no KEM
+  height for the chain on the build (`CHAIN_22_PQ_KEM_HEIGHT = None`, or no row), a tagged
+  envelope or recipient key is
+  refused with `main`'s permanent error again (`EnvelopeSize` / `EnvelopeTooLarge` /
+  `BadRecipientKey` / `BadRecipient`: Reject, peer penalised, cached), not the uncached
+  `KemNotAllowed`, which is now only for a scheduled height not yet reached
+  (`pq_policy::KemGate`). `rand`: the default address stays `rand1` at every height; `rand
+  address --kem ml-kem-1024|hybrid` shows the `rand2`/`rand3` address; `rand send`, contacts,
+  `randpay:` links, bridge mints, payouts, the faucet, `multisig-private` and `rand-node vesting
+  claim --to` accept `rand2`/`rand3`; the wallet's scan opens notes under all three
+  (`pq_kem::ScanKeys`); `pq_kem::ScanHead` reads `rand_getScanLeaves` heads of every scheme; a
+  call's auditor stays `rand1`. QR memo budget beside `amount=1`: `rand2` 116 ASCII / 38
+  percent-encoded bytes, `rand3` 66 / 22. The hybrid's X25519 secret is wiped on drop
+  (`StaticSecret`); the dead `kem::ek_is_valid` is removed.
+
 ## v0.8.9 — 2026-11-29 (chain 22, **fork at block 900 000**: the hardening fork; same genesis, rolled host by host before the height)
 
 The release notes — the seven rules, the operator steps and the rollback — are

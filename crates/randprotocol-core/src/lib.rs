@@ -8,6 +8,7 @@ pub mod crypto;
 pub mod fingerprint;
 pub mod gas;
 pub mod genesis;
+pub mod kem;
 pub mod ledger;
 pub mod notes;
 pub mod payment_uri;

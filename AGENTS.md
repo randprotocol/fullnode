@@ -129,6 +129,36 @@ hybrid" is the prose and holds the measured numbers.
 - `pq_policy::hybrid_signatures` (the same exhaustive walk as `check_transaction`) feeds
   `admission::transaction_cost`; legacy cost is exactly 1.0.
 
+### KEM agility, issue #217 (2026-12-01, branch `feat/pq-mlkem1024` on `feat/pq-hybrid-custody`; not merged; nothing activates)
+
+`core::kem::KemScheme`: ML-KEM-768 is untagged (1 184 / 1 088 bytes). ML-KEM-1024 is `0x02 ‖ raw`
+and X25519 + ML-KEM-1024 is `0x03 ‖ raw` (an X-Wing-style SHA3-256 combiner). The new schemes'
+code is the node-local `zkvm/src/pq_kem.rs`. The vendored `viewing.rs` is untouched, and
+`deploy/sync-zkvm.sh` excludes the new file. No guest reads KEM bytes. The rules that read them
+(`Ledger::check_note_envelope`, `tokens::check_recipient_under`, `vesting::check_to`) admit
+tagged values only from the chain's KEM height, keyed by genesis hash:
+**`pq_policy::PQ_KEM_ACTIVATIONS`**, chain 22's row **`CHAIN_22_PQ_KEM_HEIGHT = None`**, every
+chain without a row unscheduled (a compile-time check holds each KEM row at or after its chain's
+`PQ_AGILITY_ACTIVATIONS` row). `PqPolicy::for_genesis` reads it; `PqPolicy::kem_gate` →
+`KemGate::{Active, Scheduled, Never}`, judged at the block's height at apply and at tip + 1 at
+admission (`Ledger::kem_gate_for_admission`: `validate_for_admission`, the pool's perps
+re-checks, aggregate admission, the faucet). While a height is scheduled and not reached they refuse
+them as `TxError::KemNotAllowed`, which is not cached; with **no** height (`Never`, chain 22)
+they return `main`'s permanent errors (`EnvelopeSize`/`EnvelopeTooLarge`,
+`Token(BadRecipientKey)`, `Vesting(BadRecipient)`: Reject + cached), so chain-22 admission is
+unchanged. Address text: **`rand1` = ML-KEM-768 (unchanged), `rand2` = ML-KEM-1024, `rand3` =
+hybrid**; `parse_any` refuses a prefix that disagrees with the key (`PrefixMismatch`).
+`ShieldedAddress::parse` stays `rand1`/768-only and byte-identical, because genesis and state read
+through it. `parse_any` reads every scheme. Wallet (`rand`): **default `rand1` at every height**
+(user's decision, 2026-12-02); `rand address --kem ml-kem-1024|hybrid` on request; sending,
+contacts, `randpay:` links accept `rand2`/`rand3`; `wallet::classify` scans through
+`pq_kem::ScanKeys` (all three); `pq_kem::ScanHead` parses scan heads of every scheme; a call
+auditor stays `rand1`. QR memo budget beside `amount=1`: `rand2` 116 / 38 bytes, `rand3` 66 / 22
+(ASCII / percent-encoded). The hybrid's X25519 secret is a `StaticSecret` (wiped on drop);
+`KemSecret`/`ScanKeys` are not `Clone`. Validator and aggregator
+payouts and the bridge fee recipient stay 768 at every height, because of fixed-width preimages.
+The scan cap `MAX_SCAN_ROWS` is a cost budget (`viewing::leaf_cost`).
+
 ### v0.8.9: the hardening fork, chain 22 block 900 000 (monorepo #93, #94, #98, #100; 2026-11-29, branch `fix/atk-consensus-hardening`, PR #206; not tagged, signed or rolled as of this writing)
 
 Seven rule changes behind ONE activation height, the open-mint fork's twin:

@@ -551,11 +551,15 @@ mod tests {
     /// Crypto agility (issue #213): the activation is keyed by genesis hash like the hardening
     /// fork. Chain 22's row names its listed genesis and is unscheduled, so the ledger the
     /// committed `deploy/genesis-chain22.json` builds — file and hash unchanged — runs Dilithium2
-    /// only; no other committed genesis has a row.
+    /// only; no other committed genesis has a row. The KEM activation (issue #217,
+    /// `PQ_KEM_ACTIVATIONS`) the same way: ML-KEM-768 only on chain 22.
     #[test]
     fn the_pq_agility_activation_is_keyed_by_chain_22s_genesis_and_unscheduled() {
-        use randprotocol_core::pq_policy::{pq_agility_activation, PqPolicy, CHAIN_22_GENESIS, PQ_AGILITY_ACTIVATIONS};
-        for (chain, hash, _) in PQ_AGILITY_ACTIVATIONS {
+        use randprotocol_core::pq_policy::{
+            pq_agility_activation, pq_kem_activation, KemGate, PqPolicy, CHAIN_22_GENESIS, PQ_AGILITY_ACTIVATIONS,
+            PQ_KEM_ACTIVATIONS,
+        };
+        for (chain, hash, _) in PQ_AGILITY_ACTIVATIONS.into_iter().chain(PQ_KEM_ACTIVATIONS) {
             assert_eq!(listed(hash).map(|(c, _)| c), Some(chain), "the activation names chain {chain}'s listed genesis");
         }
         let deploy = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy");
@@ -565,9 +569,12 @@ mod tests {
         assert_eq!(gs.hash().to_hex(), CHAIN_22_GENESIS, "chain 22's genesis is unchanged");
         assert_eq!(gs.ledger.pq_policy(), PqPolicy::for_genesis(CHAIN_22_GENESIS));
         assert_eq!(gs.ledger.pq_policy(), PqPolicy::unscheduled(), "unscheduled on chain 22");
+        // Issue #217: the KEM row likewise — no height, so a tagged value keeps `main`'s error.
+        assert_eq!(gs.ledger.kem_gate_for_admission(), KemGate::Never, "no KEM height on chain 22");
         for (chain, hash) in committed_genesis_files() {
             if chain != 22 {
                 assert_eq!(pq_agility_activation(&hash), None, "chain {chain}");
+                assert_eq!(pq_kem_activation(&hash), None, "chain {chain}");
             }
         }
     }

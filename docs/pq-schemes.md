@@ -4,6 +4,8 @@ Issue #213 (tracker #218). Every key and signature on chain 22 is round-3 CRYSTA
 This document describes how a key or signature says which scheme it belongs to, which scheme
 each role may use, and the height from which the ML-DSA schemes are allowed. Nothing here is
 active on any chain: the activation height is unset, so chain 22 runs exactly as before.
+The KEM schemes for shielded addresses and note envelopes (issue #217) have their own height
+and are described in [KEM schemes](#kem-schemes-viewing-keys-and-note-envelopes).
 
 Code: `crates/randprotocol-core/src/crypto.rs` (`SigScheme`, `PublicKey`, `Signature`,
 `Keypair`) and `crates/randprotocol-core/src/pq_policy.rs` (`PQ_AGILITY_ACTIVATIONS`, `KeyRole`,
@@ -21,7 +23,7 @@ Code: `crates/randprotocol-core/src/crypto.rs` (`SigScheme`, `PublicKey`, `Signa
 
 The ids are fixed and shared by every later task. The KEM ids (`0x01` ML-KEM-768, the untagged
 1 184-byte encapsulation key; `0x02` ML-KEM-1024; `0x03` X25519 + ML-KEM-1024) are a separate
-table and are not used yet.
+table, described in [KEM schemes](#kem-schemes-viewing-keys-and-note-envelopes) below.
 
 ## Encoding
 
@@ -489,3 +491,237 @@ pinned by the multisig id and root vectors, a vesting root vector, the bridge ve
 
 The bridge repository's guardian daemons build `M_rotate_pq` too. They must adopt the `-3`/`-4`
 form before a tagged guardian set is rotated in.
+
+## KEM schemes: viewing keys and note envelopes
+
+Issue #217 (tracker #218). Every shielded address and note envelope on chain 22 uses ML-KEM-768.
+This section describes ML-KEM-1024 and an X25519 + ML-KEM-1024 hybrid for new addresses and
+envelopes. As with the signature schemes, nothing is active: the KEM activation is keyed by
+genesis hash (`pq_policy::PQ_KEM_ACTIVATIONS`), chain 22's row `CHAIN_22_PQ_KEM_HEIGHT` is
+`None`, and every chain without a row is unscheduled, so chain 22 runs exactly as before.
+
+Code: `crates/randprotocol-core/src/kem.rs` (`KemScheme`, encodings, address prefixes),
+`crates/randprotocol-core/src/pq_policy.rs` (`PQ_KEM_ACTIVATIONS`, `PqPolicy::kem_allowed`),
+`crates/randprotocol-zkvm/src/pq_kem.rs` (keys, encapsulation, sealing and opening; node-local,
+not vendored) and `crates/randprotocol-node/src/viewing.rs` (scanning).
+
+### Ids and encoding
+
+| id | scheme | `kem_ek` (encoded) | `kem_ct` (encoded) | envelope growth |
+|---|---|---|---|---|
+| `0x01` | ML-KEM-768 (legacy, FIPS 203) | 1 184, untagged | 1 088, untagged | — |
+| `0x02` | ML-KEM-1024 (FIPS 203) | 1 + 1 568 | 1 + 1 568 | +481 B |
+| `0x03` | X25519 + ML-KEM-1024 | 1 + 1 568 + 32 | 1 + 1 568 + 32 | +513 B |
+
+The rule is the signature rule: a legacy value is untagged, every other scheme is
+`id ‖ raw`, and no tagged length equals a legacy length. For the hybrid, the raw key is the
+ML-KEM-1024 key followed by the X25519 public key, and the raw ciphertext is the ML-KEM-1024
+ciphertext followed by the X25519 ephemeral share. The shared secret is
+
+    SHA3-256(ss_mlkem ‖ ss_x25519 ‖ ct_x25519 ‖ pk_x25519 ‖ "rand-xwing-1")
+
+which has the shape of X-Wing: a break of ML-KEM alone still leaves X25519 against a classical
+attacker, and a break of X25519 alone still leaves ML-KEM-1024.
+
+### Address text: `rand1`, `rand2`, `rand3`
+
+An address is a prefix naming its key's scheme, then base58(`pk` ‖ `kem_ek`):
+
+| prefix | scheme | longest text | example (spend key `[7; 8]`, shortened) |
+|---|---|---|---|
+| `rand1` | ML-KEM-768 | 1 666 characters | `rand1D3aBiWg7r2VXfi7…` |
+| `rand2` | ML-KEM-1024 | 2 192 characters | `rand25u6swpfBcwpdKE2…` |
+| `rand3` | X25519 + ML-KEM-1024 | 2 236 characters | `rand32TPxEcDH2oZEfm7…` |
+
+`rand1` is every address ever issued, byte for byte: an ML-KEM-768 address's text did not change
+(`KemScheme::address_prefix`). The full examples and their fingerprints are the `kem_addresses`
+rows of `crates/randprotocol-core/tests/vectors/address-sharing.json`. The text form never enters
+a signed message, a transaction id or a state root (those hash the `pk` and `kem_ek` bytes), so
+the prefix is a display and parsing rule only. The RPC address limit (`rpc.rs`,
+`MAX_ADDRESS_CHARS`) is 2 400.
+
+`ShieldedAddress::parse` reads only `rand1` ML-KEM-768 addresses, exactly as every earlier
+release did. Every genesis field and stored state blob reads through it, so nothing that was
+refused before is accepted now. `ShieldedAddress::parse_any` reads all three, and requires the
+prefix to agree with the key: `rand1` with an ML-KEM-1024 key, `rand2` with an ML-KEM-768 or
+hybrid key, and so on, is refused as `AddressError::PrefixMismatch` ("shielded address prefix
+rand1 is for ML-KEM-768 keys, but its key is X25519+ML-KEM-1024 (that address starts with
+rand3)"). A `rand1` string gets exactly `parse`'s refusals. `parse_any` is what `rand_mint`,
+`randpay:` links and the wallet's recipients use.
+
+### Wallet (`randprotocol-client`)
+
+- **Default `rand1`, at every height.** `rand address` prints the ML-KEM-768 address, as before,
+  whether or not the connected chain has a KEM height. `rand address --kem ml-kem-1024` or
+  `--kem hybrid` prints the same wallet's `rand2` / `rand3` address on request (with a note on
+  stderr that a chain admits it only from its KEM height). Nothing defaults to them.
+- **Sending: `rand2` and `rand3` accepted.** `rand send`, contacts, `randpay:` links, `rand
+  bridge-mint --to`, token mints, payouts, the faucet and `multisig-private --to` / `--expect-to`
+  read any scheme's address (`parse_any`), and seal to it in the scheme's envelope
+  (`address::seal_note_as` routes a tagged key to `pq_kem::seal_as`). Whether the chain admits it
+  is the ledger's rule: before the KEM height the node refuses the transaction. A call's
+  auditor stays `rand1` only, since call-input envelopes are ML-KEM-768. A contact name may not
+  start with `rand1`, `rand2`, `rand3` or `randpay:`.
+- **Receiving: all three.** `wallet::classify` and `output_keys` open envelopes through
+  `pq_kem::ScanKeys` (derived once per wallet), so a note sent to the wallet's `rand2` or `rand3`
+  address is found like one sent to its `rand1` address, with its memo. `rand_getScanLeaves`
+  heads of every scheme (1 208 / 1 689 / 1 721 bytes) parse through `pq_kem::ScanHead`
+  (`ScanLeaf::parsed_head`); the vendored `EnvelopeHead::from_bytes` reads only the 1 208-byte
+  one.
+- **QR codes.** A `randpay:` link is a level-M QR code (version 40, 2 331 bytes). Beside the
+  longest address and `amount=1`, measured (`qr.rs` tests):
+
+  | address | unreserved-ASCII memo | percent-encoded memo (spaces, punctuation, non-ASCII) |
+  |---|---|---|
+  | `rand1` | 510 bytes (the memo cap) | 214 bytes |
+  | `rand2` | 116 bytes | 38 bytes (19 `é`) |
+  | `rand3` | 66 bytes | 22 bytes (11 `é`) |
+
+  The bare `rand2` / `rand3` link fits. A link that does not fit is refused with the same sentence
+  as before ("This link is too long for a QR code; share or copy it instead.").
+
+### Keys
+
+One viewing key has one address per scheme. All three come from `kem_seed_at(version)` (64
+bytes; the existing ML-KEM-768 seed), with `H = Hash::digest_domain`:
+
+- ML-KEM-768: the seed itself, as before (the vendored `ViewingKey::kem_keys_at`).
+- ML-KEM-1024: `d ‖ z = H("rand-kem-mlkem1024-d", s) ‖ H("rand-kem-mlkem1024-z", s)`.
+- Hybrid: its own ML-KEM-1024 seed under `rand-xwing-1-mlkem-d` / `-z`, and the X25519 secret
+  `H("rand-xwing-1-x25519", s)`.
+
+The envelope layout is the same for every scheme. Only `kem_ct` changes. The receiver wrap is
+ChaCha20-Poly1305 under the KEM shared secret, the sender wrap is under `ovk`, and the body is
+under the transaction key, all with the same associated data as before. So the sender path, the
+transaction-key disclosure (`rand_checkTransaction`) and memos work unchanged for every scheme.
+Only the receiver opening dispatches on the scheme, and the scheme comes from the `kem_ct`
+encoding, so a scan runs one decapsulation per leaf, not three.
+
+### Is it consensus-visible?
+
+Yes, but only through byte lengths. No circuit or guest reads a `kem_ek` or a `kem_ct`:
+
+- A note commits to its owner's `pk`, never to the KEM key (`mint_commitment`, the bundle
+  guest).
+- The hidden-asset bundle digest has no envelope field.
+- The call-input envelope is bound to its call by AEAD outside the circuit.
+- Signed messages hash an envelope with `envelope_digest`, which takes any length.
+- Transaction ids cover the envelope bytes, which is a property of the bytes and not a rule.
+
+So nothing has to change in the circuits or in a guest. The validity rules that do see the KEM
+are these:
+
+1. **The note-envelope size** (`Ledger::check_note_envelope`): exactly `envelope_bytes` (1 860 on
+   chain 22), or at most 2 048 on a chain without that genesis field. From the chain's KEM
+   height (its `PQ_KEM_ACTIVATIONS` row), an
+   envelope whose `kem_ct` is a tagged ciphertext gets exactly its scheme's growth (+481 / +513)
+   on top of either bound. While a height is scheduled and not reached, a tagged envelope that
+   only the growth would make valid is refused as `TxError::KemNotAllowed`. The node does not
+   cache that refusal, because the height later makes the same bytes valid. With no height on the
+   build (`KemGate::Never`: the row unset — `CHAIN_22_PQ_KEM_HEIGHT = None` — or no row) the
+   same envelope keeps `main`'s
+   size error (`EnvelopeSize` / `EnvelopeTooLarge`), a permanent verdict that is cached and
+   penalises the relaying peer, exactly as before. Any other size error is unchanged.
+   *Pre-existing, not new:* on a chain **without** `envelope_bytes`, a tagged envelope with the
+   original note-only body (1 829 / 1 861 bytes) already fits the 2 048-byte bound and was
+   always admitted. The ledger never read `kem_ct`. Chain 22 sets `envelope_bytes`, so this does
+   not apply there.
+2. **Recipient keys that a rule length-checks.** These are `TokenMint` and `RegisterToken`
+   initial-mint recipients, multisig and RPL-2 payouts, perps withdraw recipients and vesting
+   claim recipients (`tokens::check_recipient_under`, `vesting::check_to`). They take a tagged
+   key from the height. While a height is scheduled and not reached they refuse one as
+   `KemNotAllowed` (not cached); with no height on the build they refuse it as `main` did
+   (`Token(BadRecipientKey)` / `Vesting(BadRecipient)`, permanent and cached).
+   A `BridgeAttest` recipient has no key-length rule: the guardians sign `recipient_hash`
+   (over `pk` ‖ `kem_ek`, any length) and only the deposit's note envelope is size-checked, so a
+   deposit to a `rand3` address works from the height (the envelope is then admitted at its
+   hybrid size); the wallet also rebuilds a deposit note from public fields without opening it.
+3. **Kept at ML-KEM-768 at every height:** validator payout addresses (`staking::check_bond`),
+   aggregator payout addresses (`aggregation::check_register`) and the bridge fee recipient
+   (`genesis::check_bridge`). Their preimages are fixed-width (the v2 validator leaf, the
+   aggregator state bytes, `BridgeFees::commit_bytes`), and a longer key there needs a
+   length-prefixed layout first. Call-input envelopes (`call_envelope.rs`, the auditor's key) also
+   stay ML-KEM-768: they do not support the new schemes, and a `rand2`/`rand3` auditor is
+   refused (by the wallet, and by `address::to_research` as an error).
+
+Which of the three a block is in is `PqPolicy::kem_gate(height)` → `KemGate::{Active, Scheduled,
+Never}`, derived from the chain's row in `pq_policy::PQ_KEM_ACTIVATIONS: [(chain id, genesis
+hash, Option<u64>)]`. That table has the shape of `PQ_AGILITY_ACTIVATIONS`: chain 22's row reads
+`CHAIN_22_PQ_KEM_HEIGHT: Option<u64> = None`, the only place its height is set, and a chain
+without a row is unscheduled (`Never`). A compile-time check requires every KEM row to name a chain
+that has an agility row, with a set KEM height at or after that chain's set signature height, so
+the KEM schemes never arrive before ML-DSA. The KEM height is held in `PqPolicy` next to the
+signature, level-3 and custody-hybrid heights: `PqPolicy::for_genesis` reads all four rows in
+`Genesis::build`, `reload_ledger` restores them, and they sit outside the root, the equality and the genesis hash. A test or devnet
+sets it with `PqPolicy::with_kem_activation(Some(h))`.
+
+Heights are judged as the signature policy judges them. Block apply and `Ledger::validate` use the
+block's own height (`Ledger::kem_gate`). Admission on the tip's ledger uses the next block's
+height (`Ledger::kem_gate_for_admission`, tip + 1): `Ledger::validate_for_admission` (mempool
+insert, verify worker), the pool's re-checks (`perps::still_applies`,
+`perps::state_proof_segment_on`), an aggregate's pre-screen and admission
+(`Ledger::preflight_aggregate`, `Ledger::validate_aggregate_for_admission`) and the faucet's
+pre-check in `rand_mint`. So a transaction offered in the block before the KEM height that is
+valid in the activation block is admitted, not ignored for one block.
+
+### Node-side scanning
+
+Scanning reads every scheme at every height. `rand_getViewingNotes` (`viewing::advance`) derives
+the keys of all three schemes once per call (`pq_kem::ScanKeys`, about 0.1–0.17 ms). For each
+leaf it decapsulates only under the scheme that leaf's `kem_ct` names. `rand_getScanLeaves`
+already served heads of any length (a wallet parses them with `pq_kem::ScanHead`). `rand_checkTransaction` needs no change, because it works
+with the transaction key.
+
+The per-call cap `MAX_SCAN_ROWS` (10 000 leaves) is also a cost budget. A leaf costs
+`viewing::leaf_cost`: 10 for ML-KEM-768, 16 for ML-KEM-1024 and 26 for the hybrid, in tenths of
+an ML-KEM-768 leaf. One call spends at most 10 000 × 10. On a chain of 768 leaves that is exactly
+the old bound. A call always tries at least one leaf.
+
+### Measured KEM cost
+
+Release build on an Apple M4 Max, from `pq_kem::tests::measure_decapsulation_per_scheme`. Run it
+with `cargo test --release -p randprotocol-zkvm --lib pq_kem::tests::measure -- --ignored --nocapture`.
+Each figure is the median of three runs of 2 000 iterations.
+
+| scheme | decapsulation | leaf tried, not ours (decap + failed AEAD) | leaf opened as receiver | × ML-KEM-768 |
+|---|---|---|---|---|
+| ML-KEM-768 | 20.6 µs | 20.8 µs | 26.1 µs | 1.0 |
+| ML-KEM-1024 | 31.3 µs | 31.6 µs | 36.7 µs | 1.5 |
+| X25519 + ML-KEM-1024 | 52.6 µs | 52.5 µs | 57.7 µs | 2.5 |
+
+A full call of 10 000 ML-KEM-768 leaves is about 0.21 s of decapsulation. The same budget covers
+about 6 250 ML-KEM-1024 leaves or 3 850 hybrid leaves. The X25519 half (curve25519-dalek with
+the portable backend) costs about as much as the ML-KEM-1024 decapsulation itself.
+
+### Tests
+
+- `pq_kem::tests::ml_kem_keygen_matches_the_lamps_example_keys`: ML-KEM-1024 and ML-KEM-768 key
+  generation from seed `00…3f` against the IETF LAMPS example keys shipped with `ml-kem`.
+- `ml_kem_1024_round_trips_and_its_deterministic_vector_is_pinned`: a deterministic
+  ML-KEM-1024 encapsulation. Its shared secret and ciphertext hash were cross-checked against
+  kyber-py 1.2.0, an independent implementation.
+- `the_xwing_combiner_is_pinned_and_the_hybrid_round_trips`: the combiner value, cross-checked
+  against Python `hashlib.sha3_256`.
+- Further tests cover wrong-scheme decapsulation (`None`, no panic), invalid keys of every scheme
+  (an error, no panic; `a_faucet_mint_to_an_invalid_ml_kem_key_is_an_error_not_a_panic` now
+  covers ML-KEM-1024 and the hybrid), ML-KEM-768 identical to the vendored path, a mixed-scheme
+  scan (`viewing::tests::a_scan_opens_notes_under_every_kem_scheme`), the per-call budget, and
+  the ledger and admission gates (`KemNotAllowed` uncached while a height is scheduled; `main`'s
+  cached `Reject` with none: `admission_rejects_and_caches_a_kem_envelope_with_no_kem_height_as_main_did`).
+- Addresses: `rand1` / `rand2` / `rand3` vectors (`kem_addresses` in `address-sharing.json`,
+  derived in `pq_kem::tests::the_kem_address_vectors_are_spend_key_sevens`), prefix-mismatch
+  refusal (`notes::tests::parse_any_refuses_a_prefix_that_disagrees_with_the_key`).
+- Wallet: `wallet::tests::scan_opens_notes_sent_to_every_kem_address_of_this_wallet`, scan heads
+  of every scheme (`pq_kem::tests::scan_heads_of_every_scheme_parse_and_open`), `rand address
+  --kem` (`cli_scripts`), contacts and recipients of every scheme, and the QR budgets.
+
+### Not in this change
+
+- **The clients repository's wallets** (extension, web, mobile) and the "re-key and move" flow
+  from #217. `randprotocol-client` (`rand`) supports all three schemes as described above.
+- The bridge relayer and `randbridge.org`: a `rand3` deposit needs their address parser to read
+  `rand2` / `rand3` (`parse_any`) before it can compute `recipient_hash`.
+- The randscan WASM scanner.
+- Delegated-prover pairing (`randprotocol-prover`), which still uses ML-KEM-768. It is
+  off-chain.
+

@@ -455,6 +455,17 @@ pub struct ScanLeaf {
     pub height: u64,
 }
 
+impl ScanLeaf {
+    /// The head parsed, under any KEM scheme (issue #217): 1 208 bytes for ML-KEM-768, 1 689 for
+    /// ML-KEM-1024 and 1 721 for the hybrid. The vendored `viewing::EnvelopeHead::from_bytes`
+    /// reads only the first; this reads all three (`randprotocol_zkvm::pq_kem::ScanHead`), and
+    /// [`randprotocol_zkvm::pq_kem::ScanKeys::head_receiver_key`] opens any of them. `None` for
+    /// bytes that are no scheme's head.
+    pub fn parsed_head(&self) -> Option<randprotocol_zkvm::pq_kem::ScanHead> {
+        randprotocol_zkvm::pq_kem::ScanHead::from_bytes(&self.head)
+    }
+}
+
 /// `rand_getTreeInfo`: how far a wallet still has to scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TreeInfo {
@@ -1826,6 +1837,37 @@ pub(crate) mod socks_stub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #217 review: a `rand_getScanLeaves` head of every KEM scheme parses — the tagged
+    /// ones are longer than the vendored parser's 1 208 bytes — and opens under the wallet's
+    /// keys for each of its `rand1` / `rand2` / `rand3` addresses.
+    #[test]
+    fn scan_leaf_heads_of_every_kem_scheme_parse_and_open() {
+        use randprotocol_core::kem::KemScheme;
+        use randprotocol_zkvm::pq_kem::{address_of, ScanHead, ScanKeys};
+        let me = randprotocol_zkvm::notes::SpendKey([41; 8]).viewing_key();
+        let them = randprotocol_zkvm::notes::SpendKey([42; 8]).viewing_key();
+        let keys = ScanKeys::of(&me);
+        for s in KemScheme::ALL {
+            let note = randprotocol_zkvm::notes::Note::new(me.pk(), them.pk(), 9, 0, 1);
+            let tx_key = randprotocol_zkvm::viewing::TxKey([5; 32]);
+            let e = randprotocol_zkvm::address::seal_note_as(
+                randprotocol_core::notes::EnvelopeFormat::Memo,
+                &them,
+                &address_of(&me, s),
+                &note,
+                &tx_key,
+                "",
+            )
+            .unwrap();
+            let leaf = ScanLeaf { index: 1, cm: note.commitment(), head: ScanHead::of(&e).to_bytes(), height: 1 };
+            let head = leaf.parsed_head().expect("every scheme's head parses");
+            assert_eq!(head.scheme(), Some(s));
+            assert_eq!(keys.head_receiver_key(&head, leaf.cm), Some(tx_key), "{s}");
+        }
+        let junk = ScanLeaf { index: 1, cm: [0; 8], head: vec![0; 1300], height: 1 };
+        assert!(junk.parsed_head().is_none());
+    }
 
     /// Audit v14, VK-1003: `program_code` read a node's reply with `as u32` and a default of
     /// zero, so a `base_pc` of 2^32 + 4096 and the words `[1, "str", null, 2^32 + 7, -1, 1.5, {},

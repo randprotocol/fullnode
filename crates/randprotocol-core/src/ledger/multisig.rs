@@ -634,7 +634,7 @@ fn credit(ledger: &Ledger, current: Option<&Account>, b: &Bundle) -> Result<Vec<
 /// A pay's byte rules on each payout (the count was capped by `validate_inner`): non-zero, under
 /// the note bound — the program-state payout rule, so a note at or above 2^63 is refused as there
 /// — and a recipient a note can be sealed to.
-fn check_payouts(ledger: &Ledger, pays: &[Payout]) -> Result<(), TxError> {
+fn check_payouts(ledger: &Ledger, pays: &[Payout], kem: crate::pq_policy::KemGate) -> Result<(), TxError> {
     for p in pays {
         if p.amount == 0 {
             return Err(MultisigError::ZeroPayout.into());
@@ -642,7 +642,7 @@ fn check_payouts(ledger: &Ledger, pays: &[Payout]) -> Result<(), TxError> {
         if p.amount >= MAX_NOTE_VALUE {
             return Err(ProgramStateError::PayoutTooLarge(p.amount).into());
         }
-        tokens::check_recipient(&p.recipient)?;
+        tokens::check_recipient_under(&p.recipient, kem)?;
         if p.asset != 0 {
             ledger.tokens().and_then(|t| t.get(p.asset)).ok_or(TokenError::UnknownToken(p.asset))?;
         }
@@ -689,8 +689,9 @@ fn check_pay(
     pays: &[Payout],
     signatures: &[SignerSignature],
     executor: &dyn ConfidentialExecutor,
+    kem: crate::pq_policy::KemGate,
 ) -> Result<(), TxError> {
-    check_payouts(ledger, pays)?;
+    check_payouts(ledger, pays, kem)?;
     let a = account(ledger, id)?;
     check_signer_set(a, signatures)?;
     check_pay_state(ledger, id, nonce, pays)?;
@@ -714,6 +715,7 @@ pub(super) fn validate(
     tx: &Transaction,
     action: &Action,
     executor: &dyn ConfidentialExecutor,
+    kem: crate::pq_policy::KemGate,
 ) -> Result<(), TxError> {
     let reg = ledger.multisig().ok_or(NOT_MULTISIG)?;
     match action {
@@ -746,7 +748,7 @@ pub(super) fn validate(
             credit(ledger, Some(a), b)?;
         }
         Action::MultisigPay { account: id, nonce, time, pays, signatures } => {
-            check_pay(ledger, tx.chain_id, id, *nonce, *time, pays, signatures, executor)?;
+            check_pay(ledger, tx.chain_id, id, *nonce, *time, pays, signatures, executor, kem)?;
         }
         Action::MultisigRotate { account: id, nonce, signers, threshold, signatures } => {
             let a = account(ledger, id)?;
@@ -772,7 +774,8 @@ pub(super) fn apply(
     proposer: &Address,
     executor: &dyn ConfidentialExecutor,
 ) -> Result<(), TxError> {
-    validate(ledger, tx, action, executor)?;
+    // At apply, the KEM activation is the block's own height (`Ledger::kem_gate`).
+    validate(ledger, tx, action, executor, ledger.kem_gate())?;
     match action {
         Action::CreateMultisig { salt, signers, threshold } => {
             let b = tx.bundle.as_ref().ok_or(TxError::MissingBundle)?;
@@ -1458,7 +1461,7 @@ mod rule_tests {
         l.set_multisig(None);
         let before = l.clone();
         assert_eq!(super::apply(&mut l, &tx, &tx.action, &proposer(), &StubExecutor), Err(TxError::UnsupportedAction("multisig")));
-        assert_eq!(super::validate(&l, &tx, &tx.action, &StubExecutor), Err(TxError::UnsupportedAction("multisig")));
+        assert_eq!(super::validate(&l, &tx, &tx.action, &StubExecutor, l.kem_gate()), Err(TxError::UnsupportedAction("multisig")));
         assert!(l == before, "nothing written");
         // Apply re-runs the rules: a pay whose vault was drained between admission and apply
         // is refused there too, before any write.

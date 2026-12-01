@@ -196,6 +196,68 @@ pub fn custody_accounts(genesis_hex: &str) -> Vec<[u8; 32]> {
         .collect()
 }
 
+/// Chain 22's KEM activation height (issue #217). `None`: listed, not scheduled — ML-KEM-768
+/// only, chain 22 byte for byte. **This is the one place it is set** (the
+/// [`CHAIN_22_PQ_AGILITY_HEIGHT`] pattern); [`PQ_KEM_ACTIVATIONS`] reads it.
+pub const CHAIN_22_PQ_KEM_HEIGHT: Option<u64> = None;
+
+/// The KEM activation (issue #217), by genesis hash (hex): `(chain id, genesis hash, height)`.
+/// From the height on — the block at it included — the ledger admits ML-KEM-1024 and
+/// X25519+ML-KEM-1024 addresses and envelopes wherever it admits an ML-KEM-768 one that a rule
+/// length-checks — note envelopes, mint and payout recipients, vesting claims
+/// ([`PqPolicy::kem_allowed`]). `None` (or no row) is "unscheduled": ML-KEM-768 only, and a
+/// tagged value keeps the error `main` gave it ([`KemGate::Never`]). Validator and aggregator
+/// payout addresses and the bridge fee recipient stay ML-KEM-768 at every height (their
+/// preimages are fixed-width; `docs/pq-schemes.md`).
+///
+/// Keyed by the genesis hash like [`PQ_AGILITY_ACTIVATIONS`], looked up with it by
+/// [`PqPolicy::for_genesis`]: a chain without a row is unscheduled. Every row names a chain that
+/// has a [`PQ_AGILITY_ACTIVATIONS`] row, and a set KEM height is at or after that chain's set
+/// signature height — checked at compile time below. Node-side scanning and trial decryption
+/// read every scheme regardless of this table.
+pub const PQ_KEM_ACTIVATIONS: [(u64, &str, Option<u64>); 1] = [(22, CHAIN_22_GENESIS, CHAIN_22_PQ_KEM_HEIGHT)];
+
+/// The KEM activation height of the chain whose genesis hash is `genesis_hex`, if it has a row
+/// and the row's height is set ([`PQ_KEM_ACTIVATIONS`]).
+pub fn pq_kem_activation(genesis_hex: &str) -> Option<u64> {
+    PQ_KEM_ACTIVATIONS.iter().find(|(_, h, _)| *h == genesis_hex).and_then(|(_, _, height)| *height)
+}
+
+/// Every [`PQ_KEM_ACTIVATIONS`] row has a [`PQ_AGILITY_ACTIVATIONS`] row for the same chain and
+/// genesis, and a set KEM height has a set signature height at or below it: the KEM schemes
+/// never arrive on a chain before the ML-DSA ones.
+const fn kem_rows_follow_agility_rows() -> bool {
+    let mut i = 0;
+    while i < PQ_KEM_ACTIVATIONS.len() {
+        let (chain, genesis, kem) = PQ_KEM_ACTIVATIONS[i];
+        let mut found = false;
+        let mut j = 0;
+        while j < PQ_AGILITY_ACTIVATIONS.len() {
+            let (c, g, agility) = PQ_AGILITY_ACTIVATIONS[j];
+            if c == chain && same_str(g, genesis) {
+                found = true;
+                if let Some(k) = kem {
+                    match agility {
+                        Some(a) if a <= k => {}
+                        _ => return false,
+                    }
+                }
+            }
+            j += 1;
+        }
+        if !found {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = assert!(
+    kem_rows_follow_agility_rows(),
+    "each PQ_KEM_ACTIVATIONS row needs its chain's PQ_AGILITY_ACTIVATIONS row, set at or below it"
+);
+
 /// What a key does on this chain. Every place a key enters state or signs maps to exactly one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum KeyRole {
@@ -239,52 +301,82 @@ impl KeyRole {
     ];
 }
 
+/// Where a block stands against the chain's KEM activation ([`PQ_KEM_ACTIVATIONS`], issue #217;
+/// [`PqPolicy::kem_gate`]) — what the
+/// rules that read KEM bytes need to know to refuse a tagged key or ciphertext correctly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KemGate {
+    /// At or past the activation: the ML-KEM-1024 schemes are admitted.
+    Active,
+    /// An activation is scheduled and not reached: a tagged value is refused as
+    /// `TxError::KemNotAllowed`, a verdict the height changes (never cached).
+    Scheduled,
+    /// No KEM activation for this chain on this build (its [`PQ_KEM_ACTIVATIONS`] row unset —
+    /// `CHAIN_22_PQ_KEM_HEIGHT = None` — or no row): a tagged value can never be admitted, so it
+    /// is refused with the error `main` gave it — a size or recipient-key error, a permanent
+    /// (cached) verdict.
+    Never,
+}
+
+impl KemGate {
+    /// Whether the tagged schemes are admitted.
+    pub const fn is_active(self) -> bool {
+        matches!(self, KemGate::Active)
+    }
+}
+
 /// The scheme policy a ledger (or a node component) runs with: the activation height, the
-/// level-3 height and the custody-hybrid height, nothing else. A chain's ledger takes
-/// [`PqPolicy::for_genesis`] (its rows in [`PQ_AGILITY_ACTIVATIONS`], [`PQ_LEVEL3_ACTIVATIONS`] and
-/// [`PQ_CUSTODY_HYBRID_ACTIVATIONS`]); a devnet or a test passes its own
-/// ([`PqPolicy::with_activation`], [`PqPolicy::with_level3`], [`PqPolicy::with_hybrid`]).
+/// level-3 height, the custody-hybrid height and the KEM activation height, nothing else. A
+/// chain's ledger takes [`PqPolicy::for_genesis`] (its rows in [`PQ_AGILITY_ACTIVATIONS`],
+/// [`PQ_LEVEL3_ACTIVATIONS`], [`PQ_CUSTODY_HYBRID_ACTIVATIONS`] and [`PQ_KEM_ACTIVATIONS`]); a
+/// devnet or a test passes its own ([`PqPolicy::with_activation`], [`PqPolicy::with_level3`],
+/// [`PqPolicy::with_hybrid`], [`PqPolicy::with_kem_activation`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct PqPolicy {
     activation: Option<u64>,
     level3: Option<u64>,
     #[serde(default)]
     hybrid: Option<u64>,
+    /// The KEM activation (the chain's [`PQ_KEM_ACTIVATIONS`] row); its own height, at or after
+    /// the signature one on every listed chain.
+    #[serde(default)]
+    kem_activation: Option<u64>,
 }
 
 impl PqPolicy {
-    /// Nothing scheduled: Dilithium2 only, no level-3 and no custody-hybrid rule, at every
-    /// height — every chain without a row, and a ledger before `Genesis::build` has set its
+    /// Nothing scheduled: Dilithium2 and ML-KEM-768 only, no level-3 and no custody-hybrid rule,
+    /// at every height — every chain without a row, and a ledger before `Genesis::build` has set its
     /// chain's policy.
     pub const fn unscheduled() -> PqPolicy {
-        PqPolicy { activation: None, level3: None, hybrid: None }
+        PqPolicy { activation: None, level3: None, hybrid: None, kem_activation: None }
     }
 
     /// This build's policy for the chain whose genesis hash is `genesis_hex`: its rows in
-    /// [`PQ_AGILITY_ACTIVATIONS`], [`PQ_LEVEL3_ACTIVATIONS`] and [`PQ_CUSTODY_HYBRID_ACTIVATIONS`],
-    /// unscheduled where it has none.
+    /// [`PQ_AGILITY_ACTIVATIONS`], [`PQ_LEVEL3_ACTIVATIONS`], [`PQ_CUSTODY_HYBRID_ACTIVATIONS`] and
+    /// [`PQ_KEM_ACTIVATIONS`], each unscheduled when it has none.
     pub fn for_genesis(genesis_hex: &str) -> PqPolicy {
         PqPolicy::with_activation(pq_agility_activation(genesis_hex))
             .with_level3(pq_level3_activation(genesis_hex))
             .with_hybrid(pq_custody_hybrid_activation(genesis_hex))
+            .with_kem_activation(pq_kem_activation(genesis_hex))
     }
 
-    /// A policy activating at `activation` (`None`: never), with no level-3 or hybrid height — a
-    /// devnet's or a test's.
+    /// A policy activating at `activation` (`None`: never), with no level-3, hybrid or KEM
+    /// height — a devnet's or a test's. [`PqPolicy::with_kem_activation`] sets the KEM one.
     pub const fn with_activation(activation: Option<u64>) -> PqPolicy {
-        PqPolicy { activation, level3: None, hybrid: None }
+        PqPolicy { activation, level3: None, hybrid: None, kem_activation: None }
     }
 
     /// This policy with the level-3 height `level3` (`None`: never). Level 3 is in force only
     /// where the policy is also active ([`PqPolicy::level3_active`]).
     pub const fn with_level3(self, level3: Option<u64>) -> PqPolicy {
-        PqPolicy { activation: self.activation, level3, hybrid: self.hybrid }
+        PqPolicy { level3, ..self }
     }
 
     /// This policy with the custody-hybrid height `hybrid` (`None`: never). In force only where
     /// level 3 is too ([`PqPolicy::hybrid_active`]).
     pub const fn with_hybrid(self, hybrid: Option<u64>) -> PqPolicy {
-        PqPolicy { activation: self.activation, level3: self.level3, hybrid }
+        PqPolicy { hybrid, ..self }
     }
 
     /// The custody-hybrid height, `None` when unscheduled.
@@ -295,6 +387,40 @@ impl PqPolicy {
     /// Whether the block at `height` is at or past the custody-hybrid height (and level 3).
     pub fn hybrid_active(&self, height: u64) -> bool {
         self.level3_active(height) && self.hybrid.is_some_and(|h| height >= h)
+    }
+
+    /// This policy with the KEM schemes activating at `kem_activation` (`None`: never).
+    pub const fn with_kem_activation(self, kem_activation: Option<u64>) -> PqPolicy {
+        PqPolicy { kem_activation, ..self }
+    }
+
+    /// The KEM activation height, `None` when unscheduled.
+    pub const fn kem_activation(&self) -> Option<u64> {
+        self.kem_activation
+    }
+
+    /// Whether the block at `height` is at or past the KEM activation height.
+    pub fn kem_active(&self, height: u64) -> bool {
+        self.kem_activation.is_some_and(|a| height >= a)
+    }
+
+    /// Where the block at `height` stands against the KEM activation ([`KemGate`]): admitted,
+    /// scheduled but not reached, or never on this build (no height set).
+    pub fn kem_gate(&self, height: u64) -> KemGate {
+        match self.kem_activation {
+            None => KemGate::Never,
+            Some(a) if height >= a => KemGate::Active,
+            Some(_) => KemGate::Scheduled,
+        }
+    }
+
+    /// Whether the ledger admits `scheme`'s addresses and envelopes in the block at `height`:
+    /// ML-KEM-768 always, the ML-KEM-1024 schemes from the KEM activation.
+    pub fn kem_allowed(&self, scheme: crate::kem::KemScheme, height: u64) -> bool {
+        match scheme {
+            crate::kem::KemScheme::MlKem768 => true,
+            crate::kem::KemScheme::MlKem1024 | crate::kem::KemScheme::XWingMlKem1024 => self.kem_active(height),
+        }
     }
 
     /// The activation height, `None` when unscheduled.

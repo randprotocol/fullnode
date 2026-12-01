@@ -583,7 +583,7 @@ mod tests {
         let b = tx.bundle.as_ref().unwrap();
         for (slot, env) in b.envelopes.iter().enumerate() {
             let env = randprotocol_zkvm::address::envelope_from_core(env);
-            assert!(env.open_as_sender_with(b.commitments[slot], &w.scan_key).is_some(), "slot {slot} opens as sender");
+            assert!(env.open_as_sender_with(b.commitments[slot], w.scan_key()).is_some(), "slot {slot} opens as sender");
         }
         // Audit v14, VK-751: each output's creator field is the account's own `pk` — the bundle
         // is the account's spend, built over the account's `nk` — so under the account's viewing
@@ -591,7 +591,7 @@ mod tests {
         // change is the account's own, and the dummies are skipped as dummies.
         let found: Vec<crate::wallet::Found> = b.commitments.iter().zip(&b.envelopes).map(|(cm, e)| crate::wallet::classify(&w, *cm, e)).collect();
         for (slot, (cm, e)) in b.commitments.iter().zip(&b.envelopes).enumerate() {
-            let (_, note) = randprotocol_zkvm::address::envelope_from_core(e).open_as_sender_with(*cm, &w.scan_key).unwrap();
+            let (_, note) = randprotocol_zkvm::address::envelope_from_core(e).open_as_sender_with(*cm, w.scan_key()).unwrap();
             assert_eq!(note.from, w.vk.pk(), "slot {slot}: created by the account");
         }
         assert_eq!(found.iter().filter(|f| matches!(f, crate::wallet::Found::Sent(n, _) if n.pk != w.vk.pk() && n.amount > 0)).count(), 1, "{found:?}");
@@ -740,7 +740,7 @@ pub(crate) mod tests_support {
         let mut tx = Transaction::decode(&hex::decode(tx_hex).unwrap()).unwrap();
         let b = tx.bundle.as_mut().unwrap();
         let (_, note) = randprotocol_zkvm::address::envelope_from_core(&b.envelopes[3])
-            .open_as_sender_with(b.commitments[3], &account.scan_key)
+            .open_as_sender_with(b.commitments[3], account.scan_key())
             .expect("slot 3 opens before the edit");
         assert_eq!(note.pk, account.vk.pk(), "slot 3 is the change, the account's own");
         let throwaway = randprotocol_zkvm::notes::SpendKey::random().viewing_key();
