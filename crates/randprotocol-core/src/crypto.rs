@@ -1,15 +1,213 @@
-//! Cryptographic primitives: BLAKE3 hashes, Dilithium2 keys and signatures,
-//! and 32-byte addresses derived from public keys.
+//! Cryptographic primitives: BLAKE3 hashes, scheme-tagged post-quantum keys and signatures
+//! (round-3 Dilithium2, the legacy untagged form, and FIPS 204 ML-DSA-44/65/87), and 32-byte
+//! addresses derived from public keys.
+//!
+//! **Encoding (issue #213, `docs/pq-schemes.md`).** A [`PublicKey`] or [`Signature`] is a
+//! length-prefixed byte vector exactly as before. A key of exactly [`PUBLIC_KEY_LEN`] (1 312)
+//! bytes is a legacy round-3 Dilithium2 key and a signature of exactly [`SIGNATURE_LEN`] (2 420)
+//! bytes a legacy Dilithium2 signature — scheme id `0x01`, never written as a tag. Every other
+//! scheme is `scheme_id (1 byte) ‖ raw bytes`, so its length is never a legacy length and every
+//! chain-22 key, signature, address and transaction id is byte for byte what it was. Which
+//! scheme a role may use, and from which height, is [`crate::pq_policy`]'s.
 
-use crystals_dilithium::dilithium2;
+use crystals_dilithium::{dilithium2, ml_dsa_44, ml_dsa_65, ml_dsa_87, RandomMode};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use zeroize::Zeroize;
 
 pub const HASH_LEN: usize = 32;
 pub const SEED_LEN: usize = 32;
+/// A **legacy** (round-3 Dilithium2, untagged) public key's length. A tagged key of another
+/// scheme is [`SigScheme::public_key_len`] long; the largest is [`MAX_PUBLIC_KEY_LEN`].
 pub const PUBLIC_KEY_LEN: usize = dilithium2::PUBLICKEYBYTES;
+/// A **legacy** (round-3 Dilithium2, untagged) signature's length. A tagged signature of another
+/// scheme is [`SigScheme::signature_len`] long; the largest is [`MAX_SIGNATURE_LEN`].
 pub const SIGNATURE_LEN: usize = dilithium2::SIGNBYTES;
+/// The longest encoded public key of any scheme this build knows (ML-DSA-87: 1 + 2 592).
+pub const MAX_PUBLIC_KEY_LEN: usize = SigScheme::max_public_key_len();
+/// The longest encoded signature of any scheme this build knows (ML-DSA-87: 1 + 4 627).
+pub const MAX_SIGNATURE_LEN: usize = SigScheme::max_signature_len();
+/// The FIPS 204 context string every ML-DSA signature on this chain is made and verified under
+/// (pure mode): `M' = 0x00 ‖ len(ctx) ‖ ctx ‖ M`.
+pub const ML_DSA_CONTEXT: &[u8] = b"randprotocol";
+
+// ---------------------------------------------------------------------------
+// Signature schemes
+// ---------------------------------------------------------------------------
+
+/// A signature scheme a key and its signatures belong to (issue #213). The ids are fixed and
+/// shared with every later scheme (`0x20` is reserved for the ML-DSA-65 + SLH-DSA hybrid); a
+/// signature verifies only under a key of the same scheme.
+///
+/// Every `match` on it is exhaustive, so a new scheme does not compile until its lengths, its
+/// verify arm and its policy (`pq_policy::allowed`) are given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SigScheme {
+    /// Round-3 CRYSTALS-Dilithium2 — every key and signature on chain 22. Id `0x01`, implicit:
+    /// it is the untagged legacy encoding and is never written as a tag.
+    Dilithium2,
+    /// FIPS 204 ML-DSA-44 (`0x02`), context [`ML_DSA_CONTEXT`].
+    MlDsa44,
+    /// FIPS 204 ML-DSA-65 (`0x03`), context [`ML_DSA_CONTEXT`].
+    MlDsa65,
+    /// FIPS 204 ML-DSA-87 (`0x04`), context [`ML_DSA_CONTEXT`].
+    MlDsa87,
+}
+
+impl SigScheme {
+    /// Every scheme this build knows, in id order.
+    pub const ALL: [SigScheme; 4] = [SigScheme::Dilithium2, SigScheme::MlDsa44, SigScheme::MlDsa65, SigScheme::MlDsa87];
+
+    /// The scheme's one-byte id (Global Constraint 3).
+    pub const fn id(self) -> u8 {
+        match self {
+            SigScheme::Dilithium2 => 0x01,
+            SigScheme::MlDsa44 => 0x02,
+            SigScheme::MlDsa65 => 0x03,
+            SigScheme::MlDsa87 => 0x04,
+        }
+    }
+
+    /// The scheme an id names, if this build knows it.
+    pub const fn from_id(id: u8) -> Option<SigScheme> {
+        match id {
+            0x01 => Some(SigScheme::Dilithium2),
+            0x02 => Some(SigScheme::MlDsa44),
+            0x03 => Some(SigScheme::MlDsa65),
+            0x04 => Some(SigScheme::MlDsa87),
+            _ => None,
+        }
+    }
+
+    /// The legacy scheme: encoded without a tag.
+    pub const fn is_legacy(self) -> bool {
+        match self {
+            SigScheme::Dilithium2 => true,
+            SigScheme::MlDsa44 | SigScheme::MlDsa65 | SigScheme::MlDsa87 => false,
+        }
+    }
+
+    /// The scheme's raw public key length, without a tag.
+    pub const fn raw_public_key_len(self) -> usize {
+        match self {
+            SigScheme::Dilithium2 => dilithium2::PUBLICKEYBYTES,
+            SigScheme::MlDsa44 => ml_dsa_44::PUBLICKEYBYTES,
+            SigScheme::MlDsa65 => ml_dsa_65::PUBLICKEYBYTES,
+            SigScheme::MlDsa87 => ml_dsa_87::PUBLICKEYBYTES,
+        }
+    }
+
+    /// The scheme's raw signature length, without a tag.
+    pub const fn raw_signature_len(self) -> usize {
+        match self {
+            SigScheme::Dilithium2 => dilithium2::SIGNBYTES,
+            SigScheme::MlDsa44 => ml_dsa_44::SIGNBYTES,
+            SigScheme::MlDsa65 => ml_dsa_65::SIGNBYTES,
+            SigScheme::MlDsa87 => ml_dsa_87::SIGNBYTES,
+        }
+    }
+
+    /// The tag's length in the encoding: 0 for the legacy scheme, 1 for every other.
+    const fn tag_len(self) -> usize {
+        if self.is_legacy() {
+            0
+        } else {
+            1
+        }
+    }
+
+    /// The encoded public key length: the raw length, plus one tag byte for a tagged scheme.
+    pub const fn public_key_len(self) -> usize {
+        self.tag_len() + self.raw_public_key_len()
+    }
+
+    /// The encoded signature length: the raw length, plus one tag byte for a tagged scheme.
+    pub const fn signature_len(self) -> usize {
+        self.tag_len() + self.raw_signature_len()
+    }
+
+    const fn max_public_key_len() -> usize {
+        let mut i = 0;
+        let mut m = 0;
+        while i < Self::ALL.len() {
+            let n = Self::ALL[i].public_key_len();
+            if n > m {
+                m = n;
+            }
+            i += 1;
+        }
+        m
+    }
+
+    const fn max_signature_len() -> usize {
+        let mut i = 0;
+        let mut m = 0;
+        while i < Self::ALL.len() {
+            let n = Self::ALL[i].signature_len();
+            if n > m {
+                m = n;
+            }
+            i += 1;
+        }
+        m
+    }
+
+    /// The scheme of an encoded object of `bytes`, `legacy_len` its legacy length and `len` the
+    /// encoded length per scheme. `None` for any other length or an unknown or legacy tag.
+    fn parse(bytes: &[u8], legacy_len: usize, len: fn(SigScheme) -> usize) -> Option<SigScheme> {
+        if bytes.len() == legacy_len {
+            return Some(SigScheme::Dilithium2);
+        }
+        let scheme = SigScheme::from_id(*bytes.first()?)?;
+        (!scheme.is_legacy() && bytes.len() == len(scheme)).then_some(scheme)
+    }
+
+    /// The scheme of encoded public key bytes (Global Constraint 2): exactly
+    /// [`PUBLIC_KEY_LEN`] bytes is legacy Dilithium2; otherwise a known non-legacy tag followed
+    /// by exactly that scheme's raw key. `None` for anything else.
+    pub fn of_public_key(bytes: &[u8]) -> Option<SigScheme> {
+        Self::parse(bytes, PUBLIC_KEY_LEN, SigScheme::public_key_len)
+    }
+
+    /// The scheme of encoded signature bytes, as [`SigScheme::of_public_key`] reads a key's —
+    /// also used for the raw `Vec<u8>` signatures of the bridge (`PqSignature`, possession).
+    pub fn of_signature(bytes: &[u8]) -> Option<SigScheme> {
+        Self::parse(bytes, SIGNATURE_LEN, SigScheme::signature_len)
+    }
+}
+
+impl fmt::Display for SigScheme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SigScheme::Dilithium2 => "dilithium2",
+            SigScheme::MlDsa44 => "ml-dsa-44",
+            SigScheme::MlDsa65 => "ml-dsa-65",
+            SigScheme::MlDsa87 => "ml-dsa-87",
+        })
+    }
+}
+
+impl std::str::FromStr for SigScheme {
+    type Err = CryptoError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        SigScheme::ALL.into_iter().find(|k| k.to_string() == s).ok_or(CryptoError::UnknownScheme)
+    }
+}
+
+/// `bytes` with `scheme`'s tag in front, or as they are for the legacy scheme.
+fn encode(scheme: SigScheme, raw: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(scheme.tag_len() + raw.len());
+    if !scheme.is_legacy() {
+        v.push(scheme.id());
+    }
+    v.extend_from_slice(raw);
+    v
+}
+
+/// The raw bytes of an encoded object of `scheme` (the tag stripped).
+fn raw_of(scheme: SigScheme, bytes: &[u8]) -> &[u8] {
+    &bytes[scheme.tag_len()..]
+}
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum CryptoError {
@@ -25,6 +223,8 @@ pub enum CryptoError {
     InvalidHex,
     #[error("key generation failed: {0}")]
     KeyGen(String),
+    #[error("unknown signature scheme")]
+    UnknownScheme,
 }
 
 // ---------------------------------------------------------------------------
@@ -169,13 +369,17 @@ impl std::str::FromStr for Address {
 // Public key
 // ---------------------------------------------------------------------------
 
-/// Dilithium2 public key (1312 bytes).
+/// A scheme-tagged public key: a legacy round-3 Dilithium2 key (exactly 1 312 bytes, untagged)
+/// or `scheme_id ‖ raw key` for every other [`SigScheme`]. Deserializes from any length (serde
+/// carries the bytes); [`PublicKey::scheme`] is `None` for bytes that are no scheme's key.
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PublicKey(#[serde(with = "serde_bytes_vec")] Vec<u8>);
 
 impl PublicKey {
+    /// Accept the encoding of any scheme this build knows (legacy or tagged); refuse anything
+    /// else with the legacy length as the expected one, as before.
     pub fn from_bytes(bytes: &[u8]) -> Result<PublicKey, CryptoError> {
-        if bytes.len() != PUBLIC_KEY_LEN {
+        if SigScheme::of_public_key(bytes).is_none() {
             return Err(CryptoError::InvalidLength {
                 kind: "public key",
                 expected: PUBLIC_KEY_LEN,
@@ -185,22 +389,58 @@ impl PublicKey {
         Ok(PublicKey(bytes.to_vec()))
     }
 
+    /// The key's scheme, `None` when its bytes are no scheme's key (only a deserialized key can
+    /// be: [`PublicKey::from_bytes`] refuses those).
+    pub fn scheme(&self) -> Option<SigScheme> {
+        SigScheme::of_public_key(&self.0)
+    }
+
+    /// The encoded bytes — what the address and every signed message hash, tag included.
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// The scheme's raw key bytes, the tag stripped; `None` for a malformed key.
+    pub fn raw(&self) -> Option<&[u8]> {
+        self.scheme().map(|s| raw_of(s, &self.0))
     }
 
     pub fn address(&self) -> Address {
         Address::from_public_key(self)
     }
 
-    /// Verify `sig` over `msg`. Returns false on any malformed input.
+    /// Whether the scheme's own crate takes the raw key — the parse [`PublicKey::verify`] runs
+    /// before any signature is checked. `false` for bytes that are no scheme's key.
+    pub fn parses(&self) -> bool {
+        let Some(scheme) = self.scheme() else { return false };
+        let raw = raw_of(scheme, &self.0);
+        match scheme {
+            SigScheme::Dilithium2 => dilithium2::PublicKey::from_bytes(raw).is_ok(),
+            SigScheme::MlDsa44 => ml_dsa_44::PublicKey::from_bytes(raw).is_ok(),
+            SigScheme::MlDsa65 => ml_dsa_65::PublicKey::from_bytes(raw).is_ok(),
+            SigScheme::MlDsa87 => ml_dsa_87::PublicKey::from_bytes(raw).is_ok(),
+        }
+    }
+
+    /// Verify `sig` over `msg` under this key's scheme. Returns false on any malformed input
+    /// and whenever the signature's scheme is not the key's: a signature never crosses schemes.
     pub fn verify(&self, msg: &[u8], sig: &Signature) -> bool {
-        if self.0.len() != PUBLIC_KEY_LEN {
+        let Some(scheme) = self.scheme() else { return false };
+        if sig.scheme() != Some(scheme) {
             return false;
         }
-        match dilithium2::PublicKey::from_bytes(&self.0) {
-            Ok(pk) => pk.verify(msg, sig.as_bytes()),
-            Err(_) => false,
+        let (pk, sig) = (raw_of(scheme, &self.0), raw_of(scheme, sig.as_bytes()));
+        match scheme {
+            SigScheme::Dilithium2 => dilithium2::PublicKey::from_bytes(pk).is_ok_and(|pk| pk.verify(msg, sig)),
+            SigScheme::MlDsa44 => {
+                ml_dsa_44::PublicKey::from_bytes(pk).is_ok_and(|pk| pk.verify(msg, sig, Some(ML_DSA_CONTEXT)))
+            }
+            SigScheme::MlDsa65 => {
+                ml_dsa_65::PublicKey::from_bytes(pk).is_ok_and(|pk| pk.verify(msg, sig, Some(ML_DSA_CONTEXT)))
+            }
+            SigScheme::MlDsa87 => {
+                ml_dsa_87::PublicKey::from_bytes(pk).is_ok_and(|pk| pk.verify(msg, sig, Some(ML_DSA_CONTEXT)))
+            }
         }
     }
 
@@ -225,13 +465,16 @@ impl fmt::Debug for PublicKey {
 // Signature
 // ---------------------------------------------------------------------------
 
-/// Dilithium2 signature (2420 bytes).
+/// A scheme-tagged signature: a legacy Dilithium2 signature (exactly 2 420 bytes, untagged) or
+/// `scheme_id ‖ raw signature` for every other [`SigScheme`].
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Signature(#[serde(with = "serde_bytes_vec")] Vec<u8>);
 
 impl Signature {
+    /// Accept the encoding of any scheme this build knows; refuse anything else with the legacy
+    /// length as the expected one, as before.
     pub fn from_bytes(bytes: &[u8]) -> Result<Signature, CryptoError> {
-        if bytes.len() != SIGNATURE_LEN {
+        if SigScheme::of_signature(bytes).is_none() {
             return Err(CryptoError::InvalidLength {
                 kind: "signature",
                 expected: SIGNATURE_LEN,
@@ -241,17 +484,25 @@ impl Signature {
         Ok(Signature(bytes.to_vec()))
     }
 
+    /// The signature's scheme, `None` when its bytes are no scheme's signature.
+    pub fn scheme(&self) -> Option<SigScheme> {
+        SigScheme::of_signature(&self.0)
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 
-    /// A placeholder of the correct length, used before a message is signed.
+    /// A placeholder of the legacy length, used before a message is signed (and in every
+    /// "unsigned" form a signed message is built from, whatever the signer's scheme).
     pub fn empty() -> Signature {
         Signature(vec![0u8; SIGNATURE_LEN])
     }
 
+    /// Whether the bytes are the encoding of some scheme's signature — a bound on its size
+    /// ([`MAX_SIGNATURE_LEN`]) before any verify.
     pub fn is_well_formed(&self) -> bool {
-        self.0.len() == SIGNATURE_LEN
+        self.scheme().is_some()
     }
 }
 
@@ -265,26 +516,77 @@ impl fmt::Debug for Signature {
 // Keypair
 // ---------------------------------------------------------------------------
 
-/// Dilithium2 keypair, deterministically derived from a 32-byte seed.
+/// The scheme's secret half, boxed: the keypairs are kilobytes and differ in size by scheme.
+enum Inner {
+    Dilithium2(Box<dilithium2::Keypair>),
+    MlDsa44(Box<ml_dsa_44::Keypair>),
+    MlDsa65(Box<ml_dsa_65::Keypair>),
+    MlDsa87(Box<ml_dsa_87::Keypair>),
+}
+
+/// A keypair of one [`SigScheme`], deterministically derived from a 32-byte seed. ML-DSA
+/// signing is deterministic (FIPS 204's deterministic variant), as round-3 Dilithium2's is, so
+/// one key signs one message to one signature.
 pub struct Keypair {
     seed: [u8; SEED_LEN],
-    inner: dilithium2::Keypair,
+    inner: Inner,
     public: PublicKey,
 }
 
 impl Keypair {
+    /// A legacy Dilithium2 keypair — byte for byte the key every existing seed derives.
     pub fn from_seed(seed: [u8; SEED_LEN]) -> Result<Keypair, CryptoError> {
-        let inner = dilithium2::Keypair::generate(Some(&seed))
-            .map_err(|e| CryptoError::KeyGen(e.to_string()))?;
-        let public = PublicKey(inner.public.to_bytes().to_vec());
-        Ok(Keypair { seed, inner, public })
+        Keypair::from_seed_with(SigScheme::Dilithium2, seed)
+    }
+
+    /// A keypair of `scheme` from `seed` (the scheme's own key generation, `ξ = seed` for
+    /// ML-DSA). The same seed gives unrelated keys under different schemes.
+    pub fn from_seed_with(scheme: SigScheme, seed: [u8; SEED_LEN]) -> Result<Keypair, CryptoError> {
+        let keygen = |e: crystals_dilithium::Error| CryptoError::KeyGen(e.to_string());
+        let (inner, raw) = match scheme {
+            SigScheme::Dilithium2 => {
+                let k = dilithium2::Keypair::generate(Some(&seed)).map_err(keygen)?;
+                let raw = k.public.to_bytes().to_vec();
+                (Inner::Dilithium2(Box::new(k)), raw)
+            }
+            SigScheme::MlDsa44 => {
+                let k = ml_dsa_44::Keypair::generate(Some(&seed)).map_err(keygen)?;
+                let raw = k.public.to_bytes().to_vec();
+                (Inner::MlDsa44(Box::new(k)), raw)
+            }
+            SigScheme::MlDsa65 => {
+                let k = ml_dsa_65::Keypair::generate(Some(&seed)).map_err(keygen)?;
+                let raw = k.public.to_bytes().to_vec();
+                (Inner::MlDsa65(Box::new(k)), raw)
+            }
+            SigScheme::MlDsa87 => {
+                let k = ml_dsa_87::Keypair::generate(Some(&seed)).map_err(keygen)?;
+                let raw = k.public.to_bytes().to_vec();
+                (Inner::MlDsa87(Box::new(k)), raw)
+            }
+        };
+        Ok(Keypair { seed, inner, public: PublicKey(encode(scheme, &raw)) })
     }
 
     pub fn generate() -> Keypair {
+        Keypair::generate_with(SigScheme::Dilithium2)
+    }
+
+    /// A random keypair of `scheme`.
+    pub fn generate_with(scheme: SigScheme) -> Keypair {
         use rand::RngCore;
         let mut seed = [0u8; SEED_LEN];
         rand::rngs::OsRng.fill_bytes(&mut seed);
-        Keypair::from_seed(seed).expect("random seed is valid")
+        Keypair::from_seed_with(scheme, seed).expect("random seed is valid")
+    }
+
+    pub fn scheme(&self) -> SigScheme {
+        match self.inner {
+            Inner::Dilithium2(_) => SigScheme::Dilithium2,
+            Inner::MlDsa44(_) => SigScheme::MlDsa44,
+            Inner::MlDsa65(_) => SigScheme::MlDsa65,
+            Inner::MlDsa87(_) => SigScheme::MlDsa87,
+        }
     }
 
     pub fn seed(&self) -> &[u8; SEED_LEN] {
@@ -300,7 +602,15 @@ impl Keypair {
     }
 
     pub fn sign(&self, msg: &[u8]) -> Signature {
-        Signature(self.inner.sign(msg).to_vec())
+        // The context is 12 bytes, under FIPS 204's 255, so ML-DSA signing cannot refuse.
+        const CTX: &str = "the context is shorter than 256 bytes";
+        let raw = match &self.inner {
+            Inner::Dilithium2(k) => k.sign(msg).to_vec(),
+            Inner::MlDsa44(k) => k.sign(msg, Some(ML_DSA_CONTEXT), RandomMode::Deterministic).expect(CTX).to_vec(),
+            Inner::MlDsa65(k) => k.sign(msg, Some(ML_DSA_CONTEXT), RandomMode::Deterministic).expect(CTX).to_vec(),
+            Inner::MlDsa87(k) => k.sign(msg, Some(ML_DSA_CONTEXT), RandomMode::Deterministic).expect(CTX).to_vec(),
+        };
+        Signature(encode(self.scheme(), &raw))
     }
 
     /// Derive a 32-byte secret for a sub-purpose (e.g. the libp2p identity key).
@@ -516,6 +826,151 @@ mod tests {
         assert!(js.starts_with("\""));
         let pk3: PublicKey = serde_json::from_str(&js).unwrap();
         assert_eq!(pk, pk3);
+    }
+
+    // ── scheme-tagged keys and signatures (issue #213) ──────────────────────────────────────
+
+    /// The legacy encoding, pinned: the seed `[7; 32]` key and its signature over `b"rand"` are
+    /// the crate's own round-3 Dilithium2 bytes, untagged, and hash to these values — what every
+    /// chain-22 key, address and signature was before scheme tags existed.
+    #[test]
+    fn legacy_dilithium2_bytes_are_pinned() {
+        let kp = Keypair::from_seed([7u8; 32]).unwrap();
+        assert_eq!(kp.scheme(), SigScheme::Dilithium2);
+        let raw = dilithium2::Keypair::generate(Some(&[7u8; 32])).unwrap();
+        assert_eq!(kp.public_key().as_bytes(), &raw.public.to_bytes()[..], "no tag on a legacy key");
+        let sig = kp.sign(b"rand");
+        assert_eq!(sig.as_bytes(), &raw.sign(b"rand")[..], "no tag on a legacy signature");
+        assert_eq!((kp.public_key().as_bytes().len(), sig.as_bytes().len()), (PUBLIC_KEY_LEN, SIGNATURE_LEN));
+        assert_eq!(Hash::digest(kp.public_key().as_bytes()).to_hex(), LEGACY_PK_BLAKE3);
+        assert_eq!(Hash::digest(sig.as_bytes()).to_hex(), LEGACY_SIG_BLAKE3);
+        assert_eq!(kp.address().to_base58(), LEGACY_ADDRESS);
+        let bin = bincode::serialize(&(kp.public_key(), &sig)).unwrap();
+        assert_eq!(&bin[..8], &(PUBLIC_KEY_LEN as u64).to_le_bytes());
+        assert_eq!(&bin[8 + PUBLIC_KEY_LEN..16 + PUBLIC_KEY_LEN], &(SIGNATURE_LEN as u64).to_le_bytes());
+        assert_eq!(kp.public_key().scheme(), Some(SigScheme::Dilithium2));
+        assert_eq!(sig.scheme(), Some(SigScheme::Dilithium2));
+    }
+
+    const LEGACY_PK_BLAKE3: &str = "d6c1d99fc1505a7940649225d556df1084c0fb3fc1128cb5377f8e3ee6ba269c";
+    const LEGACY_SIG_BLAKE3: &str = "9276ec3c38d1d5aff23be915a1720444f5a46aa78d2bae71ae56a890956e74aa";
+    const LEGACY_ADDRESS: &str = "GmQtLgbbDKKtEcWi4FZ4gY11UuNaLv5156AZxeR5KAaa";
+
+    /// Every scheme's lengths and ids, as Global Constraint 3 fixes them; no tagged length is a
+    /// legacy one; the maxima are ML-DSA-87's.
+    #[test]
+    fn scheme_ids_and_lengths() {
+        let table: Vec<_> = SigScheme::ALL.iter().map(|s| (s.id(), s.public_key_len(), s.signature_len())).collect();
+        assert_eq!(table, [(0x01, 1312, 2420), (0x02, 1313, 2421), (0x03, 1953, 3310), (0x04, 2593, 4628)]);
+        for s in SigScheme::ALL {
+            assert_eq!(SigScheme::from_id(s.id()), Some(s));
+            assert_eq!(s.to_string().parse::<SigScheme>(), Ok(s));
+            if !s.is_legacy() {
+                assert_ne!(s.public_key_len(), PUBLIC_KEY_LEN);
+                assert_ne!(s.signature_len(), SIGNATURE_LEN);
+            }
+        }
+        assert_eq!(SigScheme::from_id(0x20), None, "0x20 is reserved for the hybrid, not known yet");
+        assert_eq!((MAX_PUBLIC_KEY_LEN, MAX_SIGNATURE_LEN), (2593, 4628));
+    }
+
+    /// A tagged key and signature round-trip through `from_bytes`, hex, bincode and JSON, carry
+    /// their id in front, and verify; a key's address hashes the tag too, so it is not the
+    /// address of the same raw bytes under another scheme.
+    #[test]
+    fn tagged_encodings_round_trip_and_verify() {
+        for scheme in [SigScheme::MlDsa44, SigScheme::MlDsa65, SigScheme::MlDsa87] {
+            let kp = Keypair::from_seed_with(scheme, [9u8; 32]).unwrap();
+            let (pk, sig) = (kp.public_key().clone(), kp.sign(b"msg"));
+            assert_eq!(kp.scheme(), scheme);
+            assert_eq!((pk.as_bytes()[0], sig.as_bytes()[0]), (scheme.id(), scheme.id()));
+            assert_eq!((pk.as_bytes().len(), sig.as_bytes().len()), (scheme.public_key_len(), scheme.signature_len()));
+            assert_eq!((pk.scheme(), sig.scheme()), (Some(scheme), Some(scheme)));
+            assert_eq!(pk.raw().unwrap().len(), scheme.raw_public_key_len());
+            assert!(pk.parses());
+            assert!(pk.verify(b"msg", &sig));
+            assert!(!pk.verify(b"msh", &sig));
+            assert_eq!(PublicKey::from_bytes(pk.as_bytes()).unwrap(), pk);
+            assert_eq!(PublicKey::from_hex(&pk.to_hex()).unwrap(), pk);
+            assert_eq!(Signature::from_bytes(sig.as_bytes()).unwrap(), sig);
+            let bin = bincode::serialize(&(pk.clone(), sig.clone())).unwrap();
+            assert_eq!(bincode::deserialize::<(PublicKey, Signature)>(&bin).unwrap(), (pk.clone(), sig.clone()));
+            let js = serde_json::to_string(&(pk.clone(), sig.clone())).unwrap();
+            assert_eq!(serde_json::from_str::<(PublicKey, Signature)>(&js).unwrap(), (pk.clone(), sig.clone()));
+            assert_eq!(kp.sign(b"msg"), sig, "deterministic signing");
+            assert_ne!(pk.address(), Address(Hash::digest_domain(b"rand-address", pk.raw().unwrap()).0));
+            assert_eq!(Keypair::from_seed_with(scheme, [9u8; 32]).unwrap().public_key(), &pk, "deterministic from the seed");
+        }
+    }
+
+    /// A signature verifies only under a key of its own scheme: not under the same seed's key of
+    /// another scheme, not with its tag swapped for another's, and not stripped of its tag (an
+    /// ML-DSA-44 signature without the tag is 2 420 bytes — a "legacy" one, which fails).
+    #[test]
+    fn a_signature_never_crosses_schemes() {
+        let keys: Vec<Keypair> = SigScheme::ALL.iter().map(|s| Keypair::from_seed_with(*s, [5u8; 32]).unwrap()).collect();
+        for (i, signer) in keys.iter().enumerate() {
+            let sig = signer.sign(b"m");
+            for (j, other) in keys.iter().enumerate() {
+                assert_eq!(other.public_key().verify(b"m", &sig), i == j, "{} sig under {} key", signer.scheme(), other.scheme());
+            }
+        }
+        let k44 = &keys[1];
+        let s44 = k44.sign(b"m");
+        let stripped = Signature::from_bytes(&s44.as_bytes()[1..]).unwrap();
+        assert_eq!(stripped.scheme(), Some(SigScheme::Dilithium2));
+        assert!(!k44.public_key().verify(b"m", &stripped));
+        assert!(!keys[0].public_key().verify(b"m", &stripped));
+        let mut retagged = s44.as_bytes().to_vec();
+        retagged[0] = SigScheme::MlDsa65.id();
+        assert!(Signature::from_bytes(&retagged).is_err(), "ML-DSA-65's tag on ML-DSA-44's length is no encoding");
+    }
+
+    /// FIPS 204 pure mode under the context `randprotocol`: the raw signature verifies under the
+    /// crate's own ML-DSA verify with exactly that context — not with none, not with another — so
+    /// every ML-DSA signature here is domain-separated from any other use of the same key.
+    #[test]
+    fn ml_dsa_signs_under_the_randprotocol_context() {
+        let seed = [3u8; 32];
+        let k44 = Keypair::from_seed_with(SigScheme::MlDsa44, seed).unwrap();
+        let raw = ml_dsa_44::Keypair::generate(Some(&seed)).unwrap();
+        assert_eq!(k44.public_key().raw().unwrap(), &raw.public.to_bytes()[..]);
+        let sig = k44.sign(b"m");
+        let rs = &sig.as_bytes()[1..];
+        assert!(raw.verify(b"m", rs, Some(b"randprotocol")));
+        assert!(!raw.verify(b"m", rs, None));
+        assert!(!raw.verify(b"m", rs, Some(b"randprotocoL")));
+        let k65 = Keypair::from_seed_with(SigScheme::MlDsa65, seed).unwrap();
+        let raw65 = ml_dsa_65::Keypair::generate(Some(&seed)).unwrap();
+        let s65 = k65.sign(b"m");
+        assert!(raw65.verify(b"m", &s65.as_bytes()[1..], Some(ML_DSA_CONTEXT)) && !raw65.verify(b"m", &s65.as_bytes()[1..], None));
+        let k87 = Keypair::from_seed_with(SigScheme::MlDsa87, seed).unwrap();
+        let raw87 = ml_dsa_87::Keypair::generate(Some(&seed)).unwrap();
+        let s87 = k87.sign(b"m");
+        assert!(raw87.verify(b"m", &s87.as_bytes()[1..], Some(ML_DSA_CONTEXT)) && !raw87.verify(b"m", &s87.as_bytes()[1..], None));
+        // The crate's deterministic signature with the same context is ours byte for byte.
+        let det = raw.sign(b"m", Some(ML_DSA_CONTEXT), RandomMode::Deterministic).unwrap();
+        assert_eq!(rs, &det[..]);
+    }
+
+    /// Bytes that are no scheme's encoding: refused by `from_bytes` with the legacy length named,
+    /// `None` from `scheme()` when they arrive through serde, and never verify.
+    #[test]
+    fn malformed_encodings_have_no_scheme() {
+        for bad in [vec![], vec![0x02], vec![0x01; 1313], vec![0x05; 1313], vec![0x02; 1312 + 2], vec![0x20; 1953]] {
+            assert!(SigScheme::of_public_key(&bad).is_none(), "{} bytes", bad.len());
+            assert_eq!(
+                PublicKey::from_bytes(&bad),
+                Err(CryptoError::InvalidLength { kind: "public key", expected: PUBLIC_KEY_LEN, actual: bad.len() })
+            );
+        }
+        let junk: PublicKey = bincode::deserialize(&bincode::serialize(&vec![0x03u8; 1313]).unwrap()).unwrap();
+        assert_eq!(junk.scheme(), None);
+        assert!(!junk.parses());
+        let kp = Keypair::from_seed_with(SigScheme::MlDsa44, [1; 32]).unwrap();
+        assert!(!junk.verify(b"m", &kp.sign(b"m")));
+        assert!(Signature::from_bytes(&[0x02; 3310]).is_err(), "ML-DSA-65's length under ML-DSA-44's tag");
+        assert!(Signature::from_bytes(&[0x01; 2421]).is_err(), "the legacy id is never written as a tag");
     }
 
     #[test]

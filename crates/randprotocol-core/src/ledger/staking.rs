@@ -66,6 +66,31 @@ const _: () = assert!(EVIDENCE_EPOCHS < UNBONDING_EPOCHS, "evidence must land be
 /// harmed nobody.
 pub const MAX_EVIDENCE_BYTES: usize = 1 << 20;
 
+/// [`MAX_EVIDENCE_BYTES`] from the crypto-agility height on (issue #213): 2 MiB. An ML-DSA-87
+/// vote is about twice a Dilithium2 one, so two headers whose justify certificates hold
+/// [`MAX_VALIDATORS`] of them each (~1.46 MB, [`evidence_bound`]) no longer fit in 1 MiB.
+pub const MAX_EVIDENCE_BYTES_PQ: usize = 2 << 20;
+
+/// The most two signed headers can encode to when every vote and both proposer signatures are of
+/// the largest scheme: [`MAX_VALIDATORS`] votes a certificate (view, hash, two length prefixes,
+/// key, signature), the proposer's key and signature, and 4 KiB a header for the rest.
+pub const fn evidence_bound() -> usize {
+    use crate::crypto::{MAX_PUBLIC_KEY_LEN, MAX_SIGNATURE_LEN};
+    let vote = 8 + 32 + 8 + MAX_PUBLIC_KEY_LEN + 8 + MAX_SIGNATURE_LEN;
+    2 * (MAX_VALIDATORS * vote + MAX_PUBLIC_KEY_LEN + MAX_SIGNATURE_LEN + 4096)
+}
+const _: () = assert!(evidence_bound() <= MAX_EVIDENCE_BYTES_PQ, "a full ML-DSA-87 evidence pair must fit");
+
+/// The evidence cap in force: [`MAX_EVIDENCE_BYTES`] before the crypto-agility height,
+/// [`MAX_EVIDENCE_BYTES_PQ`] from it (`pq_active`, `PqPolicy::is_active` at the block).
+pub const fn max_evidence_bytes(pq_active: bool) -> usize {
+    if pq_active {
+        MAX_EVIDENCE_BYTES_PQ
+    } else {
+        MAX_EVIDENCE_BYTES
+    }
+}
+
 /// One row of the register (spec §8). `stake`, `pending` and `rewards` are token units like
 /// every other amount on this chain; they are the only amounts stored in the clear.
 ///
@@ -1153,7 +1178,8 @@ fn check_admit(
         return Err(NO_ADMISSION);
     }
     let len = candidate.as_bytes().len();
-    if len != crate::crypto::PUBLIC_KEY_LEN {
+    // Some scheme's key (issue #213); which scheme a validator may use is the policy's, earlier.
+    if candidate.scheme().is_none() {
         return Err(StakingError::BadCandidateKey { len }.into());
     }
     let address = candidate.address();

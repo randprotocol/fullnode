@@ -31,7 +31,7 @@
 //! replica is the authority, and a stale-looking message may still be the one it needs.
 use super::{HotStuff, PROPOSAL_VIEW_WINDOW};
 use crate::consensus::ConsensusMessage;
-use crate::crypto::{Address, Hash, PublicKey, Signature, PUBLIC_KEY_LEN};
+use crate::crypto::{Address, Hash, PublicKey, Signature};
 use crate::types::{BlockHeader, QuorumCertificate, Vote};
 
 /// What the gossip layer should do with a consensus message before the replica sees it.
@@ -47,14 +47,30 @@ pub enum GossipPrecheck {
     Reject(&'static str),
 }
 
-/// A key or signature of the fixed Dilithium2 size. Both types deserialize from any length
-/// (`serde_bytes_vec`), so a peer can hand us a 16 MiB "signature" that `verify` would only
-/// refuse after this node had forwarded it.
-fn well_formed(key: &PublicKey, sig: &Signature) -> bool {
-    key.as_bytes().len() == PUBLIC_KEY_LEN && sig.is_well_formed()
-}
-
 impl HotStuff {
+    /// The key and signature's shape (issue #213): one scheme's exact encodings, of the same
+    /// scheme — `Reject` otherwise, on every replica — and a scheme a validator may use at this
+    /// replica's next height, which is `Ignore` when only the height is short of the activation
+    /// (a replica further along takes it) and `Reject` when this build allows the scheme to
+    /// validators at no height. Both types deserialize from any length (`serde_bytes_vec`), so a
+    /// peer can hand us a 16 MiB "signature" that `verify` would only refuse after this node had
+    /// forwarded it; every encoding this admits is at most `MAX_PUBLIC_KEY_LEN` /
+    /// `MAX_SIGNATURE_LEN`. Under an unscheduled policy it is exactly the old rule: a 1 312-byte
+    /// key and a 2 420-byte signature, `Reject` otherwise. `None` is "go on".
+    fn scheme_precheck(&self, key: &PublicKey, sig: &Signature, malformed: &'static str) -> Option<GossipPrecheck> {
+        let Some(scheme) = key.scheme().filter(|s| sig.scheme() == Some(*s)) else {
+            return Some(GossipPrecheck::Reject(malformed));
+        };
+        let policy = self.tip_ledger().pq_policy();
+        if !policy.allowed(crate::pq_policy::KeyRole::Validator, scheme, u64::MAX) {
+            return Some(GossipPrecheck::Reject(malformed));
+        }
+        if !self.validator_scheme_allowed(key, sig) {
+            return Some(GossipPrecheck::Ignore("a validator key scheme not active at this replica's height"));
+        }
+        None
+    }
+
     /// Every validator set this replica knows: the current set, the recorded epoch sets and the
     /// sets derived for blocks in its tree — the same union `check_orphan` admits a proposer
     /// from. Calls `f` on each until it returns `true`.
@@ -101,8 +117,8 @@ impl HotStuff {
             return GossipPrecheck::Ignore("certificate carries more votes than any known set has validators");
         }
         for v in &qc.votes {
-            if !well_formed(&v.voter, &v.signature) {
-                return GossipPrecheck::Reject("certificate vote with a malformed key or signature");
+            if let Some(verdict) = self.scheme_precheck(&v.voter, &v.signature, "certificate vote with a malformed key or signature") {
+                return verdict;
             }
             if v.view != qc.view || v.block_hash != qc.block_hash {
                 return GossipPrecheck::Reject("certificate vote for another view or block");
@@ -118,8 +134,8 @@ impl HotStuff {
         match msg {
             ConsensusMessage::Vote(v) => self.precheck_vote(v),
             ConsensusMessage::NewView(nv) => {
-                if !well_formed(&nv.sender, &nv.signature) {
-                    return GossipPrecheck::Reject("new view with a malformed key or signature");
+                if let Some(verdict) = self.scheme_precheck(&nv.sender, &nv.signature, "new view with a malformed key or signature") {
+                    return verdict;
                 }
                 // `on_new_view`'s own staleness and range: it returns before counting either.
                 if nv.view < self.view {
@@ -144,8 +160,8 @@ impl HotStuff {
                 GossipPrecheck::Accept
             }
             ConsensusMessage::Proposal(block) => {
-                if !well_formed(&block.header.proposer, &block.signature) {
-                    return GossipPrecheck::Reject("proposal with a malformed key or signature");
+                if let Some(verdict) = self.scheme_precheck(&block.header.proposer, &block.signature, "proposal with a malformed key or signature") {
+                    return verdict;
                 }
                 // The block rules `apply_block_for_sync` refuses on without state, and that no
                 // replica's progress changes: the transaction count and the genesis byte cap.
@@ -211,8 +227,8 @@ impl HotStuff {
     /// stale proposal is Reject in compact form where the full form would say Ignore — by design:
     /// a list that does not match its own signed header is malformed whatever the replica's state.
     pub fn precheck_compact(&self, header: &BlockHeader, signature: &Signature, tx_hashes: &[Hash]) -> GossipPrecheck {
-        if !well_formed(&header.proposer, signature) {
-            return GossipPrecheck::Reject("proposal with a malformed key or signature");
+        if let Some(verdict) = self.scheme_precheck(&header.proposer, signature, "proposal with a malformed key or signature") {
+            return verdict;
         }
         if tx_hashes.len() > crate::gas::MAX_BLOCK_TXS {
             return GossipPrecheck::Reject("proposal over the block's transaction cap");
@@ -248,8 +264,8 @@ impl HotStuff {
     }
 
     fn precheck_vote(&self, v: &Vote) -> GossipPrecheck {
-        if !well_formed(&v.voter, &v.signature) {
-            return GossipPrecheck::Reject("vote with a malformed key or signature");
+        if let Some(verdict) = self.scheme_precheck(&v.voter, &v.signature, "vote with a malformed key or signature") {
+            return verdict;
         }
         // `on_vote`'s own windows, which it answers with "ignored", not an error: a stale vote
         // (under the high QC, or two views back) and one past the proposal window (CONS-1).

@@ -6,6 +6,32 @@ invariants, and known traps.
 
 ## Project memory (state as of 2026-11-08)
 
+### Crypto agility, issue #213 (2026-12-01, branch `feat/pq-agility`, not merged; nothing activates)
+
+`PublicKey` / `Signature` are scheme-tagged (`crypto::SigScheme`; `docs/pq-schemes.md`). An
+exactly 1 312 / 2 420-byte value is legacy round-3 Dilithium2 (id `0x01`, never tagged). Every
+other scheme is `id ‖ raw`: ML-DSA-44/65/87 are `0x02`/`0x03`/`0x04`, FIPS 204 pure mode,
+`ctx = "randprotocol"`, deterministic. `0x20` is reserved for the hybrid (Task 3). A signature
+verifies only under its own scheme. The role policy is `pq_policy` (`KeyRole`, `PqPolicy`,
+`check_transaction`, `check_genesis`), behind **`PQ_AGILITY_HEIGHT = None`**. It is held in
+`Ledger::pq_policy` (set by `Genesis::build[_with_policy]`, restored by `reload_ledger`, outside
+the root and equality).
+
+- With the height unset, nothing consensus-visible moves. The policy refuses only tagged keys and
+  signatures, which a length rule or a verify refused anyway. Bytes that belong to no scheme are
+  left to their old rule, with their old error. **Exception kept on purpose:** a `PerpDeposit`
+  trading key (unsigned, any bytes accepted on chain 22) is checked only from activation.
+- The length rules (`check_signers`, `check_public_key`, `check_admit`, vesting, bridge
+  rotations, possession, PQ rule 3, `genesis::check_bridge`) now accept any scheme's encoding.
+  The policy, which runs first in `validate_inner` and at the head of `Mempool::precheck`, is
+  what keeps tagged keys out before activation.
+- Variable-length tagged keys make several **fixed-layout preimages** ambiguous in principle:
+  `bridge::gov` rotate messages, `multisig::account_id` and vesting/multisig state bytes
+  concatenate keys without lengths. This is harmless while every key is 1 312 bytes. Fix it
+  before any activation (length-prefix tagged keys from the height).
+- `SlashEquivocation`'s cap is `staking::max_evidence_bytes(pq_active)`: 1 MiB, or 2 MiB from
+  the height.
+
 ### v0.8.9: the hardening fork, chain 22 block 900 000 (monorepo #93, #94, #98, #100; 2026-11-29, branch `fix/atk-consensus-hardening`, PR #206; not tagged, signed or rolled as of this writing)
 
 Seven rule changes behind ONE activation height, the open-mint fork's twin:

@@ -1324,6 +1324,13 @@ impl Mempool {
         ledger: &Ledger,
         executor: &dyn ConfidentialExecutor,
     ) -> Result<Claims, MempoolError> {
+        // Crypto agility (issue #213) first: a key or signature of a scheme its role may not use
+        // at the tip is refused here, on the loop, before any gate that decodes a proof and long
+        // before the verify worker — the ledger's own first rule (`Ledger::validate`), at the
+        // same height. Not a byte verdict (an activation height makes the same bytes valid
+        // later), so `admission::is_permanent` leaves it uncached.
+        randprotocol_core::pq_policy::check_transaction(&ledger.pq_policy(), tx, ledger.height())
+            .map_err(|e| MempoolError::Invalid(e.into()))?;
         self.state_proof_tier_gate(tx, executor)?;
         Self::state_proof_payout_gate(tx, ledger)?;
         self.multisig_create_gate(tx, ledger)?;
@@ -5736,6 +5743,45 @@ mod tests {
     }
 
     // ---- Private multisig phase 4: a multisig auth proof waits for the key (spec §3.5) ----------
+
+    /// Crypto agility (issue #213): admission refuses a key or signature of a scheme its role
+    /// may not use at the tip as the first thing `precheck` decides — before every gate that
+    /// decodes a proof and before the verify worker sees the transaction — with the ledger's own
+    /// verdict, which `insert` (the ledger's `validate`) gives too. Under an activated policy the
+    /// same transaction is not refused for its scheme. Not cached: the height makes it valid.
+    #[test]
+    fn admission_refuses_a_disallowed_scheme_before_verifying() {
+        use randprotocol_core::crypto::{Keypair, SigScheme};
+        use randprotocol_core::pq_policy::{KeyRole, PqPolicy, PqPolicyError};
+        let mut l = ledger();
+        let pq = Keypair::from_seed_with(SigScheme::MlDsa65, [0x31; 32]).unwrap();
+        let mut tx = fixtures::bundle_tx(&l, [nf(1), nf(2)], [cm(1), cm(2)], fixtures::bundle_fee());
+        tx.action = Action::CreateMultisig { salt: [1; 32], signers: vec![pq.public_key().clone()], threshold: 1 };
+        let refused = MempoolError::Invalid(TxError::SchemeNotAllowed(PqPolicyError::NotAllowed {
+            role: KeyRole::MultisigSigner,
+            scheme: SigScheme::MlDsa65,
+            carrier: randprotocol_core::pq_policy::Carrier::Key,
+            height: l.height(),
+        }));
+        assert_eq!(Mempool::new(10).precheck(&tx, &l, &StubExecutor).unwrap_err(), refused);
+        assert_eq!(Mempool::new(10).insert(tx.clone(), &l, &StubExecutor).unwrap_err(), refused);
+        assert!(!crate::admission::is_permanent(&TxError::SchemeNotAllowed(PqPolicyError::NotAllowed {
+            role: KeyRole::MultisigSigner,
+            scheme: SigScheme::MlDsa65,
+            carrier: randprotocol_core::pq_policy::Carrier::Key,
+            height: 0,
+        })));
+        // A faucet mint signed by an ML-DSA-65 key, likewise.
+        let mint = fixtures::mint_tx(l.chain_id(), [5; 8], 1, &pq);
+        assert!(matches!(
+            Mempool::new(10).precheck(&mint, &l, &StubExecutor),
+            Err(MempoolError::Invalid(TxError::SchemeNotAllowed(PqPolicyError::NotAllowed { role: KeyRole::Validator, .. })))
+        ));
+        // Activated at the tip, the scheme is no longer the refusal (whatever else is).
+        l.set_pq_policy(PqPolicy::with_activation(Some(0)));
+        let r = Mempool::new(10).precheck(&tx, &l, &StubExecutor);
+        assert!(!matches!(r, Err(MempoolError::Invalid(TxError::SchemeNotAllowed(_)))), "{r:?}");
+    }
 
     mod msauth_warming {
         use super::*;

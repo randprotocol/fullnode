@@ -608,6 +608,9 @@ pub const FRI_PROFILES: [&str; 2] = ["production", "test"];
 pub enum GenesisError {
     #[error("no validators")]
     NoValidators,
+    /// Crypto agility (issue #213): a seeded key of a scheme its role may not use at height 0.
+    #[error("{0}")]
+    SchemeNotAllowed(#[from] crate::pq_policy::PqPolicyError),
     #[error("validator {0} has zero stake")]
     ZeroStake(Address),
     #[error("validator {addr} stake {stake} is below the minimum {min}")]
@@ -931,9 +934,18 @@ impl Genesis {
     /// calls this first; a caller that only wants to know whether a genesis file is well-formed,
     /// without paying for a ledger, can call it directly.
     pub fn validate(&self) -> Result<(), GenesisError> {
+        self.validate_with_policy(&crate::pq_policy::PqPolicy::current())
+    }
+
+    /// [`Self::validate`] under the scheme policy `policy` (issue #213) instead of this build's —
+    /// a devnet's or a test's.
+    pub fn validate_with_policy(&self, policy: &crate::pq_policy::PqPolicy) -> Result<(), GenesisError> {
         if self.validators.is_empty() {
             return Err(GenesisError::NoValidators);
         }
+        // Crypto agility (issue #213): every key the file seeds is of a scheme its role may use
+        // at the genesis block — Dilithium2 only unless the policy is active at height 0.
+        crate::pq_policy::check_genesis(policy, self)?;
         if !FRI_PROFILES.contains(&self.fri_profile.as_str()) {
             return Err(GenesisError::BadFriProfile(self.fri_profile.clone()));
         }
@@ -1275,7 +1287,18 @@ impl Genesis {
     }
 
     pub fn build(&self, executor: &dyn ConfidentialExecutor) -> Result<GenesisState, GenesisError> {
-        self.validate()?;
+        self.build_with_policy(executor, crate::pq_policy::PqPolicy::current())
+    }
+
+    /// [`Self::build`] under the scheme policy `policy` (issue #213) instead of this build's
+    /// [`crate::pq_policy::PQ_AGILITY_HEIGHT`]: the file is validated under it and the ledger runs
+    /// with it. A devnet that activates a second scheme, and the tests that model one.
+    pub fn build_with_policy(
+        &self,
+        executor: &dyn ConfidentialExecutor,
+        policy: crate::pq_policy::PqPolicy,
+    ) -> Result<GenesisState, GenesisError> {
+        self.validate_with_policy(&policy)?;
         // The register (spec §8) is what genesis actually seeds; the validator set for epoch 0
         // is derived from it at the `ValidatorSet` boundary, where the stake widens again.
         let mut register: BTreeMap<Address, ValidatorEntry> = BTreeMap::new();
@@ -1956,6 +1979,7 @@ impl Genesis {
         // And the hardening fork's height (monorepo #93, #94, #98, #100), the same way: this
         // build's table by genesis hash, `None` while the chain's height is not chosen.
         ledger.set_hardening_from(crate::ledger::staking::hardening_activation(&block.hash().to_hex()));
+        ledger.set_pq_policy(policy);
         Ok(GenesisState {
             chain_id: self.chain_id,
             faucet: self.faucet,
@@ -2020,7 +2044,7 @@ fn check_bridge(cfg: &BridgeConfig) -> Result<(), GenesisError> {
         ));
     }
     if let Some((i, k)) =
-        cfg.pq_guardians.iter().enumerate().find(|(_, k)| k.as_bytes().len() != crate::bridge::PQ_PUBLIC_KEY_LEN)
+        cfg.pq_guardians.iter().enumerate().find(|(_, k)| k.scheme().is_none())
     {
         return bad(format!(
             "pq_guardians[{i}] is {} bytes, not a Dilithium2 public key's {}",
@@ -2039,7 +2063,7 @@ fn check_bridge(cfg: &BridgeConfig) -> Result<(), GenesisError> {
     let Some(pause_key) = &cfg.pause_key else {
         return bad("no pause_key: a bridged chain needs the key that can pause minting".into());
     };
-    if pause_key.as_bytes().len() != crate::bridge::PQ_PUBLIC_KEY_LEN {
+    if pause_key.scheme().is_none() {
         return bad(format!(
             "pause_key is {} bytes, not a Dilithium2 public key's {}",
             pause_key.as_bytes().len(),
@@ -6372,5 +6396,51 @@ mod tests {
         let mut upper = g.clone();
         upper.hc_auth_multisig = Some(word8_to_hex(&[23; 8]).to_uppercase());
         assert_eq!(build(&upper).hash(), with.hash());
+    }
+
+    /// Crypto agility (issue #213): a genesis may seed only keys its role may use at height 0 —
+    /// an ML-DSA-65 validator or pause key is refused under this build's (unscheduled) policy and
+    /// under one activating later, and builds under one active from block 0, whose ledger then
+    /// runs with that policy. The policy is outside the genesis hash, like the hardening height.
+    #[test]
+    fn genesis_keys_are_held_to_the_scheme_policy_at_height_0() {
+        use crate::crypto::SigScheme;
+        use crate::pq_policy::{KeyRole, PqPolicy, PqPolicyError};
+        let pq = |seed: u8| Keypair::from_seed_with(SigScheme::MlDsa65, [seed; 32]).unwrap().public_key().clone();
+        let mut g = genesis(3);
+        g.validators[2].public_key = pq(3);
+        let later = PqPolicy::with_activation(Some(1));
+        for policy in [PqPolicy::current(), later] {
+            match g.build_with_policy(&StubExecutor, policy) {
+                Err(GenesisError::SchemeNotAllowed(PqPolicyError::NotAllowed { role, scheme, height, .. })) => {
+                    assert_eq!((role, scheme, height), (KeyRole::Validator, SigScheme::MlDsa65, 0));
+                }
+                other => panic!("{policy:?}: {:?}", other.map(|s| s.hash())),
+            }
+        }
+        assert!(matches!(g.validate(), Err(GenesisError::SchemeNotAllowed(_))), "validate is this build's policy");
+        let active = PqPolicy::with_activation(Some(0));
+        let built = g.build_with_policy(&StubExecutor, active).unwrap();
+        assert_eq!(built.ledger.pq_policy(), active);
+        assert_eq!(build(&genesis(3)).ledger.pq_policy(), PqPolicy::current());
+
+        let mut bridged = genesis(1);
+        bridged.faucet = false;
+        bridged.bridge = Some(bridge_cfg());
+        bridged.tokens = Some(TokensConfig {
+            registration_fee: MIN_REGISTRATION_FEE,
+            tokens: vec![],
+            mint_cap_per_day: 1,
+            max_tokens: None,
+            burn_registration_fee: None,
+            bound_note_value: None,
+            incremental_root: None,
+        });
+        bridged.bridge.as_mut().unwrap().pause_key = Some(pq(0x7f));
+        assert!(matches!(
+            bridged.validate(),
+            Err(GenesisError::SchemeNotAllowed(PqPolicyError::NotAllowed { role: KeyRole::PauseKey, .. }))
+        ));
+        assert!(bridged.validate_with_policy(&active).is_ok(), "{:?}", bridged.validate_with_policy(&active));
     }
 }

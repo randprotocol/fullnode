@@ -264,6 +264,10 @@ pub enum TxError {
     /// its user which upgrade it is waiting for rather than "invalid transaction".
     #[error("{0}")]
     UnsupportedAction(&'static str),
+    /// Crypto agility (issue #213): a key or signature of a scheme its role may not use at this
+    /// height ([`crate::pq_policy::check_transaction`]).
+    #[error("{0}")]
+    SchemeNotAllowed(#[from] crate::pq_policy::PqPolicyError),
     #[error("invalid proof: {0}")]
     InvalidProof(ConfidentialError),
     #[error("the bundle's digest is not what its proof published")]
@@ -850,6 +854,12 @@ pub struct Ledger {
     /// restored by `reload_ledger`, outside the state root and equality. `None` on every chain
     /// whose height is not set; chain 22's is block 900 000 (v0.8.9).
     hardening_from: Option<u64>,
+    /// Crypto agility (issue #213): the scheme policy — which signature scheme each key role may
+    /// use from which height ([`crate::pq_policy`]). `hardening_from`'s twin: this build's
+    /// [`crate::pq_policy::PQ_AGILITY_HEIGHT`], set by `Genesis::build`, restored by
+    /// `reload_ledger`, outside the state root and equality. Unscheduled on every chain today:
+    /// Dilithium2 only.
+    pq_policy: crate::pq_policy::PqPolicy,
     /// Issue #168: genesis `program_state.reference_block_window` — how many closed blocks an
     /// `InvokeAt` may name as its reference block; 0, chain 21 and every chain cut before the
     /// field, is off. A parameter like `refuse_panicked_invokes`: outside the state root and
@@ -1049,6 +1059,7 @@ impl Ledger {
             refuse_panicked_invokes: false,
             open_mint_from: None,
             hardening_from: None,
+            pq_policy: crate::pq_policy::PqPolicy::current(),
             reference_block_window: 0,
             block_facts: VecDeque::new(),
             proof_window_blocks: None,
@@ -1129,6 +1140,7 @@ impl Ledger {
             refuse_panicked_invokes: false,
             open_mint_from: None,
             hardening_from: None,
+            pq_policy: crate::pq_policy::PqPolicy::current(),
             reference_block_window: 0,
             block_facts: VecDeque::new(),
             proof_window_blocks: None,
@@ -2071,6 +2083,17 @@ impl Ledger {
         self.hardening_from = height;
     }
 
+    /// The scheme policy this ledger runs with (issue #213, [`crate::pq_policy`]).
+    pub fn pq_policy(&self) -> crate::pq_policy::PqPolicy {
+        self.pq_policy
+    }
+
+    /// Set by `Genesis::build` from [`crate::pq_policy::PqPolicy::current`], and by
+    /// `reload_ledger` on every restart; a devnet or a test sets its own activation.
+    pub fn set_pq_policy(&mut self, policy: crate::pq_policy::PqPolicy) {
+        self.pq_policy = policy;
+    }
+
     /// Whether the block being applied (`height`) is at or past the hardening fork's height
     /// (monorepo #93, #94, #98, #100; the rules are listed at `staking::HARDENING_ACTIVATIONS`).
     /// `false` on every chain without an activation, where nothing the fork adds is read.
@@ -2834,6 +2857,11 @@ impl Ledger {
         if encoded_len > self.max_block_bytes {
             return Err(TxError::TransactionTooLarge { size: encoded_len, max: self.max_block_bytes });
         }
+        // Crypto agility (issue #213): every key and signature the transaction carries must be of
+        // a scheme its role may use at this height — before any signature or proof work. Under
+        // an unscheduled policy this refuses only what a verify or a length rule below refused
+        // anyway (every key in state is Dilithium2), so no chain-22 verdict moves.
+        crate::pq_policy::check_transaction(&self.pq_policy, tx, self.height)?;
         // HB-3: room in the commitment tree for every leaf this transaction may append — a
         // bundle's four, plus the one note the ledger derives for a withdraw, an attestation, a
         // mint, a claim or an aggregate payout ([`MAX_LEAVES_PER_TX`]) — before anything is
@@ -2928,8 +2956,11 @@ impl Ledger {
             }
             // Audit v6, STAKE-1: two headers with their certificates, and no more (a byte length,
             // before either signature is looked at).
-            Action::SlashEquivocation { .. } if encoded_len > staking::MAX_EVIDENCE_BYTES => {
-                return Err(StakingError::EvidenceTooLarge { size: encoded_len, max: staking::MAX_EVIDENCE_BYTES }.into())
+            // Issue #213: from the crypto-agility height the cap is sized for ML-DSA-87 votes
+            // (`staking::max_evidence_bytes`); below it, 1 MiB as ever.
+            Action::SlashEquivocation { .. } if encoded_len > staking::max_evidence_bytes(self.pq_policy.is_active(self.height)) => {
+                let max = staking::max_evidence_bytes(self.pq_policy.is_active(self.height));
+                return Err(StakingError::EvidenceTooLarge { size: encoded_len, max }.into())
             }
             _ => {}
         }

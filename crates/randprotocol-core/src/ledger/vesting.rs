@@ -138,7 +138,7 @@ impl VestingConfig {
             if e.start_ms.checked_add(e.cliff_ms).and_then(|c| c.checked_add(e.linear_ms)).is_none() {
                 return Err(format!("entry {id}: start + cliff + linear overflows"));
             }
-            if e.beneficiary.as_bytes().len() != PUBLIC_KEY_LEN {
+            if e.beneficiary.scheme().is_none() {
                 return Err(format!("entry {id}: beneficiary key is not a Dilithium2 public key"));
             }
             // Audit v6, STAKE-3: a revocable entry names who may revoke (a threshold of distinct
@@ -152,7 +152,7 @@ impl VestingConfig {
                     return Err(format!("entry {id}: {} revokers, at most {MAX_REVOKERS}", e.revokers.len()));
                 }
                 for (i, r) in e.revokers.iter().enumerate() {
-                    if r.as_bytes().len() != PUBLIC_KEY_LEN {
+                    if r.scheme().is_none() {
                         return Err(format!("entry {id}: revoker key {i} is not a Dilithium2 public key"));
                     }
                     if r == &e.beneficiary {

@@ -20,7 +20,8 @@
 //! 1. `quorum(n) <= len <= n`, `n = pq_guardians.len()` — [`BridgeError::PqNoQuorum`];
 //! 2. indices strictly increasing — [`BridgeError::PqIndexOrder`] — and each `< n` —
 //!    [`BridgeError::PqIndexOutOfRange`];
-//! 3. every signature exactly [`PQ_SIGNATURE_LEN`] bytes — [`BridgeError::PqBadSignatureLength`];
+//! 3. every signature exactly [`PQ_SIGNATURE_LEN`] bytes (or, issue #213, the exact encoding of
+//!    another scheme's signature, `crate::crypto::SigScheme`) — [`BridgeError::PqBadSignatureLength`];
 //! 4. every signature verifies `M` under `pq_guardians[index]` — [`BridgeError::PqBadSignature`];
 //! 5. the PQ signer indices are counted on their own, independent of the ECDSA signers'.
 //!
@@ -36,10 +37,12 @@ use crate::crypto::{Keypair, PublicKey, Signature};
 /// The co-signature's domain tag: the first 23 bytes of `M`, ASCII, no terminator.
 pub const PQ_COSIGN_DOMAIN: &[u8] = b"rand-bridge-pq-cosign-1";
 
-/// A Dilithium2 signature's exact length (rule 3).
+/// A legacy Dilithium2 signature's exact length (rule 3; a tagged scheme's is
+/// `SigScheme::signature_len`).
 pub const PQ_SIGNATURE_LEN: usize = crate::crypto::SIGNATURE_LEN;
 
-/// A Dilithium2 public key's exact length, which genesis holds every `pq_guardians` entry to.
+/// A legacy Dilithium2 public key's exact length (a tagged scheme's is
+/// `SigScheme::public_key_len`; genesis holds every `pq_guardians` entry to some scheme's).
 pub const PQ_PUBLIC_KEY_LEN: usize = crate::crypto::PUBLIC_KEY_LEN;
 
 /// One co-signature: the guardian's position in `bridge.pq_guardians`, and its Dilithium2
@@ -87,7 +90,10 @@ pub fn check_pq_structure(sigs: &[PqSignature], n: usize) -> Result<(), BridgeEr
     if let Some(s) = sigs.iter().find(|s| s.index as usize >= n) {
         return Err(BridgeError::PqIndexOutOfRange { index: s.index, n });
     }
-    if let Some(s) = sigs.iter().find(|s| s.signature.len() != PQ_SIGNATURE_LEN) {
+    // Issue #213: "exactly a signature's length" is any scheme's encoding (a legacy Dilithium2
+    // signature is exactly [`PQ_SIGNATURE_LEN`]); which scheme a guardian may sign with at a height
+    // is `pq_policy::check_transaction`'s, ahead of this, and the scheme must be the key's (rule 4).
+    if let Some(s) = sigs.iter().find(|s| crate::crypto::SigScheme::of_signature(&s.signature).is_none()) {
         return Err(BridgeError::PqBadSignatureLength { index: s.index, len: s.signature.len() });
     }
     Ok(())

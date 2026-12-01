@@ -14,7 +14,6 @@
 //! actions (create, deposit, pay, rotate) and `still_applies`, the pool's selection-time re-check.
 
 use crate::crypto::{merkle_root, Hash, PublicKey, PUBLIC_KEY_LEN};
-use crystals_dilithium::dilithium2;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -101,8 +100,9 @@ pub fn check_signers(signers: &[PublicKey], threshold: u8) -> Result<(), String>
         // signature is checked: a key it does not take could never verify anything, so an account
         // listing one is refused at creation rather than funded and then unspendable. A Dilithium2
         // public key is `ρ ‖ packed t1` with no structure past its length, so this is the whole
-        // of what a parse can refuse.
-        if k.as_bytes().len() != PUBLIC_KEY_LEN || dilithium2::PublicKey::from_bytes(k.as_bytes()).is_err() {
+        // of what a parse can refuse. Issue #213: the parse of the key's own scheme
+        // (`PublicKey::parses`); which scheme a signer may use is `pq_policy`'s, earlier.
+        if !k.parses() {
             return Err(format!("signer {i} does not parse as a Dilithium2 public key"));
         }
         if signers[..i].contains(k) {

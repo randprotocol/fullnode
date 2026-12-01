@@ -12,7 +12,17 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
 
 ## Unreleased
 
-Nothing yet.
+- **Crypto agility: scheme-tagged keys and signatures** (issue #213;
+  [`docs/pq-schemes.md`](docs/pq-schemes.md)). `PublicKey` and `Signature` carry a scheme:
+  1 312 / 2 420 bytes are legacy round-3 Dilithium2 (`0x01`, never tagged). Every other scheme is
+  `scheme_id ‖ raw`: ML-DSA-44 `0x02`, ML-DSA-65 `0x03` and ML-DSA-87 `0x04` (FIPS 204, context
+  `randprotocol`, deterministic). A signature verifies only under a key of its own scheme. A
+  role policy (`pq_policy`: validator, guardian, pause key, multisig signer, msauth signer,
+  account, aggregator, peer binding) is enforced in ledger validity, admission, genesis, HotStuff
+  messages and peer bindings, behind **`PQ_AGILITY_HEIGHT`, unset**. Until it is set, only
+  Dilithium2 is allowed anywhere, and chain-22 keys, signatures, addresses, transaction ids,
+  blocks and state roots are byte-identical. From the height, every role but the msauth signer
+  takes ML-DSA, and the `SlashEquivocation` cap rises to 2 MiB.
 
 ## v0.8.9 — 2026-11-29 (chain 22, **fork at block 900 000**: the hardening fork; same genesis, rolled host by host before the height)
 

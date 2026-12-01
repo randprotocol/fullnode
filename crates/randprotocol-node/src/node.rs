@@ -281,6 +281,9 @@ pub fn reload_ledger_from(
     // And the hardening fork's height (`staking::HARDENING_ACTIVATIONS`, the same table shape):
     // a node that came back without it would apply, from that height, what its peers refuse.
     ledger.set_hardening_from(gs.ledger.hardening_from());
+    // And the scheme policy (issue #213; `pq_policy::PQ_AGILITY_HEIGHT`): a node that came back
+    // without it would refuse, from the activation height, every ML-DSA key its peers admit.
+    ledger.set_pq_policy(gs.ledger.pq_policy());
     // And the proof window (issue #118; genesis `proof_window_blocks`), with the anchor rows past
     // the 256 `load_ledger` reads: a node that came back at 256 would refuse every bundle whose
     // anchor or `time` is older than that and inside the genesis window — applied by its peers,
@@ -4684,6 +4687,8 @@ impl Node {
                         &mut self.peers.entry(id.propagation_source).or_default().binding_bucket,
                         &self.binding_limiter,
                         |a| hs.knows_validator(a),
+                        &hs.tip_ledger().pq_policy(),
+                        hs.tip_ledger().height().saturating_add(1),
                         &b,
                         Instant::now(),
                         now_ms(),

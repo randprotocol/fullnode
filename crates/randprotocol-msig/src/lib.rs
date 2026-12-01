@@ -55,6 +55,7 @@ pub const PROPOSAL_VERSION: u32 = 1;
 pub const PK_BYTES: usize = 1312;
 /// A Dilithium2 signature.
 pub const SIG_BYTES: usize = 2420;
+const _: () = assert!(PK_BYTES == randprotocol_core::crypto::PUBLIC_KEY_LEN && SIG_BYTES == randprotocol_core::crypto::SIGNATURE_LEN);
 
 const CHECKED: &str = "a checked policy (Policy::check)";
 
@@ -310,6 +311,17 @@ impl Policy {
             .enumerate()
             .map(|(i, s)| {
                 let b = hex::decode(s).map_err(|_| invalid(format!("signer {i} is not hex")))?;
+                // The scheme policy's `MsAuthSigner` role (issue #213): the msauth guest verifies
+                // round-3 Dilithium2 only, so a key of any scheme that role is not allowed at
+                // every height is named for what it is before the length refuses it.
+                if let Some(scheme) = randprotocol_core::crypto::SigScheme::of_public_key(&b) {
+                    use randprotocol_core::pq_policy::{KeyRole, PqPolicy};
+                    if !PqPolicy::current().allowed(KeyRole::MsAuthSigner, scheme, u64::MAX) {
+                        return Err(invalid(format!(
+                            "signer {i} is a {scheme} key; a private multisig signer is Dilithium2 only (the msauth guest verifies no other scheme)"
+                        )));
+                    }
+                }
                 let n = b.len();
                 b.try_into().map_err(|_| invalid(format!("signer {i} is {n} bytes, a Dilithium2 key is {PK_BYTES}")))
             })

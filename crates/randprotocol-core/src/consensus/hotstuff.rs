@@ -3,7 +3,7 @@ use super::{
     SigningDomain, MAX_VOTED_KEPT, NOT_HELD_VIEW_WINDOW, PROPOSAL_VIEW_WINDOW,
 };
 use crate::confidential::ConfidentialExecutor;
-use crate::crypto::{Address, Hash, Keypair};
+use crate::crypto::{Address, Hash, Keypair, PublicKey, Signature};
 use crate::ledger::{BlockError, Ledger, TxError};
 use crate::types::{Block, BlockHeader, CoveredBundle, QuorumCertificate, Transaction, ValidatorSet, Vote};
 use std::collections::{BTreeMap, HashMap};
@@ -738,6 +738,30 @@ impl HotStuff {
     pub(crate) fn receipts(&self, hash: &Hash) -> Option<&[crate::program::CallReceipt]> {
         self.tree.get(hash).map(|e| e.receipts.as_slice())
     }
+    /// Crypto agility (issue #213): `key` and `sig` are one scheme's encodings, of the same
+    /// scheme, and the tip ledger's policy lets a validator use it in the block at `height`.
+    /// Cheap — lengths and a tag byte — so every consensus message is held to it before its
+    /// signature is verified. Every key in a validator set entered it under the same policy
+    /// (`pq_policy::check_transaction`, `check_genesis`); this is the same rule at the door.
+    pub(crate) fn validator_scheme_allowed_at(&self, key: &PublicKey, sig: &Signature, height: u64) -> bool {
+        key.scheme().filter(|s| sig.scheme() == Some(*s)).is_some_and(|scheme| {
+            self.tip_ledger().pq_policy().allowed(crate::pq_policy::KeyRole::Validator, scheme, height)
+        })
+    }
+
+    /// [`Self::validator_scheme_allowed_at`] at the height the next block would have — what a
+    /// vote, a new-view or a certificate is judged at (none of them names a height).
+    pub(crate) fn validator_scheme_allowed(&self, key: &PublicKey, sig: &Signature) -> bool {
+        self.validator_scheme_allowed_at(key, sig, self.tip_ledger().height().saturating_add(1))
+    }
+
+    /// Every vote of `qc` passes [`Self::validator_scheme_allowed_at`] at the certified block's
+    /// height when this replica holds the block, at the next height otherwise.
+    fn qc_schemes_allowed(&self, qc: &QuorumCertificate) -> bool {
+        let height = self.tree.get(&qc.block_hash).map_or(self.tip_ledger().height().saturating_add(1), |e| e.block.height());
+        qc.votes.iter().all(|v| self.validator_scheme_allowed_at(&v.voter, &v.signature, height))
+    }
+
     /// Ledger state on top of the block the next proposal would extend.
     pub fn tip_ledger(&self) -> &Ledger {
         self.tree
@@ -1029,7 +1053,9 @@ impl HotStuff {
             return Err(ConsensusError::Equivocation { view: block.view(), first, second: hash });
         }
         let parent_set = self.check_justify_parent(&block)?;
-        if !self.verified_qcs.check(&self.cfg.domain, &block.header.justify, &parent_set) {
+        if !self.qc_schemes_allowed(&block.header.justify)
+            || !self.verified_qcs.check(&self.cfg.domain, &block.header.justify, &parent_set)
+        {
             return Err(ConsensusError::BadJustify);
         }
         self.check_justify_view(&block)?;
@@ -1118,7 +1144,9 @@ impl HotStuff {
         if block.height() <= self.committed_height {
             return Err(ConsensusError::Stale(block.height()));
         }
-        if !block.verify_signature(&self.cfg.domain) {
+        if !self.validator_scheme_allowed_at(&block.header.proposer, &block.signature, block.height())
+            || !block.verify_signature(&self.cfg.domain)
+        {
             return Err(ConsensusError::BadSignature);
         }
         // A pruned-marker proof (audit v10, CON-101): the marker hashes to the raw transaction's
@@ -1292,7 +1320,7 @@ impl HotStuff {
         if vote.view > self.view.saturating_add(PROPOSAL_VIEW_WINDOW) {
             return Ok(out);
         }
-        if !vote.verify(&self.cfg.domain) {
+        if !self.validator_scheme_allowed(&vote.voter, &vote.signature) || !vote.verify(&self.cfg.domain) {
             return Err(ConsensusError::BadVote);
         }
         // One counted vote per (view, voter): a second for another block is an equivocation,
@@ -1371,11 +1399,11 @@ impl HotStuff {
         if self.asked.get(&sender).is_some_and(|asked| *asked >= nv.view) {
             return Ok(out);
         }
-        if !nv.verify(&self.cfg.domain) {
+        if !self.validator_scheme_allowed(&nv.sender, &nv.signature) || !nv.verify(&self.cfg.domain) {
             return Err(ConsensusError::BadNewView);
         }
         let high_qc_set = self.set_for_qc(&nv.high_qc);
-        if !self.verified_qcs.check(&self.cfg.domain, &nv.high_qc, &high_qc_set) {
+        if !self.qc_schemes_allowed(&nv.high_qc) || !self.verified_qcs.check(&self.cfg.domain, &nv.high_qc, &high_qc_set) {
             return Err(ConsensusError::BadJustify);
         }
         self.update_high_qc(&nv.high_qc.clone(), &mut out);

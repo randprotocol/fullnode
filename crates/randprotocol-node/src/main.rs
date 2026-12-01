@@ -382,9 +382,9 @@ fn parse_candidate(spec: &str) -> Result<PublicKey> {
     let bytes = hex::decode(word)
         .map_err(|_| anyhow::anyhow!("--candidate is neither a validator public key in hex, a registration blob, nor a file holding one"))?;
     let registration = Registration::decode(&bytes)
-        .map_err(|_| anyhow::anyhow!("--candidate is hex, but neither a {}-byte validator public key nor a registration blob", randprotocol_core::crypto::PUBLIC_KEY_LEN))?;
+        .map_err(|_| anyhow::anyhow!("--candidate is hex, but neither a validator public key (a Dilithium2 key is {} bytes) nor a registration blob", randprotocol_core::crypto::PUBLIC_KEY_LEN))?;
     anyhow::ensure!(
-        registration.public_key.as_bytes().len() == randprotocol_core::crypto::PUBLIC_KEY_LEN,
+        registration.public_key.scheme().is_some(),
         "the registration's key is not a validator public key"
     );
     Ok(registration.public_key)

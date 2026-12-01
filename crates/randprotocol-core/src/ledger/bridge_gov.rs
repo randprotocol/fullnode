@@ -112,12 +112,12 @@ fn check_nothing_pending(bridge: &BridgeState, kind: RotationKind) -> Result<(),
 }
 
 /// The byte rules of a possession list, before any key is read: one signature per new key, each
-/// exactly a Dilithium2 signature's length.
+/// exactly some scheme's signature encoding (a legacy Dilithium2 one is 2 420 bytes; issue #213).
 fn check_possession_shape(possession: &[Vec<u8>], keys: usize) -> Result<(), TxError> {
     if possession.len() != keys {
         return Err(TxError::Bridge(BridgeError::PossessionCountMismatch { expected: keys, got: possession.len() }));
     }
-    if let Some((index, p)) = possession.iter().enumerate().find(|(_, p)| p.len() != crate::bridge::PQ_SIGNATURE_LEN) {
+    if let Some((index, p)) = possession.iter().enumerate().find(|(_, p)| crate::crypto::SigScheme::of_signature(p).is_none()) {
         return Err(TxError::Bridge(BridgeError::BadPossessionLength { index, len: p.len() }));
     }
     Ok(())
@@ -160,13 +160,13 @@ fn validate_pq_rotation(
     }
     check_nothing_pending(bridge, RotationKind::PqGuardians)?;
     // The new set's shape, the genesis rules over again (`genesis::check_bridge`): one
-    // PQ key per guardian of the current ECDSA set, each exactly a Dilithium2 key, none
+    // PQ key per guardian of the current ECDSA set, each exactly some scheme's key, none
     // repeated, and the pause key held apart. Byte rules and set lookups, before the quorum.
     let expected = bridge.guardian_sets.get(&bridge.current_set).map_or(0, |s| s.keys.len());
     if new_pq_guardians.len() != expected {
         return Err(TxError::Bridge(BridgeError::PqSetLengthMismatch { expected, got: new_pq_guardians.len() }));
     }
-    if let Some((index, k)) = new_pq_guardians.iter().enumerate().find(|(_, k)| k.as_bytes().len() != crate::bridge::PQ_PUBLIC_KEY_LEN) {
+    if let Some((index, k)) = new_pq_guardians.iter().enumerate().find(|(_, k)| k.scheme().is_none()) {
         return Err(TxError::Bridge(BridgeError::BadPqGuardianKey { index, len: k.as_bytes().len() }));
     }
     let unique: std::collections::BTreeSet<&[u8]> = new_pq_guardians.iter().map(|k| k.as_bytes()).collect();
@@ -216,7 +216,7 @@ fn validate_pause_rotation(
     }
     check_nothing_pending(bridge, RotationKind::PauseKey)?;
     let len = new_pause_key.as_bytes().len();
-    if len != crate::bridge::PQ_PUBLIC_KEY_LEN {
+    if new_pause_key.scheme().is_none() {
         return Err(TxError::Bridge(BridgeError::BadPauseKeyLength { len }));
     }
     if bridge.pq_guardians.contains(new_pause_key) {
