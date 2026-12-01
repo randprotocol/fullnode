@@ -4,6 +4,8 @@ Issue #213 (tracker #218). Every key and signature on chain 22 is round-3 CRYSTA
 This document describes how a key or signature says which scheme it belongs to, which scheme
 each role may use, and the height from which the ML-DSA schemes are allowed. Nothing here is
 active on any chain: the activation height is unset, so chain 22 runs exactly as before.
+The KEM schemes for shielded addresses and note envelopes (issue #217) have their own height
+and are described in [KEM schemes](#kem-schemes-viewing-keys-and-note-envelopes).
 
 Code: `crates/randprotocol-core/src/crypto.rs` (`SigScheme`, `PublicKey`, `Signature`,
 `Keypair`) and `crates/randprotocol-core/src/pq_policy.rs` (`PQ_AGILITY_ACTIVATIONS`, `KeyRole`,
@@ -649,8 +651,8 @@ hash, Option<u64>)]`. That table has the shape of `PQ_AGILITY_ACTIVATIONS`: chai
 without a row is unscheduled (`Never`). A compile-time check requires every KEM row to name a chain
 that has an agility row, with a set KEM height at or after that chain's set signature height, so
 the KEM schemes never arrive before ML-DSA. The KEM height is held in `PqPolicy` next to the
-signature height: `PqPolicy::for_genesis` reads both rows in `Genesis::build`, `reload_ledger`
-restores them, and they sit outside the root, the equality and the genesis hash. A test or devnet
+signature, level-3 and custody-hybrid heights: `PqPolicy::for_genesis` reads all four rows in
+`Genesis::build`, `reload_ledger` restores them, and they sit outside the root, the equality and the genesis hash. A test or devnet
 sets it with `PqPolicy::with_kem_activation(Some(h))`.
 
 Heights are judged as the signature policy judges them. Block apply and `Ledger::validate` use the
@@ -675,7 +677,7 @@ The per-call cap `MAX_SCAN_ROWS` (10 000 leaves) is also a cost budget. A leaf c
 an ML-KEM-768 leaf. One call spends at most 10 000 × 10. On a chain of 768 leaves that is exactly
 the old bound. A call always tries at least one leaf.
 
-### Measured cost
+### Measured KEM cost
 
 Release build on an Apple M4 Max, from `pq_kem::tests::measure_decapsulation_per_scheme`. Run it
 with `cargo test --release -p randprotocol-zkvm --lib pq_kem::tests::measure -- --ignored --nocapture`.

@@ -97,7 +97,7 @@ hybrid" is the prose and holds the measured numbers.
 - `pq_policy::hybrid_signatures` (the same exhaustive walk as `check_transaction`) feeds
   `admission::transaction_cost`; legacy cost is exactly 1.0.
 
-### KEM agility, issue #217 (2026-12-01, branch `feat/pq-mlkem1024` on top of #213; not merged; nothing activates)
+### KEM agility, issue #217 (2026-12-01, branch `feat/pq-mlkem1024` on `feat/pq-hybrid-custody`; not merged; nothing activates)
 
 `core::kem::KemScheme`: ML-KEM-768 is untagged (1 184 / 1 088 bytes). ML-KEM-1024 is `0x02 ‖ raw`
 and X25519 + ML-KEM-1024 is `0x03 ‖ raw` (an X-Wing-style SHA3-256 combiner). The new schemes'
