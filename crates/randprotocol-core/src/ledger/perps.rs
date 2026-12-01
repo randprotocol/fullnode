@@ -1956,8 +1956,10 @@ fn check<'a>(
             // one per account.
             check_withdrawal_room(p)?;
             check_refund_room(p, &id)?;
-            ledger.check_note_envelope(envelope)?;
-            super::tokens::check_recipient(recipient)?;
+            // The KEM rules a withdrawal's payout is held to (issue #217): with no KEM height
+            // scheduled, exactly the size and recipient-key errors as before.
+            ledger.check_note_envelope(envelope, kem)?;
+            super::tokens::check_recipient_under(recipient, kem)?;
             ledger.check_time(time)?;
             if p.pending_request(&request_id(tx)).is_some() {
                 return Err(PerpError::NonceUsed.into());
