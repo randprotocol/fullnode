@@ -21,6 +21,7 @@ use randprotocol_prover::pairing::PairingLink;
 #[cfg(test)]
 use randprotocol_client::contacts;
 use randprotocol_client::contacts::Contacts;
+use randprotocol_core::kem::KemScheme;
 use randprotocol_core::ledger::staking::MIN_STAKE;
 use randprotocol_core::notes::{word8_to_hex, ShieldedAddress, Word8};
 use randprotocol_core::payment_uri::PaymentUri;
@@ -105,6 +106,12 @@ enum Cmd {
         /// Write the link as a QR code PNG to this path.
         #[arg(long = "qr-png")]
         qr_png: Option<PathBuf>,
+        /// Which of this wallet's addresses to show (issue #217): `ml-kem-768` (`rand1…`, the
+        /// default), `ml-kem-1024` (`rand2…`) or `hybrid` (X25519 + ML-KEM-1024, `rand3…`). All
+        /// three receive into this wallet; a chain admits notes to `rand2`/`rand3` addresses only
+        /// from its KEM activation height.
+        #[arg(long, value_name = "SCHEME", default_value = "ml-kem-768", value_parser = parse_kem_scheme)]
+        kem: KemScheme,
     },
     /// Delegated proving: pair this wallet with a prover (a `randprover:` link from
     /// `rand-prover pair`), show the pairing, or forget it. `--prover` then proves there.
@@ -1298,8 +1305,32 @@ fn pretty(v: &serde_json::Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_default()
 }
 
+/// A shielded address of any KEM scheme — `rand1` (ML-KEM-768), `rand2` (ML-KEM-1024) or `rand3`
+/// (X25519 + ML-KEM-1024), issue #217. Whether the chain admits a `rand2` / `rand3` recipient yet
+/// is the ledger's rule (the KEM activation height); a send before it is refused by the node.
+/// A `rand1…` (ML-KEM-768) address only — what a call-input envelope's auditor must be. The
+/// refusals of every other input are [`parse_address`]'s, word for word.
+fn parse_address_768(s: &str) -> Result<ShieldedAddress> {
+    let a = parse_address(s)?;
+    match a.kem_scheme() {
+        Some(KemScheme::MlKem768) => Ok(a),
+        Some(k @ (KemScheme::MlKem1024 | KemScheme::XWingMlKem1024)) => {
+            Err(anyhow!("a call's auditor must be a rand1 (ML-KEM-768) address; this one is {k} ({}…)", k.address_prefix()))
+        }
+        None => Err(anyhow!("{s} names no KEM scheme")).context("invalid shielded address"),
+    }
+}
+
+/// `rand address --kem`: `ml-kem-768`, `ml-kem-1024`, or `hybrid` (also `x25519-ml-kem-1024`).
+fn parse_kem_scheme(s: &str) -> std::result::Result<KemScheme, String> {
+    match s {
+        "hybrid" => Ok(KemScheme::XWingMlKem1024),
+        _ => KemScheme::parse(s).ok_or_else(|| format!("{s} is not a KEM scheme: ml-kem-768, ml-kem-1024 or hybrid")),
+    }
+}
+
 fn parse_address(s: &str) -> Result<ShieldedAddress> {
-    ShieldedAddress::parse(s).map_err(|e| anyhow::anyhow!("{e}")).context("invalid shielded address")
+    ShieldedAddress::parse_any(s).map_err(|e| anyhow::anyhow!("{e}")).context("invalid shielded address")
 }
 
 /// `multisig-private check|sign --expect-to ADDR[:AMOUNT]…`: each a `rand1…` address with an
@@ -1317,7 +1348,7 @@ fn parse_expect_to(addrs: &[String]) -> Result<Vec<randprotocol_msig::ExpectedRe
 fn resolve_recipient(to: &str, contacts: &Contacts) -> Result<(ShieldedAddress, Option<PaymentUri>, Option<String>)> {
     // A pasted address or link names its saved contact too (final review B2): the confirmation
     // then says who it is, and a stranger's address shows no name at all.
-    if let Ok(a) = ShieldedAddress::parse(to) {
+    if let Ok(a) = ShieldedAddress::parse_any(to) {
         let name = contacts.name_of(&a).map(str::to_string);
         return Ok((a, None, name));
     }
@@ -1439,7 +1470,7 @@ fn pay_link(a: &ShieldedAddress) -> String {
 /// column shows instead of a bare hex `pk` when this wallet has a name for the recipient.
 fn contact_name_for(contacts: &Contacts, pk: &Word8) -> Option<String> {
     contacts.entries.iter().find_map(|(name, addr)| {
-        let a = ShieldedAddress::parse(addr).ok()?;
+        let a = ShieldedAddress::parse_any(addr).ok()?;
         (&a.pk == pk).then(|| name.clone())
     })
 }
@@ -2171,8 +2202,19 @@ async fn run() -> Result<()> {
             w.save_new(&cli.key)?;
             println!("wrote {}\naddress: {}", cli.key.display(), w.address);
         }
-        Cmd::Address { uri, amount, asset, memo, qr, qr_png } => {
-            let a = Wallet::load(&cli.key)?.address;
+        Cmd::Address { uri, amount, asset, memo, qr, qr_png, kem } => {
+            let w = Wallet::load(&cli.key)?;
+            // The default is the `rand1` address, byte for byte what every release printed.
+            let a = match kem {
+                KemScheme::MlKem768 => w.address,
+                KemScheme::MlKem1024 | KemScheme::XWingMlKem1024 => {
+                    eprintln!(
+                        "note: a {kem} ({}…) address receives only on a chain past its KEM activation height; before it, payments to it are refused",
+                        kem.address_prefix()
+                    );
+                    randprotocol_zkvm::pq_kem::address_of(&w.vk, kem)
+                }
+            };
             // stdout is exactly the address (and the link/QR asked for), so `$(rand address)`
             // works in a script; the fingerprint is for the person reading, on stderr.
             println!("{a}");
@@ -2267,7 +2309,7 @@ async fn run() -> Result<()> {
             let mut c = Contacts::load(&cli.key)?;
             match op {
                 ContactsOp::Add { name, to, yes } => {
-                    let addr = match ShieldedAddress::parse(&to) {
+                    let addr = match ShieldedAddress::parse_any(&to) {
                         Ok(a) => a,
                         Err(_) => PaymentUri::parse(&to)
                             .map(|u| u.address)
@@ -2926,7 +2968,9 @@ async fn run() -> Result<()> {
             if no_envelope && (auditor.is_some() || print_call_key) {
                 anyhow::bail!("--no-envelope publishes no transcript, so there is no auditor and no call key");
             }
-            let auditor = auditor.as_deref().map(parse_address).transpose()?;
+            // A call-input envelope seals to its auditor under ML-KEM-768 only (`call_envelope.rs`,
+            // issue #217): a `rand2`/`rand3` auditor is refused here, before anything is proved.
+            let auditor = auditor.as_deref().map(parse_address_768).transpose()?;
             let (w, path, mut store) = open_wallet(&cli.key)?;
             let pid = Hash::from_hex(&program).context("invalid program id")?;
             // The code and the deploy-time public input, checked against the id before proving.
@@ -4575,6 +4619,41 @@ mod tests {
         let (x, _, name) = resolve_recipient("bob", &c).unwrap();
         assert_eq!((x, name.as_deref()), (a.clone(), Some("bob")));
         assert!(resolve_recipient("carol", &c).is_err());
+    }
+
+    /// Issue #217: `rand send`, a `randpay:` link and a contact all take a `rand2` (ML-KEM-1024)
+    /// or `rand3` (hybrid) address — the ledger decides at the KEM height whether the chain admits
+    /// it — while a call's auditor stays `rand1`-only, refused by name. `rand address --kem` reads
+    /// the three scheme names and defaults to ML-KEM-768.
+    #[test]
+    fn every_kem_schemes_address_is_a_recipient_and_address_kem_defaults_to_rand1() {
+        let vk = randprotocol_zkvm::notes::SpendKey([21; 8]).viewing_key();
+        let mut c = contacts::Contacts::default();
+        for (name, s) in ["k768", "k1024", "khybrid"].into_iter().zip(KemScheme::ALL) {
+            let a = randprotocol_zkvm::pq_kem::address_of(&vk, s);
+            assert_eq!(resolve_recipient(&a.to_string(), &c).unwrap().0, a, "{s}");
+            assert_eq!(resolve_recipient(&format!("randpay:{a}?amount=1"), &c).unwrap().0, a, "{s}");
+            assert_eq!(parse_address(&a.to_string()).unwrap(), a);
+            assert_eq!(parse_address_768(&a.to_string()).is_ok(), s == KemScheme::MlKem768, "{s}");
+            if s.is_tagged() {
+                let e = format!("{:#}", parse_address_768(&a.to_string()).unwrap_err());
+                assert!(e.contains("auditor must be a rand1"), "{e}");
+            }
+            c.add(name, &a).unwrap();
+            assert_eq!(resolve_recipient(name, &c).unwrap().0, a);
+        }
+        // A prefix that disagrees with its key is not an address, a link or a name.
+        let wrong = randprotocol_zkvm::pq_kem::address_of(&vk, KemScheme::XWingMlKem1024).to_string().replacen("rand3", "rand2", 1);
+        assert!(resolve_recipient(&wrong, &c).is_err());
+        assert_eq!(parse_kem_scheme("ml-kem-768"), Ok(KemScheme::MlKem768));
+        assert_eq!(parse_kem_scheme("ml-kem-1024"), Ok(KemScheme::MlKem1024));
+        assert_eq!(parse_kem_scheme("hybrid"), Ok(KemScheme::XWingMlKem1024));
+        assert_eq!(parse_kem_scheme("x25519-ml-kem-1024"), Ok(KemScheme::XWingMlKem1024));
+        assert!(parse_kem_scheme("ml-kem-512").is_err());
+        let Ok(Cli { cmd: Cmd::Address { kem, .. }, .. }) = Cli::try_parse_from(["rand", "address"]) else { panic!() };
+        assert_eq!(kem, KemScheme::MlKem768, "the default address is rand1");
+        let Ok(Cli { cmd: Cmd::Address { kem, .. }, .. }) = Cli::try_parse_from(["rand", "address", "--kem", "hybrid"]) else { panic!() };
+        assert_eq!(kem, KemScheme::XWingMlKem1024);
     }
 
     /// Final review B2: the confirmation names a saved contact whichever way its address arrived —

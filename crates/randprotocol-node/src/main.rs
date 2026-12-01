@@ -1841,7 +1841,9 @@ enum VestingCmd {
         /// The entry id, 64 hex characters.
         #[arg(long)]
         entry: String,
-        /// The `rand1…` address the note is paid to — inside what the key signs.
+        /// The `rand1…` address the note is paid to — inside what the key signs. A `rand2…` /
+        /// `rand3…` (ML-KEM-1024 / hybrid) address is read too; the chain admits one only from
+        /// its KEM activation height.
         #[arg(long)]
         to: String,
         /// Amount in RAND; or `--all` for everything claimable now.
@@ -3855,7 +3857,9 @@ async fn main() -> Result<()> {
                 use randprotocol_core::types::actions::claim_vested_message;
                 let kp = load_keypair(&staking.key)?;
                 let id = parse_entry_id(&entry)?;
-                let to = ShieldedAddress::parse(&to).map_err(|e| anyhow::anyhow!("{to} is not a shielded address: {e}"))?;
+                // Any KEM scheme's address (issue #217): the ledger admits a `rand2…`/`rand3…`
+                // claim recipient only from the KEM activation height.
+                let to = ShieldedAddress::parse_any(&to).map_err(|e| anyhow::anyhow!("{to} is not a shielded address: {e}"))?;
                 let rpc = RpcClient::new(staking.rpc.clone());
                 let v = vesting_entry(&rpc, &id, None).await?;
                 let claimable = amount_field(&v, "claimable_now")?;

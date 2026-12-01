@@ -248,6 +248,28 @@ impl KeyRole {
     ];
 }
 
+/// Where a block stands against the KEM activation ([`PQ_KEM_HEIGHT`], issue #217) — what the
+/// rules that read KEM bytes need to know to refuse a tagged key or ciphertext correctly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KemGate {
+    /// At or past the activation: the ML-KEM-1024 schemes are admitted.
+    Active,
+    /// An activation is scheduled and not reached: a tagged value is refused as
+    /// `TxError::KemNotAllowed`, a verdict the height changes (never cached).
+    Scheduled,
+    /// No activation on this build (`PQ_KEM_HEIGHT = None`, chain 22): a tagged value can never
+    /// be admitted, so it is refused with the error `main` gave it — a size or recipient-key
+    /// error, a permanent (cached) verdict.
+    Never,
+}
+
+impl KemGate {
+    /// Whether the tagged schemes are admitted.
+    pub const fn is_active(self) -> bool {
+        matches!(self, KemGate::Active)
+    }
+}
+
 /// The scheme policy a ledger (or a node component) runs with: the activation height, the
 /// level-3 height, the custody-hybrid height and the KEM height, nothing else. A chain's ledger
 /// takes [`PqPolicy::for_genesis`] (its rows in [`PQ_AGILITY_ACTIVATIONS`],
@@ -324,6 +346,16 @@ impl PqPolicy {
     /// Whether the block at `height` is at or past the KEM activation height.
     pub fn kem_active(&self, height: u64) -> bool {
         self.kem_activation.is_some_and(|a| height >= a)
+    }
+
+    /// Where the block at `height` stands against the KEM activation ([`KemGate`]): admitted,
+    /// scheduled but not reached, or never on this build (no height set).
+    pub fn kem_gate(&self, height: u64) -> KemGate {
+        match self.kem_activation {
+            None => KemGate::Never,
+            Some(a) if height >= a => KemGate::Active,
+            Some(_) => KemGate::Scheduled,
+        }
     }
 
     /// Whether the ledger admits `scheme`'s addresses and envelopes in the block at `height`:

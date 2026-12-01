@@ -35,7 +35,7 @@ use randprotocol_core::kem::{
 use randprotocol_core::notes::{Envelope, EnvelopeFormat, ShieldedAddress};
 use randprotocol_core::Hash;
 use sha3_kem::Digest as _;
-use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
+use x25519_dalek::{x25519, PublicKey, StaticSecret, X25519_BASEPOINT_BYTES};
 
 type Dk1024 = ml_kem::ml_kem_1024::DecapsulationKey;
 type Ek1024 = ml_kem::ml_kem_1024::EncapsulationKey;
@@ -75,12 +75,13 @@ pub fn xwing_combine(
 }
 
 /// A decapsulation key of one tagged scheme — what opens that scheme's envelopes as receiver.
-#[derive(Clone)]
+/// Not `Clone`: the hybrid's X25519 secret is an `x25519_dalek::StaticSecret`, wiped on drop
+/// (`ZeroizeOnDrop`), and a copy would be one more place it lives.
 pub enum KemSecret {
     MlKem1024(Box<Dk1024>),
     XWing {
         dk: Box<Dk1024>,
-        x_sk: [u8; 32],
+        x_sk: StaticSecret,
         x_pk: [u8; 32],
     },
 }
@@ -106,8 +107,11 @@ impl KemSecret {
                     b"rand-xwing-1-mlkem-z",
                     &s,
                 ));
-                let x_sk = Hash::digest_domain(b"rand-xwing-1-x25519", &s).0;
-                let x_pk = x25519(x_sk, X25519_BASEPOINT_BYTES);
+                // The scalar lives in the `StaticSecret` (wiped on drop); the digest's own copy is
+                // wiped when `raw` drops.
+                let raw = zeroize::Zeroizing::new(Hash::digest_domain(b"rand-xwing-1-x25519", &s).0);
+                let x_sk = StaticSecret::from(*raw);
+                let x_pk = PublicKey::from(&x_sk).to_bytes();
                 Some(KemSecret::XWing {
                     dk: Box::new(dk),
                     x_sk,
@@ -151,7 +155,7 @@ impl KemSecret {
             KemSecret::XWing { dk, x_sk, x_pk } => {
                 let ss_m: [u8; 32] = dk.decapsulate(&ml).into();
                 let ct_x: [u8; 32] = raw[ML_KEM_1024_CT_BYTES..].try_into().ok()?;
-                let ss_x = x25519(*x_sk, ct_x);
+                let ss_x = x_sk.diffie_hellman(&PublicKey::from(ct_x)).to_bytes();
                 Some(xwing_combine(&ss_m, &ss_x, &ct_x, x_pk))
             }
         }
@@ -340,8 +344,7 @@ pub fn seal_as(
 
 /// Everything a scan needs to open envelopes of every scheme as receiver and sender, derived from
 /// a viewing key once (the vendored `ScanKey`'s reason: deriving a KEM keypair costs about as
-/// much as the decapsulation it serves).
-#[derive(Clone)]
+/// much as the decapsulation it serves). Not `Clone`, like [`KemSecret`].
 pub struct ScanKeys {
     legacy: ScanKey,
     mlkem1024: KemSecret,
@@ -401,6 +404,89 @@ impl ScanKeys {
     /// Opens `e` as its sender, through `ovk` — the same for every KEM.
     pub fn open_as_sender(&self, e: &Envelope, cm: Word8) -> Option<(TxKey, Note)> {
         crate::address::envelope_from_core(e).open_as_sender_with(cm, &self.legacy)
+    }
+
+    /// The transaction key `head`'s receiver part yields under these keys, whatever its KEM
+    /// ([`ScanKeys::receiver_key`] on a head alone).
+    pub fn head_receiver_key(&self, head: &ScanHead, cm: Word8) -> Option<TxKey> {
+        self.receiver_key(&head.as_envelope(), cm)
+    }
+
+    /// The transaction key `head`'s sender part yields under this viewing key's `ovk` — the same
+    /// for every KEM (the vendored `EnvelopeHead::sender_key`).
+    pub fn head_sender_key(&self, head: &ScanHead, cm: Word8) -> Option<TxKey> {
+        viewing::EnvelopeHead {
+            kem_ct: head.kem_ct.clone(),
+            to_receiver: head.to_receiver.clone(),
+            to_sender: head.to_sender.clone(),
+        }
+        .sender_key(cm, &self.legacy)
+    }
+}
+
+/// A wrapped transaction key: 12-byte nonce ‖ 32-byte key ‖ 16-byte tag (the vendored layout).
+const WRAPPED_KEY_BYTES: usize = 12 + 32 + 16;
+
+/// An envelope's scan head as `rand_getScanLeaves` serves it — `kem_ct ‖ to_receiver ‖ to_sender`
+/// — under any KEM scheme. The vendored `viewing::EnvelopeHead::from_bytes` reads only the
+/// 1 208-byte ML-KEM-768 head; an ML-KEM-1024 head is 1 689 bytes and a hybrid one 1 721 (the
+/// scheme's tagged `kem_ct`, then the same two 60-byte wrapped keys).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanHead {
+    pub kem_ct: Vec<u8>,
+    pub to_receiver: Vec<u8>,
+    pub to_sender: Vec<u8>,
+}
+
+impl ScanHead {
+    /// The length of a `scheme` head.
+    pub const fn len_of(scheme: KemScheme) -> usize {
+        scheme.ct_len() + 2 * WRAPPED_KEY_BYTES
+    }
+
+    /// The head `bytes` are: their length names the scheme, and a tagged scheme's `kem_ct` must
+    /// carry its tag. `None` for anything else (never a panic). An ML-KEM-768 head reads exactly
+    /// as the vendored `EnvelopeHead::from_bytes` reads it.
+    pub fn from_bytes(bytes: &[u8]) -> Option<ScanHead> {
+        let scheme = KemScheme::ALL.into_iter().find(|s| bytes.len() == ScanHead::len_of(*s))?;
+        let (kem_ct, rest) = bytes.split_at(scheme.ct_len());
+        if KemScheme::of_ct(kem_ct) != Some(scheme) {
+            return None;
+        }
+        let (to_receiver, to_sender) = rest.split_at(WRAPPED_KEY_BYTES);
+        Some(ScanHead {
+            kem_ct: kem_ct.to_vec(),
+            to_receiver: to_receiver.to_vec(),
+            to_sender: to_sender.to_vec(),
+        })
+    }
+
+    /// The head of `e`.
+    pub fn of(e: &Envelope) -> ScanHead {
+        ScanHead {
+            kem_ct: e.kem_ct.clone(),
+            to_receiver: e.to_receiver.clone(),
+            to_sender: e.to_sender.clone(),
+        }
+    }
+
+    /// `kem_ct ‖ to_receiver ‖ to_sender`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        [&self.kem_ct[..], &self.to_receiver, &self.to_sender].concat()
+    }
+
+    /// The KEM scheme of this head's `kem_ct`.
+    pub fn scheme(&self) -> Option<KemScheme> {
+        KemScheme::of_ct(&self.kem_ct)
+    }
+
+    fn as_envelope(&self) -> Envelope {
+        Envelope {
+            kem_ct: self.kem_ct.clone(),
+            to_receiver: self.to_receiver.clone(),
+            to_sender: self.to_sender.clone(),
+            body: Vec::new(),
+        }
     }
 }
 
@@ -494,7 +580,7 @@ mod tests {
         assert_eq!(&ct[1 + 1568..], &x25519(eph, X25519_BASEPOINT_BYTES)[..]);
         assert_eq!(
             x25519(eph, *x_pk),
-            x25519(*x_sk, x25519(eph, X25519_BASEPOINT_BYTES))
+            x_sk.diffie_hellman(&x25519_dalek::PublicKey::from(x25519(eph, X25519_BASEPOINT_BYTES))).to_bytes()
         );
         // Either half alone changes the secret: a hybrid is not its ML-KEM part.
         let ml_only = KemSecret::MlKem1024(match &k {
@@ -702,5 +788,66 @@ mod tests {
                 assert!(seen.insert(a.kem_ek), "{s} v{v}");
             }
         }
+    }
+
+    /// Issue #217 review: the shared address vectors (`randprotocol-core/tests/vectors/
+    /// address-sharing.json`, `kem_addresses`) are what spend key `[7; 8]` derives under each KEM
+    /// scheme — `rand1` / `rand2` / `rand3` — with their fingerprints.
+    #[test]
+    fn the_kem_address_vectors_are_spend_key_sevens() {
+        let v: serde_json::Value = serde_json::from_str(include_str!(
+            "../../randprotocol-core/tests/vectors/address-sharing.json"
+        ))
+        .unwrap();
+        let vk = SpendKey([7; 8]).viewing_key();
+        let rows = v["kem_addresses"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for (row, s) in rows.iter().zip(KemScheme::ALL) {
+            assert_eq!(KemScheme::parse(row["scheme"].as_str().unwrap()), Some(s));
+            let a = address_of(&vk, s);
+            assert_eq!(a.to_string(), row["address"].as_str().unwrap(), "{s}");
+            assert_eq!(a.fingerprint().to_string(), row["fingerprint"].as_str().unwrap(), "{s}");
+            assert_eq!(&a.to_string()[..5], s.address_prefix());
+        }
+    }
+
+    /// Issue #217 review: a scan head of every KEM scheme parses (the vendored parser reads only
+    /// the 1 208-byte ML-KEM-768 one, and identically here), and opens as receiver and sender
+    /// under the scheme's keys — a stranger's keys open nothing.
+    #[test]
+    fn scan_heads_of_every_scheme_parse_and_open() {
+        let alice = SpendKey([11; 8]).viewing_key();
+        let bob = SpendKey([12; 8]).viewing_key();
+        let (ka, kb) = (ScanKeys::of(&alice), ScanKeys::of(&bob));
+        let stranger = ScanKeys::of(&SpendKey([13; 8]).viewing_key());
+        for s in KemScheme::ALL {
+            let note = Note::new(alice.pk(), bob.pk(), 77, 0, 3);
+            let tx_key = TxKey([21; 32]);
+            let to = address_of(&alice, s);
+            let e = crate::address::seal_note_as(EnvelopeFormat::Memo, &bob, &to, &note, &tx_key, "hi").unwrap();
+            let bytes = ScanHead::of(&e).to_bytes();
+            assert_eq!(bytes.len(), ScanHead::len_of(s), "{s}");
+            assert_eq!(bytes.len(), [1208, 1689, 1721][s.id() as usize - 1]);
+            let h = ScanHead::from_bytes(&bytes).unwrap();
+            assert_eq!(h.scheme(), Some(s));
+            assert_eq!(
+                viewing::EnvelopeHead::from_bytes(&bytes).is_some(),
+                !s.is_tagged(),
+                "the vendored parser reads only ML-KEM-768 heads"
+            );
+            let cm = note.commitment();
+            assert_eq!(ka.head_receiver_key(&h, cm), Some(tx_key), "{s}");
+            assert_eq!(kb.head_sender_key(&h, cm), Some(tx_key), "{s}");
+            assert_eq!(stranger.head_receiver_key(&h, cm), None);
+            assert_eq!(stranger.head_sender_key(&h, cm), None);
+            // A tagged length under the wrong tag, or a truncated head, is no head.
+            let mut bad = bytes.clone();
+            if s.is_tagged() {
+                bad[0] ^= 0x01;
+                assert_eq!(ScanHead::from_bytes(&bad), None);
+            }
+            assert_eq!(ScanHead::from_bytes(&bytes[..bytes.len() - 1]), None);
+        }
+        assert_eq!(ScanHead::from_bytes(&[]), None);
     }
 }

@@ -1,4 +1,9 @@
 //! `randpay:` links as QR codes: level M, byte mode (spec §2.2).
+//!
+//! Memo budget beside the longest address and `amount=1` (version 40, 2 331 bytes; measured in
+//! the tests below): `rand1` — 510 bytes of unreserved ASCII (the whole memo cap) or 214
+//! percent-encoded bytes; `rand2` (ML-KEM-1024) — 116 / 38; `rand3` (hybrid) — 66 / 22. A link
+//! that does not fit is refused with [`TOO_LONG`], whatever the address.
 
 use anyhow::Result;
 use qrcode::{EcLevel, QrCode};
@@ -58,6 +63,43 @@ mod tests {
         for too_long in [" ".repeat(215), "é".repeat(255)] {
             let e = terminal(&link(too_long)).expect_err("does not fit").to_string();
             assert_eq!(e, TOO_LONG);
+        }
+    }
+
+    /// Issue #217: the longest `rand2` (ML-KEM-1024, 2 192 characters) and `rand3` (hybrid,
+    /// 2 236 characters) addresses, from the shared vectors (base58 of 32 + 1 569 / 32 + 1 601
+    /// bytes is at most 2 187 / 2 231 characters after the prefix).
+    fn kem_address(prefix: &str) -> ShieldedAddress {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../randprotocol-core/tests/vectors/address-sharing.json")).unwrap();
+        let row = v["kem_addresses"].as_array().unwrap().iter().find(|r| r["prefix"] == prefix).unwrap();
+        ShieldedAddress::parse_any(row["address"].as_str().unwrap()).unwrap()
+    }
+
+    /// Issue #217: the memo budget at level M (version 40) beside a `rand2` / `rand3` address and
+    /// `amount=1`, measured with this encoder. The bare link fits, and so does a short memo:
+    ///
+    /// | address | unreserved ASCII memo | percent-encoded memo (spaces, punctuation, non-ASCII) |
+    /// |---|---|---|
+    /// | `rand1` (1 666 chars) | 510 bytes (the memo cap) | 214 bytes |
+    /// | `rand2` (2 192 chars) | 116 bytes | 38 bytes (19 `é`) |
+    /// | `rand3` (2 236 chars) | 66 bytes | 22 bytes (11 `é`) |
+    ///
+    /// Anything longer is refused with the same [`TOO_LONG`] sentence as a `rand1` link — the
+    /// link itself is still the way to share it.
+    #[test]
+    fn which_memos_fit_at_level_m_beside_the_longest_rand2_and_rand3_addresses() {
+        for (prefix, ascii, encoded) in [("rand2", 116, 38), ("rand3", 66, 22)] {
+            let a = kem_address(prefix);
+            assert_eq!(a.to_string().len(), if prefix == "rand2" { 2192 } else { 2236 });
+            let link = |memo: Option<String>| PaymentUri { address: a.clone(), amount: Some("1".into()), asset: None, memo }.format();
+            terminal(&link(None)).expect("the bare link fits");
+            terminal(&link(Some("x".repeat(ascii)))).expect("unreserved ASCII up to the budget");
+            terminal(&link(Some(" ".repeat(encoded)))).expect("percent-encoded bytes up to the budget");
+            terminal(&link(Some("é".repeat(encoded / 2)))).expect("two-byte characters up to the budget");
+            for too_long in ["x".repeat(ascii + 1), " ".repeat(encoded + 1), "é".repeat(encoded / 2 + 1), "x".repeat(510)] {
+                assert_eq!(terminal(&link(Some(too_long))).expect_err("does not fit").to_string(), TOO_LONG, "{prefix}");
+            }
         }
     }
 }

@@ -5673,6 +5673,7 @@ dependencies = [
  "sha3 0.11.0",
  "solana-sbpf",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

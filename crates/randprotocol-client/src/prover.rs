@@ -726,7 +726,7 @@ fn parse_fee(v: &Value) -> Result<Option<(ShieldedAddress, u64)>> {
     }
     let amount: u64 = amount.parse().map_err(|_| anyhow!("the amount does not fit 64 bits"))?;
     let address = v["address"].as_str().ok_or_else(|| anyhow!("no address"))?;
-    let address = ShieldedAddress::parse(address).map_err(|e| anyhow!("the address: {e}"))?;
+    let address = ShieldedAddress::parse_any(address).map_err(|e| anyhow!("the address: {e}"))?;
     Ok((amount > 0).then_some((address, amount)))
 }
 

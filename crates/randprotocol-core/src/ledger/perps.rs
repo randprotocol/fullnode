@@ -1544,7 +1544,7 @@ fn check<'a>(ledger: &'a Ledger, tx: &Transaction, action: &PerpAction<'a>) -> R
             // The RPL-2 payout checks (the note this becomes is the chain's to append), and the
             // time window a bundle's `time` is held to, by the same function.
             ledger.check_note_envelope(envelope)?;
-            super::tokens::check_recipient_under(recipient, ledger.kem_active())?;
+            super::tokens::check_recipient_under(recipient, ledger.kem_gate())?;
             ledger.check_time(time)?;
             a.clone().accept_nonce(nonce)?;
             if p.withdrawals.contains_key(&request_id(tx)) {

@@ -12,7 +12,15 @@ pub const DEPTH: usize = 32;
 pub const MAX_ENVELOPE_BYTES: usize = 2048;
 /// ML-KEM-768 encapsulation key length (FIPS 203).
 pub const KEM_EK_BYTES: usize = 1184;
+/// The text prefix of an ML-KEM-768 shielded address — every address issued before issue #217,
+/// and the wallet's default.
 pub const ADDRESS_PREFIX: &str = "rand1";
+/// The text prefix of an ML-KEM-1024 shielded address (issue #217).
+pub const ADDRESS_PREFIX_MLKEM1024: &str = "rand2";
+/// The text prefix of an X25519 + ML-KEM-1024 hybrid shielded address (issue #217).
+pub const ADDRESS_PREFIX_XWING: &str = "rand3";
+/// Every shielded-address text prefix, one per KEM scheme (`kem::KemScheme::address_prefix`).
+pub const ADDRESS_PREFIXES: [&str; 3] = [ADDRESS_PREFIX, ADDRESS_PREFIX_MLKEM1024, ADDRESS_PREFIX_XWING];
 /// The exclusive bound on a note's value: the hidden-asset guest range-checks every input, output,
 /// fee and burn amount to **u63** (`emit_range_check_u63`, `randprotocol-zkvm`'s `asm.rs`, applied
 /// to all eleven amounts in `guests.rs`'s bundle), so a note worth `MAX_NOTE_VALUE` or more can be
@@ -277,8 +285,10 @@ impl Bundle {
     }
 }
 
-/// A shielded address: the note owner field `pk` plus the ML-KEM-768 encapsulation key
-/// envelopes are sealed to. Text form: `rand1` + base58(pk bytes || kem_ek).
+/// A shielded address: the note owner field `pk` plus the KEM encapsulation key envelopes are
+/// sealed to. Text form: a prefix naming the key's scheme, then base58(pk bytes || kem_ek) —
+/// `rand1` for ML-KEM-768 (every address before issue #217, unchanged), `rand2` for ML-KEM-1024,
+/// `rand3` for X25519 + ML-KEM-1024 ([`crate::kem::KemScheme::address_prefix`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShieldedAddress {
     pub pk: Word8,
@@ -293,14 +303,24 @@ pub enum AddressError {
     Base58,
     #[error("shielded address decodes to {0} bytes, expected {expected}", expected = 32 + KEM_EK_BYTES)]
     Length(usize),
+    /// A `rand2` / `rand3` address whose bytes are not that scheme's length (issue #217).
+    #[error("{prefix} shielded address decodes to {got} bytes, expected {expected} ({scheme})", prefix = scheme.address_prefix(), expected = 32 + scheme.ek_len())]
+    SchemeLength { scheme: crate::kem::KemScheme, got: usize },
+    /// The prefix names one KEM scheme and the key is another's (issue #217): `rand1` with an
+    /// ML-KEM-1024 key, `rand2` with an ML-KEM-768 one, and so on.
+    #[error("shielded address prefix {prefix} is for {named} keys, but its key is {key} (that address starts with {want})", prefix = named.address_prefix(), want = key.address_prefix())]
+    PrefixMismatch { named: crate::kem::KemScheme, key: crate::kem::KemScheme },
 }
 
 impl ShieldedAddress {
+    /// The text form: the prefix of the key's scheme, then base58(`pk` ‖ `kem_ek`). An
+    /// ML-KEM-768 address (and a key no scheme reads) is `rand1…`, byte for byte as before.
     #[allow(clippy::inherent_to_string_shadow_display)]
     pub fn to_string(&self) -> String {
         let mut raw = word8_to_bytes(&self.pk).to_vec();
         raw.extend_from_slice(&self.kem_ek);
-        format!("{ADDRESS_PREFIX}{}", bs58::encode(raw).into_string())
+        let prefix = self.kem_scheme().map_or(ADDRESS_PREFIX, |s| s.address_prefix());
+        format!("{prefix}{}", bs58::encode(raw).into_string())
     }
 
     /// The 32-byte stand-in for this address in a place that has room for 32 bytes and no
@@ -324,27 +344,39 @@ impl ShieldedAddress {
         crate::fingerprint::Fingerprint::of_raw(&raw)
     }
 
-    /// An ML-KEM-768 address — the only kind every rule of chain 22 admits, and the only kind
-    /// a genesis file, a stored state blob or a payout field parses to. [`ShieldedAddress::parse_any`]
-    /// reads the other KEM schemes too (issue #217).
+    /// An ML-KEM-768 address (`rand1…`) — the only kind every rule of chain 22 admits, and the
+    /// only kind a genesis file, a stored state blob or a payout field parses to. Exactly the
+    /// parser of every release before issue #217; [`ShieldedAddress::parse_any`] reads the other
+    /// KEM schemes' `rand2` / `rand3` addresses too.
     pub fn parse(s: &str) -> Result<ShieldedAddress, AddressError> {
-        let a = ShieldedAddress::parse_any(s)?;
-        if a.kem_ek.len() != KEM_EK_BYTES {
-            return Err(AddressError::Length(32 + a.kem_ek.len()));
-        }
-        Ok(a)
-    }
-
-    /// An address under any KEM scheme ([`crate::kem::KemScheme`]): `pk` then a `kem_ek` whose
-    /// encoding names a scheme. Where the address may be used is the ledger's question
-    /// ([`crate::pq_policy::PqPolicy::kem_allowed`]); this only reads it.
-    pub fn parse_any(s: &str) -> Result<ShieldedAddress, AddressError> {
         let rest = s.strip_prefix(ADDRESS_PREFIX).ok_or(AddressError::Prefix)?;
         let raw = bs58::decode(rest).into_vec().map_err(|_| AddressError::Base58)?;
-        if raw.len() < 32 || crate::kem::KemScheme::of_ek(&raw[32..]).is_none() {
+        if raw.len() != 32 + KEM_EK_BYTES {
             return Err(AddressError::Length(raw.len()));
         }
         Ok(ShieldedAddress { pk: word8_from_bytes(&raw[..32]).unwrap(), kem_ek: raw[32..].to_vec() })
+    }
+
+    /// An address under any KEM scheme ([`crate::kem::KemScheme`]): `rand1` + an ML-KEM-768 key,
+    /// `rand2` + an ML-KEM-1024 key or `rand3` + a hybrid key. The prefix must name the key's
+    /// own scheme — a mismatch is [`AddressError::PrefixMismatch`] — and on a `rand1` address
+    /// every refusal is [`ShieldedAddress::parse`]'s. Where the address may be used is the
+    /// ledger's question ([`crate::pq_policy::PqPolicy::kem_allowed`]); this only reads it.
+    pub fn parse_any(s: &str) -> Result<ShieldedAddress, AddressError> {
+        let (named, rest) = crate::kem::KemScheme::ALL
+            .into_iter()
+            .find_map(|k| s.strip_prefix(k.address_prefix()).map(|rest| (k, rest)))
+            .ok_or(AddressError::Prefix)?;
+        let raw = bs58::decode(rest).into_vec().map_err(|_| AddressError::Base58)?;
+        let key = (raw.len() >= 32).then(|| crate::kem::KemScheme::of_ek(&raw[32..])).flatten();
+        match key {
+            Some(key) if key == named => {
+                Ok(ShieldedAddress { pk: word8_from_bytes(&raw[..32]).unwrap(), kem_ek: raw[32..].to_vec() })
+            }
+            Some(key) => Err(AddressError::PrefixMismatch { named, key }),
+            None if named.is_tagged() => Err(AddressError::SchemeLength { scheme: named, got: raw.len() }),
+            None => Err(AddressError::Length(raw.len())),
+        }
     }
 
     /// The KEM scheme this address's `kem_ek` is encoded under, `None` for bytes no scheme
@@ -587,25 +619,68 @@ mod tests {
     }
 
     /// Issue #217: `parse` stays ML-KEM-768-only (every genesis and state field reads through
-    /// it); `parse_any` reads the tagged schemes too, and both agree on a legacy address.
+    /// it); `parse_any` reads the tagged schemes too, and both agree on a legacy address. Each
+    /// scheme has its own visible prefix — `rand1` / `rand2` / `rand3` — and the legacy text is
+    /// what it always was.
     #[test]
     fn parse_any_reads_every_kem_scheme_and_parse_only_the_legacy_one() {
         use crate::kem::KemScheme;
         for s in KemScheme::ALL {
             let a = ShieldedAddress { pk: [3; 8], kem_ek: s.encode(&vec![5; s.raw_ek_len()]) };
             let text = a.to_string();
+            assert!(text.starts_with(s.address_prefix()), "{s}: {}", &text[..8]);
+            assert_eq!(KemScheme::of_address_prefix(&text[..5]), Some(s));
             assert_eq!(ShieldedAddress::parse_any(&text), Ok(a.clone()), "{s}");
             assert_eq!(a.kem_scheme(), Some(s));
             if s.is_tagged() {
-                assert_eq!(ShieldedAddress::parse(&text), Err(AddressError::Length(32 + s.ek_len())), "{s}");
+                assert_eq!(ShieldedAddress::parse(&text), Err(AddressError::Prefix), "{s}");
             } else {
                 assert_eq!(ShieldedAddress::parse(&text), Ok(a), "{s}");
             }
         }
+        assert_eq!(ADDRESS_PREFIXES, ["rand1", "rand2", "rand3"]);
         let wrong_tag = format!("{ADDRESS_PREFIX}{}", bs58::encode([[0u8; 32].as_slice(), &[9u8; 1569]].concat()).into_string());
         assert_eq!(ShieldedAddress::parse_any(&wrong_tag), Err(AddressError::Length(32 + 1569)));
         let short = format!("{ADDRESS_PREFIX}{}", bs58::encode([1u8; 20]).into_string());
         assert_eq!(ShieldedAddress::parse_any(&short), Err(AddressError::Length(20)));
+        assert_eq!(ShieldedAddress::parse_any("rand4abc"), Err(AddressError::Prefix));
+        assert_eq!(ShieldedAddress::parse_any("rand20OIl"), Err(AddressError::Base58));
+        let short2 = format!("{ADDRESS_PREFIX_MLKEM1024}{}", bs58::encode([1u8; 20]).into_string());
+        assert_eq!(
+            ShieldedAddress::parse_any(&short2),
+            Err(AddressError::SchemeLength { scheme: KemScheme::MlKem1024, got: 20 })
+        );
+    }
+
+    /// Issue #217 review: the prefix must agree with the key. `rand1` + a tagged key, `rand2` +
+    /// an ML-KEM-768 or hybrid key, `rand3` + an ML-KEM-1024 key are each refused by name —
+    /// never read as the key's own scheme — and `parse` refuses all of them as before.
+    #[test]
+    fn parse_any_refuses_a_prefix_that_disagrees_with_the_key() {
+        use crate::kem::KemScheme;
+        for key in KemScheme::ALL {
+            let raw = [&[4u8; 32][..], &key.encode(&vec![6; key.raw_ek_len()])].concat();
+            let body = bs58::encode(&raw).into_string();
+            for named in KemScheme::ALL {
+                let text = format!("{}{body}", named.address_prefix());
+                let got = ShieldedAddress::parse_any(&text);
+                if named == key {
+                    assert!(got.is_ok(), "{named} {key}");
+                } else {
+                    assert_eq!(got, Err(AddressError::PrefixMismatch { named, key }), "{named} {key}");
+                    let msg = got.unwrap_err().to_string();
+                    assert!(msg.contains(named.address_prefix()) && msg.contains(key.address_prefix()), "{msg}");
+                }
+                if named != KemScheme::MlKem768 || key != KemScheme::MlKem768 {
+                    assert!(ShieldedAddress::parse(&text).is_err(), "parse is 768-only: {named} {key}");
+                }
+            }
+        }
+        let e = AddressError::PrefixMismatch { named: KemScheme::MlKem768, key: KemScheme::XWingMlKem1024 };
+        assert_eq!(
+            e.to_string(),
+            "shielded address prefix rand1 is for ML-KEM-768 keys, but its key is X25519+ML-KEM-1024 (that address starts with rand3)"
+        );
     }
 
     /// Naive reference: hash every level over the padded leaf list.

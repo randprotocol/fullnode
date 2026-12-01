@@ -533,14 +533,16 @@ fn check_nonce(e: &Entry, nonce: u64) -> Result<(), VestingError> {
 ///
 /// Issue #217: from the KEM activation an ML-KEM-1024 or hybrid address is one too (the entry's
 /// state bytes length-prefix the key, so a longer one is unambiguous there).
-/// Before the activation such a key is [`TxError::KemNotAllowed`] (not a cached verdict); every
-/// other wrong key is `BadRecipient`, as before.
-fn check_to(to: &ShieldedAddress, kem_active: bool) -> Result<(), TxError> {
-    match to.kem_scheme() {
+/// While an activation is scheduled and not reached such a key is [`TxError::KemNotAllowed`] (not
+/// a cached verdict); with none on this build (`KemGate::Never`, chain 22) it is `BadRecipient`,
+/// as on `main`, like every other wrong key.
+fn check_to(to: &ShieldedAddress, kem: crate::pq_policy::KemGate) -> Result<(), TxError> {
+    use crate::pq_policy::KemGate;
+    match (to.kem_scheme(), kem) {
         _ if to.kem_ek.len() == KEM_EK_BYTES => Ok(()),
-        Some(_) if kem_active => Ok(()),
-        Some(s) => Err(TxError::KemNotAllowed(s)),
-        None => Err(VestingError::BadRecipient.into()),
+        (Some(_), KemGate::Active) => Ok(()),
+        (Some(s), KemGate::Scheduled) => Err(TxError::KemNotAllowed(s)),
+        (Some(_), KemGate::Never) | (None, _) => Err(VestingError::BadRecipient.into()),
     }
 }
 
@@ -588,7 +590,7 @@ fn check_claim(
     let e = entry(ledger, id)?;
     check_nonce(e, nonce)?;
     net(amount)?;
-    check_to(to, ledger.kem_active())?;
+    check_to(to, ledger.kem_gate())?;
     let available = claimable(e, ledger.timestamp_ms(), ledger.epoch());
     if amount > available {
         return Err(VestingError::NotYetVested { available, want: amount }.into());
@@ -655,7 +657,7 @@ fn check_revoke(
         return Err(VestingError::NotRevocable.into());
     }
     net(amount)?;
-    check_to(to, ledger.kem_active())?;
+    check_to(to, ledger.kem_gate())?;
     if e.treasury.as_ref() != Some(to) {
         return Err(VestingError::NotTheTreasury.into());
     }
@@ -869,6 +871,30 @@ mod tests {
 
     fn treasury() -> ShieldedAddress {
         ShieldedAddress { pk: [9; 8], kem_ek: vec![9; KEM_EK_BYTES] }
+    }
+
+    /// Issue #217 review: a claim to an ML-KEM-1024 or hybrid address is admitted from the KEM
+    /// height, refused as `KemNotAllowed` while one is scheduled and not reached, and with none on
+    /// this build (chain 22) refused as `BadRecipient` — `main`'s permanent verdict.
+    #[test]
+    fn a_tagged_kem_claim_recipient_follows_the_kem_gate() {
+        use crate::kem::KemScheme;
+        use crate::pq_policy::KemGate;
+        for s in KemScheme::ALL {
+            let to = ShieldedAddress { pk: [2; 8], kem_ek: s.encode(&vec![0; s.raw_ek_len()]) };
+            assert_eq!(check_to(&to, KemGate::Active), Ok(()), "{s}");
+            if s.is_tagged() {
+                assert_eq!(check_to(&to, KemGate::Scheduled), Err(TxError::KemNotAllowed(s)));
+                assert_eq!(check_to(&to, KemGate::Never), Err(TxError::Vesting(VestingError::BadRecipient)));
+            } else {
+                assert_eq!(check_to(&to, KemGate::Scheduled), Ok(()));
+                assert_eq!(check_to(&to, KemGate::Never), Ok(()));
+            }
+        }
+        let junk = ShieldedAddress { pk: [2; 8], kem_ek: vec![7; 40] };
+        for g in [KemGate::Active, KemGate::Scheduled, KemGate::Never] {
+            assert_eq!(check_to(&junk, g), Err(TxError::Vesting(VestingError::BadRecipient)));
+        }
     }
 
     fn cfg(id: u8, amount: u64, start: u64, cliff: u64, linear: u64) -> VestingEntryConfig {

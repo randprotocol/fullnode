@@ -87,7 +87,23 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
   opens all three schemes at every height. The per-call leaf cap is now a cost budget (a
   1024 leaf costs 1.6× a 768 leaf, a hybrid leaf 2.6×). Measured decapsulation: 20.6 / 31.3 /
   52.6 µs. `rand_mint` takes any scheme's address, and the RPC address limit is 2 400
-  characters. Wallet support (the clients repository) is a follow-up.
+  characters. Wallet support in the clients repository is a follow-up.
+- **KEM agility, review fixes (issue #217).** Address text names the scheme: **`rand1`** stays
+  ML-KEM-768 (byte-identical), **`rand2`** is ML-KEM-1024 and **`rand3`** the hybrid;
+  `ShieldedAddress::parse_any` refuses a prefix that disagrees with the key, and `parse` is
+  `rand1`-only exactly as before (vectors: `kem_addresses` in `address-sharing.json`). With no KEM
+  height on the build (`PQ_KEM_HEIGHT = None`, chain 22), a tagged envelope or recipient key is
+  refused with `main`'s permanent error again (`EnvelopeSize` / `EnvelopeTooLarge` /
+  `BadRecipientKey` / `BadRecipient`: Reject, peer penalised, cached), not the uncached
+  `KemNotAllowed`, which is now only for a scheduled height not yet reached
+  (`pq_policy::KemGate`). `rand`: the default address stays `rand1` at every height; `rand
+  address --kem ml-kem-1024|hybrid` shows the `rand2`/`rand3` address; `rand send`, contacts,
+  `randpay:` links, bridge mints, payouts, the faucet, `multisig-private` and `rand-node vesting
+  claim --to` accept `rand2`/`rand3`; the wallet's scan opens notes under all three
+  (`pq_kem::ScanKeys`); `pq_kem::ScanHead` reads `rand_getScanLeaves` heads of every scheme; a
+  call's auditor stays `rand1`. QR memo budget beside `amount=1`: `rand2` 116 ASCII / 38
+  percent-encoded bytes, `rand3` 66 / 22. The hybrid's X25519 secret is wiped on drop
+  (`StaticSecret`); the dead `kem::ek_is_valid` is removed.
 
 ## v0.8.9 — 2026-11-29 (chain 22, **fork at block 900 000**: the hardening fork; same genesis, rolled host by host before the height)
 

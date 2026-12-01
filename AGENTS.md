@@ -104,9 +104,21 @@ and X25519 + ML-KEM-1024 is `0x03 ‖ raw` (an X-Wing-style SHA3-256 combiner). 
 code is the node-local `zkvm/src/pq_kem.rs`. The vendored `viewing.rs` is untouched, and
 `deploy/sync-zkvm.sh` excludes the new file. No guest reads KEM bytes. The rules that read them
 (`Ledger::check_note_envelope`, `tokens::check_recipient_under`, `vesting::check_to`) admit
-tagged values only from **`pq_policy::PQ_KEM_HEIGHT = None`**, and before it refuse them as
-`TxError::KemNotAllowed`, which is not cached. `ShieldedAddress::parse` stays 768-only, because
-genesis and state read through it. `parse_any` reads every scheme. Validator and aggregator
+tagged values only from **`pq_policy::PQ_KEM_HEIGHT = None`** (`PqPolicy::kem_gate` →
+`KemGate::{Active, Scheduled, Never}`). While a height is scheduled and not reached they refuse
+them as `TxError::KemNotAllowed`, which is not cached; with **no** height (`Never`, chain 22)
+they return `main`'s permanent errors (`EnvelopeSize`/`EnvelopeTooLarge`,
+`Token(BadRecipientKey)`, `Vesting(BadRecipient)`: Reject + cached), so chain-22 admission is
+unchanged. Address text: **`rand1` = ML-KEM-768 (unchanged), `rand2` = ML-KEM-1024, `rand3` =
+hybrid**; `parse_any` refuses a prefix that disagrees with the key (`PrefixMismatch`).
+`ShieldedAddress::parse` stays `rand1`/768-only and byte-identical, because genesis and state read
+through it. `parse_any` reads every scheme. Wallet (`rand`): **default `rand1` at every height**
+(user's decision, 2026-12-02); `rand address --kem ml-kem-1024|hybrid` on request; sending,
+contacts, `randpay:` links accept `rand2`/`rand3`; `wallet::classify` scans through
+`pq_kem::ScanKeys` (all three); `pq_kem::ScanHead` parses scan heads of every scheme; a call
+auditor stays `rand1`. QR memo budget beside `amount=1`: `rand2` 116 / 38 bytes, `rand3` 66 / 22
+(ASCII / percent-encoded). The hybrid's X25519 secret is a `StaticSecret` (wiped on drop);
+`KemSecret`/`ScanKeys` are not `Clone`. Validator and aggregator
 payouts and the bridge fee recipient stay 768 at every height, because of fixed-width preimages.
 The scan cap `MAX_SCAN_ROWS` is a cost budget (`viewing::leaf_cost`).
 

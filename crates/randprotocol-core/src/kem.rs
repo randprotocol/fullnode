@@ -144,6 +144,23 @@ impl KemScheme {
         }
     }
 
+    /// The visible prefix of this scheme's address text (`notes::ShieldedAddress`): `rand1` for
+    /// ML-KEM-768 (every address ever issued, byte for byte), `rand2` for ML-KEM-1024 and `rand3`
+    /// for the hybrid, so a person can tell the kind of address apart at a glance and a parser
+    /// refuses a prefix that disagrees with the key.
+    pub const fn address_prefix(self) -> &'static str {
+        match self {
+            KemScheme::MlKem768 => crate::notes::ADDRESS_PREFIX,
+            KemScheme::MlKem1024 => crate::notes::ADDRESS_PREFIX_MLKEM1024,
+            KemScheme::XWingMlKem1024 => crate::notes::ADDRESS_PREFIX_XWING,
+        }
+    }
+
+    /// The scheme whose address text starts with `prefix` (exactly `rand1`, `rand2` or `rand3`).
+    pub fn of_address_prefix(prefix: &str) -> Option<KemScheme> {
+        KemScheme::ALL.into_iter().find(|s| s.address_prefix() == prefix)
+    }
+
     /// The scheme's name as the docs and errors print it.
     pub const fn name(self) -> &'static str {
         match self {
@@ -168,34 +185,6 @@ impl std::fmt::Display for KemScheme {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.name())
     }
-}
-
-/// FIPS 203 §7.2's encapsulation-key input check over `k` packed polynomials: every 12-bit
-/// coefficient of the `384 k`-byte `ByteEncode12` below `q = 3329`. The trailing seed `ρ` is any
-/// 32 bytes and is not passed here.
-fn modulus_check(polys: &[u8]) -> bool {
-    const Q: u16 = 3329;
-    polys.as_chunks::<3>().0.iter().all(|c| {
-        let (b0, b1, b2) = (c[0] as u16, c[1] as u16, c[2] as u16);
-        (b0 | ((b1 & 0x0f) << 8)) < Q && ((b1 >> 4) | (b2 << 4)) < Q
-    })
-}
-
-/// Whether `ek` is a valid encapsulation key of some scheme: its encoding parses
-/// ([`KemScheme::of_ek`]) and its ML-KEM part passes FIPS 203's modulus check — the check
-/// `ml_kem`'s `EncapsulationKey::new` runs, restated because this crate links no KEM. An X25519
-/// public key is any 32 bytes (RFC 7748 accepts every u-coordinate). For ML-KEM-768 this is
-/// exactly `notes::kem_ek_is_valid`.
-pub fn ek_is_valid(ek: &[u8]) -> bool {
-    let Some(scheme) = KemScheme::of_ek(ek) else {
-        return false;
-    };
-    let raw = scheme.raw(ek);
-    let ml_kem = match scheme {
-        KemScheme::MlKem768 => &raw[..ML_KEM_768_EK_BYTES],
-        KemScheme::MlKem1024 | KemScheme::XWingMlKem1024 => &raw[..ML_KEM_1024_EK_BYTES],
-    };
-    modulus_check(&ml_kem[..ml_kem.len() - 32])
 }
 
 #[cfg(test)]
@@ -253,33 +242,5 @@ mod tests {
             "an untagged ML-KEM-1024 key is no scheme's"
         );
         assert_eq!(KemScheme::of_ct(&[0; 1184]), None);
-    }
-
-    #[test]
-    fn the_key_check_is_the_modulus_check_for_every_scheme() {
-        for s in KemScheme::ALL {
-            let mut ek = s.encode(&vec![0; s.raw_ek_len()]);
-            assert!(ek_is_valid(&ek), "{s}");
-            let at = if s.is_tagged() { 1 } else { 0 };
-            ek[at] = 0x01;
-            ek[at + 1] = 0x0d; // 3 329 = q in the first lane
-            assert!(!ek_is_valid(&ek), "{s}");
-            // ρ (and the X25519 key) are free.
-            let mut free = s.encode(&vec![0; s.raw_ek_len()]);
-            let n = free.len();
-            let tail = if s == KemScheme::XWingMlKem1024 {
-                64
-            } else {
-                32
-            };
-            free[n - tail..].fill(0xff);
-            assert!(ek_is_valid(&free), "{s}");
-        }
-        assert_eq!(
-            ek_is_valid(&[0; 1184]),
-            crate::notes::kem_ek_is_valid(&[0; 1184])
-        );
-        assert!(!ek_is_valid(&[0xff; 1184]));
-        assert!(!ek_is_valid(&[0; 7]));
     }
 }

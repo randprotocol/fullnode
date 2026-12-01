@@ -5779,13 +5779,48 @@ mod tests {
 
     // ---- Private multisig phase 4: a multisig auth proof waits for the key (spec §3.5) ----------
 
-    /// Issue #217: a hybrid-KEM envelope on a chain with genesis `envelope_bytes` is refused
-    /// before the KEM activation as `KemNotAllowed` — not a size verdict, and not cached, since
-    /// the height makes the same bytes valid — and admitted from it.
+    /// Issue #217: a hybrid-KEM envelope on a chain with genesis `envelope_bytes`, sized for its
+    /// scheme. While a KEM height is scheduled and not reached it is refused as `KemNotAllowed`
+    /// — not a size verdict, and not cached, since the height makes the same bytes valid — and
+    /// admitted from it.
     #[test]
-    fn admission_refuses_a_kem_envelope_before_the_kem_height_without_caching_it() {
-        use randprotocol_core::kem::KemScheme;
+    fn admission_refuses_a_kem_envelope_before_a_scheduled_kem_height_without_caching_it() {
         use randprotocol_core::pq_policy::PqPolicy;
+        let (mut l, tx, s) = hybrid_envelope_tx();
+        l.set_pq_policy(PqPolicy::unscheduled().with_kem_activation(Some(l.height() + 5)));
+        let refused = MempoolError::Invalid(TxError::KemNotAllowed(s));
+        assert_eq!(Mempool::new(10).insert(tx.clone(), &l, &StubExecutor).unwrap_err(), refused);
+        assert!(!crate::admission::is_permanent(&TxError::KemNotAllowed(s)));
+        let mut cache = crate::admission::RefusedCache::new(8);
+        assert_eq!(crate::admission::acceptance_for_pool(&refused, tx.hash(), &mut cache), crate::admission::Acceptance::Ignore);
+        assert!(cache.get(&tx.hash()).is_none(), "not cached: the height makes it valid");
+        l.set_pq_policy(PqPolicy::unscheduled().with_kem_activation(Some(0)));
+        assert!(Mempool::new(10).insert(tx, &l, &StubExecutor).is_ok());
+    }
+
+    /// Issue #217, review: with no KEM height on this build (`PQ_KEM_HEIGHT = None`, chain 22) the
+    /// same envelope can never be admitted, so it is refused exactly as `main` refuses it — the
+    /// size error, a permanent verdict: `Reject` (the peer penalised) and cached.
+    #[test]
+    fn admission_rejects_and_caches_a_kem_envelope_with_no_kem_height_as_main_did() {
+        use randprotocol_core::pq_policy::PqPolicy;
+        let (l, tx, _) = hybrid_envelope_tx();
+        assert_eq!(l.pq_policy(), PqPolicy::unscheduled());
+        assert_eq!(l.pq_policy().kem_activation(), None);
+        let w = randprotocol_core::notes::MEMO_ENVELOPE_BYTES;
+        let e = TxError::EnvelopeSize { expected: w, got: tx.bundle.as_ref().unwrap().envelopes[0].len() };
+        let refused = MempoolError::Invalid(e.clone());
+        assert_eq!(Mempool::new(10).insert(tx.clone(), &l, &StubExecutor).unwrap_err(), refused);
+        assert!(crate::admission::is_permanent(&e));
+        let mut cache = crate::admission::RefusedCache::new(8);
+        assert_eq!(crate::admission::acceptance_for_pool(&refused, tx.hash(), &mut cache), crate::admission::Acceptance::Reject);
+        assert!(cache.get(&tx.hash()).is_some(), "cached, as on main");
+    }
+
+    /// A bundle whose every envelope is a hybrid-KEM one sized for its scheme, on a ledger with
+    /// genesis `envelope_bytes` (chain 22's shape).
+    fn hybrid_envelope_tx() -> (Ledger, Transaction, randprotocol_core::kem::KemScheme) {
+        use randprotocol_core::kem::KemScheme;
         let mut l = ledger();
         let w = randprotocol_core::notes::MEMO_ENVELOPE_BYTES;
         l.set_envelope_bytes(Some(w));
@@ -5798,12 +5833,7 @@ mod tests {
         for slot in b.envelopes.iter_mut() {
             *slot = e.clone();
         }
-        let tx = StubExecutor::bound(tx);
-        let refused = MempoolError::Invalid(TxError::KemNotAllowed(s));
-        assert_eq!(Mempool::new(10).insert(tx.clone(), &l, &StubExecutor).unwrap_err(), refused);
-        assert!(!crate::admission::is_permanent(&TxError::KemNotAllowed(s)));
-        l.set_pq_policy(PqPolicy::unscheduled().with_kem_activation(Some(0)));
-        assert!(Mempool::new(10).insert(tx, &l, &StubExecutor).is_ok());
+        (l, StubExecutor::bound(tx), s)
     }
 
     /// Crypto agility (issue #213): admission refuses a key or signature of a scheme its role

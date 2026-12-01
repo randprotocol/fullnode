@@ -216,7 +216,7 @@ pub fn owner_fingerprint_of(addr: &ShieldedAddress) -> String {
 
 /// [`owner_fingerprint_of`] a pasted `rand1…` address, parsed as the wallet parses one.
 pub fn owner_fingerprint_of_text(addr: &str) -> Result<String, MsigError> {
-    let a = ShieldedAddress::parse(addr.trim()).map_err(|e| invalid(format!("not a shielded address: {e}")))?;
+    let a = ShieldedAddress::parse_any(addr.trim()).map_err(|e| invalid(format!("not a shielded address: {e}")))?;
     Ok(owner_fingerprint_of(&a))
 }
 
@@ -247,7 +247,8 @@ impl ExpectedRecipient {
             Some((a, amt)) => (a.trim(), Some(parse_amount(amt).map_err(|e| format!("has a malformed amount {amt:?}: {e}"))?)),
             None => (text, None),
         };
-        let address = ShieldedAddress::parse(addr).map_err(|e| format!("is not a shielded address: {e}"))?;
+        // Any KEM scheme's address (`rand1` / `rand2` / `rand3`, issue #217).
+        let address = ShieldedAddress::parse_any(addr).map_err(|e| format!("is not a shielded address: {e}"))?;
         Ok(ExpectedRecipient { address, amount })
     }
 }

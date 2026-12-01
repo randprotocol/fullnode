@@ -2480,10 +2480,16 @@ impl Ledger {
         };
         let r = sized(allowed.map_or(0, |s| s.envelope_overhead()));
         match (r, tagged) {
-            // Refused only because the height has not come: say so (a verdict the height
-            // changes, so the node does not cache it). Anything the allowance would not save
-            // keeps its size error.
-            (Err(_), Some(s)) if allowed.is_none() && sized(s.envelope_overhead()).is_ok() => {
+            // Refused only because a scheduled height has not come: say so (a verdict the
+            // height changes, so the node does not cache it). Anything the allowance would not
+            // save keeps its size error, and so does every tagged envelope on a build with no
+            // KEM height (`KemGate::Never`, chain 22): it can never be admitted, so it is the
+            // permanent size verdict `main` gave it, byte for byte.
+            (Err(_), Some(s))
+                if allowed.is_none()
+                    && self.kem_gate() == crate::pq_policy::KemGate::Scheduled
+                    && sized(s.envelope_overhead()).is_ok() =>
+            {
                 Err(TxError::KemNotAllowed(s))
             }
             (r, _) => r,
@@ -2495,6 +2501,13 @@ impl Ledger {
     /// [`crate::pq_policy::PQ_KEM_HEIGHT`] is unset.
     pub fn kem_active(&self) -> bool {
         self.pq_policy.kem_active(self.height)
+    }
+
+    /// Where this ledger's next block stands against the KEM activation
+    /// ([`crate::pq_policy::KemGate`]): `Never` on every chain while
+    /// [`crate::pq_policy::PQ_KEM_HEIGHT`] is unset.
+    pub fn kem_gate(&self) -> crate::pq_policy::KemGate {
+        self.pq_policy.kem_gate(self.height)
     }
 
     /// The aggregator register (spec §2.1): every row that has ever registered, keyed by
@@ -5681,6 +5694,7 @@ pub(crate) mod tests {
             ] {
                 l.set_pq_policy(policy);
                 assert_eq!(l.kem_active(), active);
+                let scheduled = l.kem_gate() == crate::pq_policy::KemGate::Scheduled;
                 for s in [KemScheme::MlKem1024, KemScheme::XWingMlKem1024] {
                     n += 10;
                     let full = env(s, bound + s.envelope_overhead());
@@ -5695,8 +5709,14 @@ pub(crate) mod tests {
                             Some(w) => assert_eq!(r, Err(TxError::EnvelopeSize { expected: w + s.envelope_overhead(), got: over.len() })),
                             None => assert_eq!(r, Err(TxError::EnvelopeTooLarge)),
                         }
-                    } else {
+                    } else if scheduled {
                         assert_eq!(r, Err(TxError::KemNotAllowed(s)), "{s} {exact:?} before the height");
+                    } else {
+                        // No KEM height on this build (chain 22): `main`'s size verdict, byte for
+                        // byte — a permanent one, since nothing can ever admit these bytes.
+                        assert_eq!(r, refused(full.len()), "{s} {exact:?} with no height");
+                    }
+                    if !active {
                         // Not saved by the height either way: the size error, as before.
                         let mut over = full.clone();
                         over.body.push(0);
@@ -5722,12 +5742,19 @@ pub(crate) mod tests {
     fn a_tagged_kem_recipient_is_an_address_only_from_the_kem_height() {
         use crate::kem::KemScheme;
         use crate::ledger::tokens::{check_recipient, check_recipient_under, TokenError};
+        use crate::pq_policy::KemGate;
         for s in KemScheme::ALL {
             let a = crate::notes::ShieldedAddress { pk: [1; 8], kem_ek: s.encode(&vec![0; s.raw_ek_len()]) };
-            assert_eq!(check_recipient_under(&a, true), Ok(()), "{s}");
-            let before = check_recipient_under(&a, false);
+            assert_eq!(check_recipient_under(&a, KemGate::Active), Ok(()), "{s}");
+            let before = check_recipient_under(&a, KemGate::Scheduled);
+            let never = check_recipient_under(&a, KemGate::Never);
             if s.is_tagged() {
                 assert_eq!(before, Err(TxError::KemNotAllowed(s)));
+                // No KEM height on this build: `main`'s permanent verdict, unchanged.
+                assert_eq!(
+                    never,
+                    Err(TxError::Token(TokenError::BadRecipientKey { expected: crate::notes::KEM_EK_BYTES, got: s.ek_len() }))
+                );
                 assert_eq!(
                     check_recipient(&a),
                     Err(TokenError::BadRecipientKey { expected: crate::notes::KEM_EK_BYTES, got: s.ek_len() }),
@@ -5735,15 +5762,16 @@ pub(crate) mod tests {
                 );
             } else {
                 assert_eq!(before, Ok(()));
+                assert_eq!(never, Ok(()));
             }
         }
         let short = crate::notes::ShieldedAddress { pk: [1; 8], kem_ek: vec![6; 32] };
         assert_eq!(
-            check_recipient_under(&short, false),
+            check_recipient_under(&short, KemGate::Scheduled),
             Err(TxError::Token(TokenError::BadRecipientKey { expected: crate::notes::KEM_EK_BYTES, got: 32 }))
         );
         let junk = crate::notes::ShieldedAddress { pk: [1; 8], kem_ek: vec![7; 1569] };
-        assert!(check_recipient_under(&junk, true).is_err(), "an unknown tag is no address");
+        assert!(check_recipient_under(&junk, KemGate::Active).is_err(), "an unknown tag is no address");
     }
 
     /// The one rule of the call-input envelope the chain does enforce, through a real ledger.

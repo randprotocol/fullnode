@@ -37,6 +37,33 @@ fn rand_address_prints_exactly_the_address_on_a_piped_stdout() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("fingerprint"), "the fingerprint still shows, on stderr");
 }
 
+/// Issue #217: `rand address --kem` shows the same wallet's `rand2` (ML-KEM-1024) and `rand3`
+/// (hybrid) addresses — one address on stdout, as for `rand1` — and the default, and
+/// `--kem ml-kem-768`, print the `rand1` address byte for byte.
+#[test]
+fn rand_address_kem_prints_each_schemes_address_and_defaults_to_rand1() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = keygen(&dir);
+    let plain = rand(&key, &["address"]);
+    assert!(plain.status.success());
+    let explicit = rand(&key, &["address", "--kem", "ml-kem-768"]);
+    assert_eq!(explicit.stdout, plain.stdout, "the default is ML-KEM-768");
+    assert_eq!(explicit.stderr, plain.stderr, "and nothing more is said about it");
+    let first = String::from_utf8(plain.stdout).unwrap();
+    let pk = randprotocol_core::notes::ShieldedAddress::parse(first.trim_end()).unwrap().pk;
+    for (scheme, prefix) in [("ml-kem-1024", "rand2"), ("hybrid", "rand3")] {
+        let out = rand(&key, &["address", "--kem", scheme]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let address = stdout.trim_end_matches('\n');
+        assert!(address.starts_with(prefix) && !address.contains(char::is_whitespace), "{stdout:?}");
+        let a = randprotocol_core::notes::ShieldedAddress::parse_any(address).unwrap();
+        assert_eq!(a.pk, pk, "the same wallet");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("KEM activation height"));
+    }
+    assert!(!rand(&key, &["address", "--kem", "ml-kem-512"]).status.success());
+}
+
 #[test]
 fn rand_send_without_yes_on_a_non_tty_stdin_refuses_clearly() {
     let dir = tempfile::tempdir().unwrap();

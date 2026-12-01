@@ -32,8 +32,9 @@ A **shielded address** is 32 bytes of `pk` plus the 1184-byte ML-KEM-768 encapsu
 envelopes are sealed to, base58 after the `rand1` prefix — about 1.6 KB of text. It is public
 by design: anyone may pay it, and holding it tells you nothing about what it holds.
 
-Issue #217 adds ML-KEM-1024 and X25519 + ML-KEM-1024 addresses (a tagged `kem_ek`, about 2.2 KB
-of text) derived from the same viewing key. A node scans all three kinds. The chain admits the
+Issue #217 adds ML-KEM-1024 (`rand2…`) and X25519 + ML-KEM-1024 (`rand3…`) addresses (a tagged
+`kem_ek`, about 2.2 KB of text) derived from the same viewing key; an ML-KEM-768 address stays
+`rand1…`, byte for byte, and is the wallet's default. A node and `rand` scan all three kinds. The chain admits the
 new kinds only from `pq_policy::PQ_KEM_HEIGHT`, which is unset, so chain 22 still uses
 ML-KEM-768 only. See [`pq-schemes.md`](pq-schemes.md#kem-schemes-viewing-keys-and-note-envelopes).
 

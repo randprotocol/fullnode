@@ -519,7 +519,7 @@ pub fn cell_fee_of(ledger: &Ledger, action: &Action) -> u64 {
 
 /// The byte-level rules of a transition: everything decidable from the action and the bundle's
 /// burn fields alone, in the order spec §6 lists them. No state is read.
-fn check_shape(tx: &Transaction, transition: &Transition, kem_active: bool) -> Result<(), TxError> {
+fn check_shape(tx: &Transaction, transition: &Transition, kem: crate::pq_policy::KemGate) -> Result<(), TxError> {
     let t = transition;
     if t.reads.len() > MAX_READS {
         return Err(ProgramStateError::TooManyReads(t.reads.len()).into());
@@ -552,7 +552,7 @@ fn check_shape(tx: &Transaction, transition: &Transition, kem_active: bool) -> R
         if p.amount >= MAX_NOTE_VALUE {
             return Err(ProgramStateError::PayoutTooLarge(p.amount).into());
         }
-        tokens::check_recipient_under(&p.recipient, kem_active)?;
+        tokens::check_recipient_under(&p.recipient, kem)?;
     }
     Ok(())
 }
@@ -714,7 +714,7 @@ pub(super) fn validate(
     if let Some(h) = ref_height {
         ledger.block_facts_at(h)?;
     }
-    check_shape(tx, transition, ledger.kem_active())?;
+    check_shape(tx, transition, ledger.kem_gate())?;
     // The program, and the segment rule against its public input's length.
     let record = ledger.program(program).ok_or(TxError::UnknownProgram(*program))?;
     let public = record.public_len as usize;

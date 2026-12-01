@@ -1400,21 +1400,24 @@ pub fn check_recipient(recipient: &ShieldedAddress) -> Result<(), TokenError> {
     Ok(())
 }
 
-/// [`check_recipient`] with the KEM activation (issue #217, `Ledger::kem_active`): from it, a
+/// [`check_recipient`] with the KEM activation (issue #217, `Ledger::kem_gate`): from it, a
 /// recipient whose `kem_ek` is an ML-KEM-1024 or hybrid key's encoding
-/// ([`crate::kem::KemScheme::of_ek`]) is an address too. Before it such a key is refused as
-/// [`TxError::KemNotAllowed`] (the height changes that verdict, so it is not a cached one), and
-/// every other key exactly as `check_recipient` refuses it.
-pub fn check_recipient_under(recipient: &ShieldedAddress, kem_active: bool) -> Result<(), TxError> {
+/// ([`crate::kem::KemScheme::of_ek`]) is an address too. While an activation is scheduled and not
+/// reached such a key is refused as [`TxError::KemNotAllowed`] (the height changes that verdict,
+/// so it is not a cached one). With no activation on this build (`KemGate::Never`, chain 22) it
+/// can never be admitted, and every key — tagged or not — is refused exactly as
+/// `check_recipient` refuses it (`BadRecipientKey`, a permanent verdict).
+pub fn check_recipient_under(recipient: &ShieldedAddress, kem: crate::pq_policy::KemGate) -> Result<(), TxError> {
+    use crate::pq_policy::KemGate;
     let got = recipient.kem_ek.len();
-    match recipient.kem_scheme() {
+    match (recipient.kem_scheme(), kem) {
         _ if got == KEM_EK_BYTES => Ok(()),
-        Some(s) if kem_active => {
+        (Some(s), KemGate::Active) => {
             debug_assert!(s.is_tagged());
             Ok(())
         }
-        Some(s) => Err(TxError::KemNotAllowed(s)),
-        None => Err(TokenError::BadRecipientKey { expected: KEM_EK_BYTES, got }.into()),
+        (Some(s), KemGate::Scheduled) => Err(TxError::KemNotAllowed(s)),
+        (Some(_), KemGate::Never) | (None, _) => Err(TokenError::BadRecipientKey { expected: KEM_EK_BYTES, got }.into()),
     }
 }
 
@@ -1640,7 +1643,7 @@ pub(super) fn validate(
                 // A recipient nobody can seal a note to is not an address — the payout rule of
                 // `staking::check_bond` and `aggregation::check_register`, here for the note this
                 // registration is about to append.
-                check_recipient_under(&m.recipient, ledger.kem_active())?;
+                check_recipient_under(&m.recipient, ledger.kem_gate())?;
             }
             // The state lookups. The id binds every declared field and the *whole* initial mint,
             // so the identical declaration twice is the same asset — and the second is refused
@@ -1693,7 +1696,7 @@ pub(super) fn validate(
                 return Err(TokenError::ZeroAmount.into());
             }
             // Byte-level too, and before the registry: the recipient is the note's owner.
-            check_recipient_under(recipient, ledger.kem_active())?;
+            check_recipient_under(recipient, ledger.kem_gate())?;
             // Registered, `Key`-authorised, at the nonce its row expects — the triple
             // `SetAuthority` shares (see [`key_authority`]).
             let (info, pk) = key_authority(registry, *asset, *nonce)?;
