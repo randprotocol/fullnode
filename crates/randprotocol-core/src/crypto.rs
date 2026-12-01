@@ -38,9 +38,15 @@ pub const MAX_LATTICE_SIGNATURE_LEN: usize = SigScheme::max_len(true, false);
 /// The FIPS 204 context string every ML-DSA signature on this chain is made and verified under
 /// (pure mode): `M' = 0x00 ‖ len(ctx) ‖ ctx ‖ M`.
 pub const ML_DSA_CONTEXT: &[u8] = b"randprotocol";
-/// The FIPS 205 context string of the hybrid's SLH-DSA half — the same string as ML-DSA's
-/// (`M' = 0x00 ‖ len(ctx) ‖ ctx ‖ M`, pure mode).
-pub const SLH_DSA_CONTEXT: &[u8] = ML_DSA_CONTEXT;
+/// The context string both halves of the custody hybrid are made and verified under — FIPS 204
+/// for the ML-DSA-65 half, FIPS 205 for the SLH-DSA half, pure mode (`M' = 0x00 ‖ len(ctx) ‖
+/// ctx ‖ M`). It is not [`ML_DSA_CONTEXT`]: the ML-DSA half is a signature by a raw ML-DSA-65
+/// key, so under the plain context it would verify, stripped of its SLH-DSA half, as an
+/// ML-DSA-65 signature under a tagged ML-DSA-65 key with the hybrid's first half as its bytes.
+/// Under its own context neither half verifies alone under any non-hybrid key. The SLH-DSA half
+/// takes the same string: no scheme here signs with SLH-DSA alone today, and one that ever does
+/// takes its own context, so the hybrid's half can never be lifted into it either.
+pub const HYBRID_CONTEXT: &[u8] = b"randprotocol-hybrid";
 
 /// The hybrid's halves (issue #216): ML-DSA-65's key and signature lengths, then SLH-DSA-SHA2-128s's
 /// (FIPS 205 table 2: n = 16, pk 2n, sig 7 856).
@@ -76,7 +82,7 @@ pub enum SigScheme {
     /// FIPS 204 ML-DSA-87 (`0x04`), context [`ML_DSA_CONTEXT`].
     MlDsa87,
     /// The custody hybrid (`0x20`, issue #216): ML-DSA-65 + FIPS 205 SLH-DSA-SHA2-128s, both under
-    /// the context `randprotocol`. Key `ML-DSA-65 pk ‖ SLH-DSA pk`, signature `ML-DSA-65 sig ‖
+    /// the context [`HYBRID_CONTEXT`] (`randprotocol-hybrid`). Key `ML-DSA-65 pk ‖ SLH-DSA pk`, signature `ML-DSA-65 sig ‖
     /// SLH-DSA sig`; it verifies only when **both** halves verify the same message, so a forger
     /// must break a lattice and a hash-based scheme.
     HybridMlDsa65SlhDsa128s,
@@ -473,8 +479,9 @@ impl PublicKey {
     /// Verify `sig` over `msg` under this key's scheme. Returns false on any malformed input
     /// and whenever the signature's scheme is not the key's: a signature never crosses schemes.
     ///
-    /// A hybrid verdict is remembered (issue #216, [`hybrid_verdicts`]): its SLH-DSA half costs
-    /// about a millisecond, and the same attestation or multisig signature is verified at
+    /// A hybrid verdict is remembered (issue #216, [`hybrid_verdicts`]): a hybrid verify costs
+    /// ~130 µs on an M4 Max (`rand-node bench sig`: the ML-DSA-65 half ~50 µs, the SLH-DSA half
+    /// ~80 µs; a memo hit 8 µs), against ~35 µs for Dilithium2, and the same attestation or multisig signature is verified at
     /// admission, at proposal and on every block replay. Only `true` is remembered, keyed by the
     /// key, message and signature bytes, so a cached verdict is exactly the one a verify returns.
     pub fn verify(&self, msg: &[u8], sig: &Signature) -> bool {
@@ -601,7 +608,8 @@ impl HybridKeypair {
 }
 
 /// Both halves of a hybrid signature over `msg` under the raw key `pk`: the cheap parses first,
-/// then ML-DSA-65 (~50 µs), and SLH-DSA (the slow half) only when that passed.
+/// then ML-DSA-65 (~50 µs), and SLH-DSA (the slow half, ~80 µs) only when that passed — ~130 µs
+/// in all on an M4 Max (`rand-node bench sig`; `docs/pq-schemes.md` "Measured cost").
 fn verify_hybrid(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let (ml_pk, slh_pk) = pk.split_at(HYBRID_ML_DSA_PUBLIC_KEY_LEN);
     let (ml_sig, slh_sig) = sig.split_at(HYBRID_ML_DSA_SIGNATURE_LEN);
@@ -612,19 +620,19 @@ fn verify_hybrid(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     ) else {
         return false;
     };
-    ml_pk.verify(msg, ml_sig, Some(ML_DSA_CONTEXT)) && {
+    ml_pk.verify(msg, ml_sig, Some(HYBRID_CONTEXT)) && {
         hybrid_verdicts::SLH_VERIFIES.with(|c| c.set(c.get() + 1));
-        slh_pk.try_verify_with_context(msg, SLH_DSA_CONTEXT, &slh_sig).is_ok()
+        slh_pk.try_verify_with_context(msg, HYBRID_CONTEXT, &slh_sig).is_ok()
     }
 }
 
 /// The SLH-DSA-SHA2-128s half alone: `sig` (7 856 bytes) over `msg` under `pk` (32 bytes), pure
-/// FIPS 205 with the context `randprotocol`. No consensus rule calls it — a hybrid signature is
+/// FIPS 205 with the hybrid's context [`HYBRID_CONTEXT`]. No consensus rule calls it — a hybrid signature is
 /// only ever checked whole ([`PublicKey::verify`]) — it is here so `rand-node bench sig` can time
 /// the slow half by itself.
 pub fn slh_dsa_verify(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     match (slh_dsa::VerifyingKey::<Sha2_128s>::try_from(pk), slh_dsa::Signature::<Sha2_128s>::try_from(sig)) {
-        (Ok(pk), Ok(sig)) => pk.try_verify_with_context(msg, SLH_DSA_CONTEXT, &sig).is_ok(),
+        (Ok(pk), Ok(sig)) => pk.try_verify_with_context(msg, HYBRID_CONTEXT, &sig).is_ok(),
         _ => false,
     }
 }
@@ -660,8 +668,8 @@ pub mod hybrid_verdicts {
     }
 
     /// How many hybrid signatures' SLH-DSA halves this thread has verified — what tests (here
-    /// and the node's mempool) read to show a memo hit runs none. A thread-local add beside an
-    /// ~80 µs verify.
+    /// and the node's mempool) read to show a memo hit runs none. A thread-local add beside the
+    /// ~80 µs SLH-DSA verify it counts.
     pub fn slh_verifies() -> usize {
         SLH_VERIFIES.with(|c| c.get())
     }
@@ -809,7 +817,7 @@ impl Keypair {
     }
 
     pub fn sign(&self, msg: &[u8]) -> Signature {
-        // The context is 12 bytes, under FIPS 204's 255, so ML-DSA signing cannot refuse.
+        // The contexts are 12 and 19 bytes, under FIPS 204/205's 255, so signing cannot refuse.
         const CTX: &str = "the context is shorter than 256 bytes";
         let raw = match &self.inner {
             Inner::Dilithium2(k) => k.sign(msg).to_vec(),
@@ -817,10 +825,10 @@ impl Keypair {
             Inner::MlDsa65(k) => k.sign(msg, Some(ML_DSA_CONTEXT), RandomMode::Deterministic).expect(CTX).to_vec(),
             Inner::MlDsa87(k) => k.sign(msg, Some(ML_DSA_CONTEXT), RandomMode::Deterministic).expect(CTX).to_vec(),
             Inner::Hybrid(k) => {
-                let mut raw = k.ml_dsa.sign(msg, Some(ML_DSA_CONTEXT), RandomMode::Deterministic).expect(CTX).to_vec();
+                let mut raw = k.ml_dsa.sign(msg, Some(HYBRID_CONTEXT), RandomMode::Deterministic).expect(CTX).to_vec();
                 // FIPS 205's deterministic variant (`opt_rand = PK.seed`): one key, one message,
                 // one signature, as every other scheme here.
-                let slh = k.slh_dsa.try_sign_with_context(msg, SLH_DSA_CONTEXT, None).expect(CTX);
+                let slh = k.slh_dsa.try_sign_with_context(msg, HYBRID_CONTEXT, None).expect(CTX);
                 raw.extend_from_slice(&slh.to_bytes());
                 raw
             }
@@ -1328,7 +1336,7 @@ mod tests {
     /// `SLH-DSA-keyGen-FIPS205` internalProjection, vsId 53, test group 1, all ten cases, as the
     /// RustCrypto crate ships them): `slh_keygen_internal(SK.seed, SK.prf, PK.seed)` gives `pk`
     /// byte for byte. ACVP publishes no SHA2-128s signature vectors; signing is checked by
-    /// [`hybrid_signs_under_the_randprotocol_context`] and the pinned digest below.
+    /// [`hybrid_signs_under_the_hybrid_context`] and the pinned digest below.
     #[test]
     fn slh_dsa_sha2_128s_matches_the_acvp_keygen_vectors() {
         const KEYGEN: [(u32, &str, &str, &str, &str); 10] = [
@@ -1356,9 +1364,10 @@ mod tests {
     /// SLH-DSA's three seeds the first 48 bytes of blake3's XOF over `"rand-hybrid-slhdsa128s" ‖
     /// seed`, whose first 32 are `Hash::digest_domain`); signing is deterministic; the signature is
     /// `ML-DSA-65 sig ‖ SLH-DSA sig`, each half verifying under the crates' own verify with the
-    /// context `randprotocol` and not without it; the signature digest is pinned.
+    /// context `randprotocol-hybrid` and neither under the plain `randprotocol` nor without one;
+    /// the signature digest is pinned.
     #[test]
-    fn hybrid_signs_under_the_randprotocol_context() {
+    fn hybrid_signs_under_the_hybrid_context() {
         let seed = [0x2a; 32];
         let kp = Keypair::from_seed_with(HYBRID, seed).unwrap();
         let pk = kp.public_key();
@@ -1381,9 +1390,12 @@ mod tests {
         assert_eq!(kp.sign(b"m"), sig, "deterministic");
         assert!(pk.verify_uncached(b"m", &sig) && !pk.verify_uncached(b"n", &sig));
         let (ml_sig, slh_sig) = sig.as_bytes()[1..].split_at(3309);
-        assert!(ml.verify(b"m", ml_sig, Some(b"randprotocol")) && !ml.verify(b"m", ml_sig, None));
+        assert_eq!(HYBRID_CONTEXT, b"randprotocol-hybrid");
+        assert!(ml.verify(b"m", ml_sig, Some(b"randprotocol-hybrid")));
+        assert!(!ml.verify(b"m", ml_sig, Some(ML_DSA_CONTEXT)) && !ml.verify(b"m", ml_sig, None));
         let slh_sig = slh_dsa::Signature::<Sha2_128s>::try_from(slh_sig).unwrap();
-        assert!(slh_vk.try_verify_with_context(b"m", b"randprotocol", &slh_sig).is_ok());
+        assert!(slh_vk.try_verify_with_context(b"m", b"randprotocol-hybrid", &slh_sig).is_ok());
+        assert!(slh_vk.try_verify_with_context(b"m", ML_DSA_CONTEXT, &slh_sig).is_err());
         assert!(slh_vk.try_verify_with_context(b"m", b"", &slh_sig).is_err());
         assert_eq!(Hash::digest(sig.as_bytes()).to_hex(), HYBRID_SIG_BLAKE3, "the pinned hybrid signature");
         assert_eq!(Keypair::from_seed_with(HYBRID, seed).unwrap().public_key(), pk, "deterministic from the seed");
@@ -1393,11 +1405,13 @@ mod tests {
         assert_eq!(bincode::deserialize::<(PublicKey, Signature)>(&bin).unwrap(), (pk.clone(), sig.clone()));
     }
 
-    const HYBRID_SIG_BLAKE3: &str = "72dc69092c69acc2a1feb82c9ff27d2d3e2da5a9536723c316a29cc607a8f2e7";
+    const HYBRID_SIG_BLAKE3: &str = "e9e72836a3e75d905e8ad528c22e2dc260480d63f4dc245da862625ba4bc07ed";
 
     /// Both halves must verify: corrupting either half (or swapping in another key's half, or
     /// presenting the ML-DSA-65 half alone as an ML-DSA-65 signature) fails, and so does a hybrid
-    /// signature under the same seed's plain ML-DSA-65 key.
+    /// signature under the same seed's plain ML-DSA-65 key. The stripped ML-DSA half does not
+    /// verify under an ML-DSA-65 key made of the hybrid key's first half either: it is signed
+    /// under [`HYBRID_CONTEXT`], every ML-DSA-65 key verifies under [`ML_DSA_CONTEXT`].
     #[test]
     fn a_hybrid_with_one_half_corrupted_fails() {
         let kp = Keypair::from_seed_with(HYBRID, [3; 32]).unwrap();
@@ -1422,7 +1436,8 @@ mod tests {
         assert!(!pk.verify(b"m", &ml_alone), "half a hybrid is no hybrid signature");
         let ml_key = PublicKey::from_bytes(&[&[SigScheme::MlDsa65.id()][..], &pk.as_bytes()[1..1953]].concat()).unwrap();
         assert!(!ml_key.verify(b"m", &sig), "a hybrid signature never verifies under an ML-DSA-65 key");
-        assert!(ml_key.verify(b"m", &ml_alone), "(the half itself is a good ML-DSA-65 signature)");
+        assert!(!ml_key.verify(b"m", &ml_alone), "the stripped half is no ML-DSA-65 signature: another context");
+        assert!(!ml_key.verify_uncached(b"m", &ml_alone));
     }
 
     /// The verdict memo: a second verify of the same key, message and signature runs no SLH-DSA

@@ -48,7 +48,8 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
   [`docs/pq-schemes.md`](docs/pq-schemes.md#custody-hybrid-issue-216)). Scheme `0x20`: key
   `ML-DSA-65 pk ‖ SLH-DSA pk` (1 985 bytes encoded), signature `ML-DSA-65 sig ‖ SLH-DSA sig`
   (11 166), both halves must verify, both derived from one seed under `rand-hybrid-mldsa65` /
-  `rand-hybrid-slhdsa128s`, context `randprotocol`, deterministic. New dependency
+  `rand-hybrid-slhdsa128s`, both halves under their own context `randprotocol-hybrid`
+  (`crypto::HYBRID_CONTEXT`; neither half verifies alone under a non-hybrid key), deterministic. New dependency
   `slh-dsa = "=0.2.0-rc.5"` (RustCrypto; keygen checked against NIST ACVP). Allowed from
   the agility height for guardians, the pause key and multisig signers only; behind a third
   height keyed by genesis hash, **`PQ_CUSTODY_HYBRID_ACTIVATIONS`** (chain 22's row unset; at or after level 3), a new guardian, pause or

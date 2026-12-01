@@ -28,8 +28,8 @@ pub const PEER_TX_PER_SEC: f64 = 4.0;
 
 /// What one custody-hybrid signature (ML-DSA-65 + SLH-DSA-SHA2-128s, issue #216) adds to a
 /// gossiped transaction's cost in the per-peer budget above, in transactions. Measured on an M4
-/// Max (`rand-node bench sig`): a hybrid verify without the memo is ~130 µs against ~37 µs for
-/// Dilithium2, and six guardians' co-signatures ~0.8 ms against ~0.2 ms; half a transaction per
+/// Max (`rand-node bench sig`): a hybrid verify without the memo is ~130 µs (ML-DSA-65 half ~50,
+/// SLH-DSA half ~80) against ~35 µs for Dilithium2, and six guardians' co-signatures ~0.8 ms against ~0.2 ms; half a transaction per
 /// signature prices a six-guardian hybrid attestation at 4 (its verify-time ratio). The 11 KB
 /// each are already charged by the frame byte meter (`network::FrameMeter`).
 pub const HYBRID_SIGNATURE_COST: f64 = 0.5;

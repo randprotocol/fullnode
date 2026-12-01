@@ -251,9 +251,20 @@ forgery has to break both ML-DSA-65 and SLH-DSA-SHA2-128s.
 bytes; the signature is `0x20 ‖ ML-DSA-65 sig (3 309) ‖ SLH-DSA sig (7 856)`, 11 166 bytes. Fixed
 lengths, so the split is unambiguous. Both halves must verify: `PublicKey::verify` parses both
 halves first (no signature work), verifies the ML-DSA-65 half (~50 µs), and runs the SLH-DSA verify
-only when that passed. Both are pure mode with `ctx = "randprotocol"`, and signing is
-deterministic (SLH-DSA signs with `opt_rand = PK.seed`, FIPS 205 §10.2.1), so one key signs one
-message to one signature.
+only when that passed. Both are pure mode with their own context, `ctx = "randprotocol-hybrid"`
+(`crypto::HYBRID_CONTEXT`), and signing is deterministic (SLH-DSA signs with `opt_rand = PK.seed`,
+FIPS 205 §10.2.1), so one key signs one message to one signature.
+
+*Why a context of its own.* The ML-DSA half is an ordinary ML-DSA-65 signature by a raw ML-DSA-65
+key. Under the plain `randprotocol` context, a hybrid signature stripped of its SLH-DSA half and
+re-tagged `0x03` would verify under the ML-DSA-65 key `0x03 ‖ (the hybrid key's first half)` — a
+signature by a custody key, valid without the hash-based half, under a key anyone can write down.
+Nothing in consensus lists such a key today, but the rule "a forger must break both" should not
+rest on that. Under `randprotocol-hybrid` the half verifies under no plain ML-DSA key
+(`crypto::tests::a_hybrid_with_one_half_corrupted_fails` asserts it). The SLH-DSA half takes the
+same context: no scheme here signs with SLH-DSA alone, and if one ever does it takes its own
+context, so the hybrid's half cannot be lifted into it either; one string for both halves keeps
+the construction one rule.
 
 **Keys.** One 32-byte seed derives both halves under their own domains:
 
@@ -264,17 +275,19 @@ message to one signature.
 The two halves share no key material, and neither is the seed's plain ML-DSA-65 key.
 
 **Crate.** RustCrypto `slh-dsa = "=0.2.0-rc.5"` (pure Rust, `default-features = false`,
-`alloc`). 0.1.0, the only non-prerelease, depends on prerelease `signature` 2.3 and
+`alloc`, `zeroize`). 0.1.0, the only non-prerelease, depends on prerelease `signature` 2.3 and
 `hybrid-array` 0.2 and lacks the FIPS 205 context API; 0.2.0-rc.5 adds no crate to the lock beyond
 itself (`sha2`, `hmac`, `digest`, `hybrid-array`, `signature`, `zerocopy`… are already there). It
-passes `cargo deny check bans licenses sources`; `cargo deny check advisories` and `cargo audit`
+passes `cargo deny check bans licenses sources` (with the `zeroize` feature on, so the
+SLH-DSA signing key's `SK.seed` and `SK.prf` are wiped on drop, as `Keypair` already wipes its
+seed); `cargo deny check advisories` and `cargo audit`
 report only the three advisories the base already carries (`curve25519-dalek` RUSTSEC-2026-0620
 on 4.1.3 and 5.0.0, `snow` RUSTSEC-2026-0626), none in `slh-dsa`'s tree. Its key generation is
 checked against NIST's ACVP `SLH-DSA-keyGen-FIPS205` vectors (vsId 53, SHA2-128s, all ten cases:
 `crypto::tests::slh_dsa_sha2_128s_matches_the_acvp_keygen_vectors`). ACVP publishes no SHA2-128s
 signature vectors, so signing is checked by verifying each half with the crate's own verify, with
-and without the context, and by a pinned digest of our deterministic signature
-(`hybrid_signs_under_the_randprotocol_context`).
+under `randprotocol-hybrid` and not under `randprotocol` or no context, and by a pinned digest of
+our deterministic signature (`hybrid_signs_under_the_hybrid_context`).
 
 **Policy.** A third height, keyed by genesis hash like the others:
 `pq_policy::PQ_CUSTODY_HYBRID_ACTIVATIONS`, chain 22's row
@@ -304,7 +317,8 @@ signature until activation, every chain-22 co-signature is over `-1`. Rule 4
 (`verify_pq_signatures`) first checks, for every signature, that it is one scheme's encoding of
 the **same scheme as its key** — no signature work — and refuses the list (`PqBadSignature
 { index }`) before any verify if one is not; then it verifies each. So a hybrid co-signature with
-its SLH-DSA half stripped (a valid-looking ML-DSA-65 signature) costs no SLH-DSA verify. The bridge
+its SLH-DSA half stripped (a well-formed ML-DSA-65 encoding, though under the hybrid context it
+verifies under no ML-DSA-65 key) costs no SLH-DSA verify. The bridge
 repository's guardian daemons must sign `-2` with a hybrid key before a hybrid set is rotated in.
 
 **Cost at admission.**
@@ -409,7 +423,10 @@ above.
 | hybrid-ml-dsa-65-slh-dsa-128s | 1 985 | 11 166 | 78 543 | 129 | 67 058 | 0.78 |
 
 - **SLH-DSA-SHA2-128s alone** (`crypto::slh_dsa_verify` on the hybrid's second half): 83 µs
-  verify. The hybrid verify (129 µs) is the ML-DSA-65 half plus that. A verdict-memo hit is 8 µs.
+  verify. The hybrid verify (129 µs) is the ML-DSA-65 half (~50 µs) plus that. A verdict-memo hit
+  is 8 µs. A re-run after the move to the `randprotocol-hybrid` context (2026-12-02) gave 128.8 µs
+  hybrid, 76.5 µs SLH-DSA half, 8.0 µs memo hit: the code comments round these to ~130 / ~80 /
+  ~50 µs.
 - **Six guardians:** a hybrid attestation's co-signatures are 67 KB, 4.6× Dilithium2's 14.6 KB,
   and verify in 0.8 ms uncached, 4.3× Dilithium2's 0.18 ms. That ratio sets
   `HYBRID_SIGNATURE_COST` (1 + 6 × 0.5 = 4).
