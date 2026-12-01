@@ -1874,12 +1874,13 @@ Params: `[]`. Operator listener only (not in the public allow-list). Result, at 
 #214, [`docs/pq-schemes.md`](pq-schemes.md#level-3-issue-214)):
 ```json
 { "height": 912345, "agility_height": null, "level3_height": null, "level3_active": false,
+  "hybrid_height": null, "hybrid_active": false,
   "custody_accounts": ["51d02a90…439a"],
-  "keys": [ { "role": "Validator", "holder": "2nRdFC…", "scheme": "dilithium2", "pending": false },
-            { "role": "Guardian", "holder": "guardian 0", "scheme": "dilithium2", "pending": false },
-            { "role": "PauseKey", "holder": "pause key", "scheme": "dilithium2", "pending": false },
-            { "role": "CustodySigner", "holder": "51d02a90…439a signer 0", "scheme": "dilithium2", "pending": false },
-            { "role": "Guardian", "holder": "pending guardian 0", "scheme": "dilithium2", "pending": true } ] }
+  "keys": [ { "role": "Validator", "holder": "2nRdFC…", "scheme": "dilithium2", "needs": "level3", "pending": false },
+            { "role": "Guardian", "holder": "guardian 0", "scheme": "dilithium2", "needs": "level3", "pending": false },
+            { "role": "PauseKey", "holder": "pause key", "scheme": "dilithium2", "needs": "level3", "pending": false },
+            { "role": "CustodySigner", "holder": "51d02a90…439a signer 0", "scheme": "dilithium2", "needs": "level3", "pending": false },
+            { "role": "Guardian", "holder": "pending guardian 0", "scheme": "dilithium2", "needs": "level3", "pending": true } ] }
 ```
 `keys` lists every key still holding a level-3 role with a scheme below ML-DSA-65 (`dilithium2`,
 `ml-dsa-44`, or `unknown` for bytes of no scheme): registered validators with stake bonded or
@@ -1888,7 +1889,10 @@ that exists — then, with `"pending": true`, the keys of PQ-set and pause-key r
 and not yet in effect. Nothing refuses the active ones; from `level3_height` only *new* keys in
 these roles must be ML-DSA-65 or ML-DSA-87, and a pending rotation that comes due at or after it
 with a key below level 3 is dropped, not seated. The heights are `null` while unscheduled (every
-chain today).
+chain today). `needs` is `"level3"` for those. Once `hybrid_height` is scheduled (issue #216,
+[`docs/pq-schemes.md`](pq-schemes.md#custody-hybrid-issue-216)), every guardian, pause and
+custody key that is not `hybrid-ml-dsa-65-slh-dsa-128s` is listed as well, with
+`"needs": "hybrid"`; `hybrid_active` is whether the tip is at or past it.
 
 ### `rand_getMempoolInfo`
 Params: `[]`. Result:

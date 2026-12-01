@@ -44,6 +44,27 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
   that loads a key file — the node itself, rotations, `bridge-gov`, multisig, and the wallet's
   authority and trading keys — signs with its scheme. `rand-node bench sig` measures sign/verify
   time and QC size per scheme. With both heights unset nothing on chain 22 changes.
+- **Custody hybrid ML-DSA-65 + SLH-DSA-SHA2-128s** (issue #216;
+  [`docs/pq-schemes.md`](docs/pq-schemes.md#custody-hybrid-issue-216)). Scheme `0x20`: key
+  `ML-DSA-65 pk ‖ SLH-DSA pk` (1 985 bytes encoded), signature `ML-DSA-65 sig ‖ SLH-DSA sig`
+  (11 166), both halves must verify, both derived from one seed under `rand-hybrid-mldsa65` /
+  `rand-hybrid-slhdsa128s`, context `randprotocol`, deterministic. New dependency
+  `slh-dsa = "=0.2.0-rc.5"` (RustCrypto; keygen checked against NIST ACVP). Allowed from
+  the agility height for guardians, the pause key and multisig signers only; behind a third
+  height keyed by genesis hash, **`PQ_CUSTODY_HYBRID_ACTIVATIONS`** (chain 22's row unset; at or after level 3), a new guardian, pause or
+  custody-signer key must be the hybrid (`PqPolicyError::NotHybrid`); keys in state are never
+  refused and validators are not affected. A hybrid guardian co-signs under
+  `rand-bridge-pq-cosign-2` (`-1` otherwise, unchanged); co-signature lists are scheme-checked
+  before any verify. A bounded process-wide memo of positive hybrid verdicts saves the SLH-DSA
+  verify on the proposer's and replicas' re-validation; a gossiped transaction costs
+  `1 + 0.5 per hybrid signature` of the per-peer allowance (1 for every chain-22 transaction).
+  The legacy-key report, `rand_getPqLegacyKeys` (`hybrid_height`, `hybrid_active`, per-key
+  `needs`), `rand-node pq-legacy-keys` and the startup log list non-hybrid custody keys once the
+  height is set. `rand-node keygen --scheme hybrid-ml-dsa-65-slh-dsa-128s`; `bridge-gov` and
+  `multisig` signing take hybrid key files; msauth refuses them. `rand-node bench sig` adds the
+  hybrid, its SLH-DSA half and six-guardian co-signature size and verify time (M4 Max: hybrid
+  verify 129 µs, SLH-DSA half 83 µs, sign ≈ 79 ms; six hybrid co-signatures 67 KB, 0.78 ms).
+  With every height unset nothing on chain 22 changes.
 - **Unambiguous key lists in hashed and signed bytes** (issue #213 follow-up;
   [`docs/pq-schemes.md`](docs/pq-schemes.md#key-lists-in-hashed-and-signed-bytes)). The multisig
   id and leaf, the vesting leaf, the genesis commit's vesting and multisig sections and the

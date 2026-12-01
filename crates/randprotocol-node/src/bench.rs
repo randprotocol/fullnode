@@ -355,9 +355,12 @@ mod tests {
 
 // ------------------------------------------------------------------ `rand-node bench sig`
 
-/// One scheme's row of `rand-node bench sig` (issue #214): per-signature sign and verify time
-/// (median of `iters`, one thread), a `validators`-vote QC's encoded size and its verify time
-/// (the parallel path consensus runs, median), and one vote's encoded size.
+/// One scheme's row of `rand-node bench sig` (issues #214, #216): per-signature sign and verify
+/// time (median, one thread; verify without the hybrid verdict memo), a `validators`-vote QC's
+/// encoded size and its verify time (the parallel path consensus runs, median), one vote's
+/// encoded size, and a six-guardian bridge co-signature list's encoded size and verify time (all
+/// six, one thread, median). The custody hybrid has no QC (no validator may hold it) and adds the
+/// SLH-DSA half's verify time alone and a memo hit's.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SigRow {
     pub scheme: randprotocol_core::crypto::SigScheme,
@@ -365,9 +368,12 @@ pub struct SigRow {
     pub signature_bytes: usize,
     pub sign_us: f64,
     pub verify_us: f64,
-    pub vote_bytes: usize,
-    pub qc_bytes: usize,
-    pub qc_verify_ms: f64,
+    /// `(vote bytes, QC bytes, QC verify ms)`; `None` for the custody hybrid.
+    pub qc: Option<(usize, usize, f64)>,
+    pub attest6_bytes: usize,
+    pub attest6_verify_ms: f64,
+    /// `(SLH-DSA half verify µs, memo-hit verify µs)`; the custody hybrid only.
+    pub hybrid: Option<(f64, f64)>,
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -375,11 +381,14 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-/// Measure every scheme: `iters` sign/verify rounds each, and a QC of `validators` votes (all
-/// of an equal-stake set, so every vote counts) verified `qc_rounds` times. Release builds only
-/// give meaningful numbers.
+/// Measure every scheme: `iters` sign/verify rounds each (the hybrid signs at most 8 distinct
+/// messages — about a quarter second each — and verifies `iters` times across them), a QC of
+/// `validators` votes (all of an equal-stake set, so every vote counts) verified `qc_rounds`
+/// times, and six guardians' co-signatures verified `qc_rounds` times. Release builds only give
+/// meaningful numbers.
 pub fn sig_bench(iters: usize, validators: usize, qc_rounds: usize) -> anyhow::Result<Vec<SigRow>> {
-    use randprotocol_core::crypto::SigScheme;
+    use randprotocol_core::bridge::{pq_cosign, verify_pq_signatures, PqSignature};
+    use randprotocol_core::crypto::{slh_dsa_verify, SigScheme, HYBRID_ML_DSA_PUBLIC_KEY_LEN, HYBRID_ML_DSA_SIGNATURE_LEN};
     use randprotocol_core::types::{QuorumCertificate, SigningDomain, Validator, ValidatorSet, Vote};
     anyhow::ensure!(iters > 0 && validators > 0 && qc_rounds > 0, "iters, validators and qc rounds must be positive");
     let domain = SigningDomain { version: 1, genesis: Hash::digest(b"bench-genesis") };
@@ -387,33 +396,82 @@ pub fn sig_bench(iters: usize, validators: usize, qc_rounds: usize) -> anyhow::R
     let mut rows = Vec::new();
     for scheme in SigScheme::ALL {
         let key = Keypair::from_seed_with(scheme, [7; 32])?;
-        let msg = Hash::digest(b"bench-message");
-        let (mut sign, mut verify) = (Vec::with_capacity(iters), Vec::with_capacity(iters));
-        let mut sig = key.sign(msg.as_bytes());
-        for i in 0..iters {
+        let signs = if scheme.is_hybrid() { iters.min(8) } else { iters };
+        let mut sign = Vec::with_capacity(signs);
+        let mut signed = Vec::with_capacity(signs);
+        for i in 0..signs {
             let m = Hash::digest(&(i as u64).to_le_bytes());
             let t = Instant::now();
-            sig = key.sign(m.as_bytes());
+            let sig = key.sign(m.as_bytes());
             sign.push(t.elapsed().as_secs_f64() * 1e6);
+            signed.push((m, sig));
+        }
+        let mut verify = Vec::with_capacity(iters);
+        for i in 0..iters {
+            let (m, sig) = &signed[i % signs];
             let t = Instant::now();
-            let ok = key.public_key().verify(m.as_bytes(), &sig);
+            let ok = key.public_key().verify_uncached(m.as_bytes(), sig);
             verify.push(t.elapsed().as_secs_f64() * 1e6);
             anyhow::ensure!(ok, "{scheme}: a fresh signature does not verify");
         }
-        let keys: Vec<Keypair> = (0..validators)
-            .map(|i| Keypair::from_seed_with(scheme, Hash::digest(&(i as u64).to_le_bytes()).0))
-            .collect::<Result<_, _>>()?;
-        let set = ValidatorSet::new(keys.iter().map(|k| Validator { public_key: k.public_key().clone(), stake: 1 }).collect());
-        let votes: Vec<Vote> = keys.iter().map(|k| Vote::sign(&domain, 9, block, k)).collect();
-        let vote_bytes = bincode::serialize(&votes[0])?.len();
-        let qc = QuorumCertificate { view: 9, block_hash: block, votes };
-        let qc_bytes = bincode::serialize(&qc)?.len();
-        let mut qc_verify = Vec::with_capacity(qc_rounds);
+        let sig = signed[0].1.clone();
+        let hybrid = if scheme.is_hybrid() {
+            let (pk, s) = (key.public_key().as_bytes(), sig.as_bytes());
+            let (slh_pk, slh_sig) = (&pk[1 + HYBRID_ML_DSA_PUBLIC_KEY_LEN..], &s[1 + HYBRID_ML_DSA_SIGNATURE_LEN..]);
+            let m = signed[0].0;
+            let (mut slh, mut memo) = (Vec::with_capacity(iters), Vec::with_capacity(iters));
+            anyhow::ensure!(key.public_key().verify(m.as_bytes(), &sig), "{scheme}: the memo's first verify");
+            for _ in 0..iters {
+                let t = Instant::now();
+                let ok = slh_dsa_verify(slh_pk, m.as_bytes(), slh_sig);
+                slh.push(t.elapsed().as_secs_f64() * 1e6);
+                anyhow::ensure!(ok, "{scheme}: the SLH-DSA half does not verify");
+                let t = Instant::now();
+                let ok = key.public_key().verify(m.as_bytes(), &sig);
+                memo.push(t.elapsed().as_secs_f64() * 1e6);
+                anyhow::ensure!(ok, "{scheme}: a memo hit refused");
+            }
+            Some((median(slh), median(memo)))
+        } else {
+            None
+        };
+        let qc = if scheme.is_hybrid() {
+            None
+        } else {
+            let keys: Vec<Keypair> = (0..validators)
+                .map(|i| Keypair::from_seed_with(scheme, Hash::digest(&(i as u64).to_le_bytes()).0))
+                .collect::<Result<_, _>>()?;
+            let set = ValidatorSet::new(keys.iter().map(|k| Validator { public_key: k.public_key().clone(), stake: 1 }).collect());
+            let votes: Vec<Vote> = keys.iter().map(|k| Vote::sign(&domain, 9, block, k)).collect();
+            let vote_bytes = bincode::serialize(&votes[0])?.len();
+            let qc = QuorumCertificate { view: 9, block_hash: block, votes };
+            let qc_bytes = bincode::serialize(&qc)?.len();
+            let mut qc_verify = Vec::with_capacity(qc_rounds);
+            for _ in 0..qc_rounds {
+                let t = Instant::now();
+                let ok = qc.verify(&domain, &set);
+                qc_verify.push(t.elapsed().as_secs_f64() * 1e3);
+                anyhow::ensure!(ok, "{scheme}: the QC does not verify");
+            }
+            Some((vote_bytes, qc_bytes, median(qc_verify)))
+        };
+        // Six guardians co-sign one attestation digest; each round verifies all six without the
+        // hybrid verdict memo (`verify_uncached`), as a first sighting at admission would.
+        let guardians: Vec<Keypair> =
+            (0..6u8).map(|i| Keypair::from_seed_with(scheme, [0x60 + i; 32])).collect::<Result<_, _>>()?;
+        let mu = Hash::digest(b"bench-attestation").0;
+        let cosigs: Vec<PqSignature> = guardians.iter().enumerate().map(|(i, k)| pq_cosign(k, i as u8, 22, &mu)).collect();
+        let pks: Vec<_> = guardians.iter().map(|k| k.public_key().clone()).collect();
+        verify_pq_signatures(&cosigs, &pks, 22, &mu).map_err(|e| anyhow::anyhow!("{scheme}: six co-signatures: {e:?}"))?;
+        let message = randprotocol_core::bridge::pq::pq_cosign_message_for(scheme, 22, &mu);
+        let mut attest = Vec::with_capacity(qc_rounds);
         for _ in 0..qc_rounds {
             let t = Instant::now();
-            let ok = qc.verify(&domain, &set);
-            qc_verify.push(t.elapsed().as_secs_f64() * 1e3);
-            anyhow::ensure!(ok, "{scheme}: the QC does not verify");
+            for c in &cosigs {
+                let sig = randprotocol_core::crypto::Signature::from_bytes(&c.signature)?;
+                anyhow::ensure!(pks[c.index as usize].verify_uncached(&message, &sig), "{scheme}: a co-signature");
+            }
+            attest.push(t.elapsed().as_secs_f64() * 1e3);
         }
         rows.push(SigRow {
             scheme,
@@ -421,40 +479,62 @@ pub fn sig_bench(iters: usize, validators: usize, qc_rounds: usize) -> anyhow::R
             signature_bytes: sig.as_bytes().len(),
             sign_us: median(sign),
             verify_us: median(verify),
-            vote_bytes,
-            qc_bytes,
-            qc_verify_ms: median(qc_verify),
+            qc,
+            attest6_bytes: bincode::serialize(&cosigs)?.len(),
+            attest6_verify_ms: median(attest),
+            hybrid,
         });
     }
     Ok(rows)
 }
 
-/// The table `rand-node bench sig` prints.
+/// The table `rand-node bench sig` prints, then one line for the hybrid's halves.
 pub fn format_sig_rows(rows: &[SigRow], validators: usize) -> String {
     let mut out = format!(
-        "{:<11} {:>7} {:>7} {:>9} {:>10} {:>8} {:>12} {:>14}\n",
-        "scheme", "pk B", "sig B", "sign µs", "verify µs", "vote B", format!("QC{validators} B"), format!("QC{validators} verify ms")
+        "{:<29} {:>7} {:>7} {:>9} {:>10} {:>8} {:>12} {:>14} {:>12} {:>15}\n",
+        "scheme",
+        "pk B",
+        "sig B",
+        "sign µs",
+        "verify µs",
+        "vote B",
+        format!("QC{validators} B"),
+        format!("QC{validators} verify ms"),
+        "6-guard B",
+        "6-guard ver ms"
     );
     for r in rows {
+        let (vote, qc, qc_ms) = match r.qc {
+            Some((v, q, ms)) => (v.to_string(), q.to_string(), format!("{ms:.2}")),
+            None => ("-".into(), "-".into(), "-".into()),
+        };
         out += &format!(
-            "{:<11} {:>7} {:>7} {:>9.1} {:>10.1} {:>8} {:>12} {:>14.2}\n",
+            "{:<29} {:>7} {:>7} {:>9.1} {:>10.1} {:>8} {:>12} {:>14} {:>12} {:>15.2}\n",
             r.scheme.to_string(),
             r.public_key_bytes,
             r.signature_bytes,
             r.sign_us,
             r.verify_us,
-            r.vote_bytes,
-            r.qc_bytes,
-            r.qc_verify_ms
+            vote,
+            qc,
+            qc_ms,
+            r.attest6_bytes,
+            r.attest6_verify_ms
         );
+    }
+    for r in rows {
+        if let Some((slh, memo)) = r.hybrid {
+            out += &format!("{}: SLH-DSA-SHA2-128s half verify {slh:.1} µs; verdict-memo hit {memo:.1} µs\n", r.scheme);
+        }
     }
     out
 }
 
 #[cfg(test)]
 mod sig_tests {
-    /// A tiny run: one row per scheme, the encoded sizes exactly the scheme's lengths, and a QC
-    /// whose size is its votes' plus a small header.
+    /// A tiny run: one row per scheme, the encoded sizes exactly the scheme's lengths, a QC whose
+    /// size is its votes' plus a small header (none for the custody hybrid), and six co-signatures
+    /// a few bytes over six signatures.
     #[test]
     fn the_sig_bench_measures_every_scheme() {
         use randprotocol_core::crypto::SigScheme;
@@ -462,8 +542,13 @@ mod sig_tests {
         assert_eq!(rows.iter().map(|r| r.scheme).collect::<Vec<_>>(), SigScheme::ALL.to_vec());
         for r in &rows {
             assert_eq!((r.public_key_bytes, r.signature_bytes), (r.scheme.public_key_len(), r.scheme.signature_len()));
-            assert!(r.qc_bytes > 4 * r.vote_bytes && r.qc_bytes < 4 * r.vote_bytes + 64, "{r:?}");
+            assert!(r.attest6_bytes > 6 * r.signature_bytes && r.attest6_bytes < 6 * r.signature_bytes + 128, "{r:?}");
+            assert_eq!((r.qc.is_none(), r.hybrid.is_some()), (r.scheme.is_hybrid(), r.scheme.is_hybrid()));
+            if let Some((vote_bytes, qc_bytes, _)) = r.qc {
+                assert!(qc_bytes > 4 * vote_bytes && qc_bytes < 4 * vote_bytes + 64, "{r:?}");
+            }
         }
-        assert!(super::format_sig_rows(&rows, 4).contains("ml-dsa-65"));
+        let table = super::format_sig_rows(&rows, 4);
+        assert!(table.contains("ml-dsa-65") && table.contains("SLH-DSA-SHA2-128s half verify"), "{table}");
     }
 }

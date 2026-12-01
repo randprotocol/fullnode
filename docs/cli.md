@@ -46,7 +46,7 @@ neither.
 | argument | default | meaning |
 |---|---|---|
 | `--out <OUT>` | `node.key.json` | where to write the key file |
-| `--scheme <SCHEME>` | `dilithium2` | `dilithium2`, `ml-dsa-44`, `ml-dsa-65` or `ml-dsa-87` (issue #214, [`docs/pq-schemes.md`](pq-schemes.md)) |
+| `--scheme <SCHEME>` | `dilithium2` | `dilithium2`, `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87` (issue #214) or `hybrid-ml-dsa-65-slh-dsa-128s` (issue #216: guardian, pause and custody keys only) ([`docs/pq-schemes.md`](pq-schemes.md)) |
 
 Writes `{ "seed": <32-byte hex>, "address": <base58>, "public_key": <hex> }` with mode 0600. Only the
 seed is secret; the key pair is re-derived from it on every load.
@@ -485,11 +485,14 @@ transfers whose anchor expired mid-proof.
 
 ### `rand-node bench sig`
 
-The signature schemes side by side (issue #214): per-signature sign and verify time (median of
-`--iters`, default 500, one thread), one vote's encoded size, and a QC of `--validators` votes
-(default 100) — its encoded size and its verify time on consensus's parallel path (median of
-`--qc-rounds`, default 20). Build with `--release`. The measured table is in
-[`docs/pq-schemes.md`](pq-schemes.md#measured-cost).
+The signature schemes side by side (issues #214, #216): per-signature sign and verify time
+(median of `--iters`, default 500, one thread, verify without the hybrid verdict memo), one vote's
+encoded size, a QC of `--validators` votes (default 100) — its encoded size and its verify time on
+consensus's parallel path (median of `--qc-rounds`, default 20) — and six bridge guardians'
+co-signatures over one attestation: encoded size and the time to verify all six. The custody
+hybrid has no QC (`-`; no validator may hold it), signs at most 8 messages (about 80 ms each), and
+gets a last line: its SLH-DSA half's verify time alone and a verdict-memo hit's. Build with
+`--release`. The measured tables are in [`docs/pq-schemes.md`](pq-schemes.md#measured-cost).
 
 ### `rand-node bench apply`
 
@@ -589,7 +592,9 @@ rand-node safety release-lock --datadir <dir> --i-give-up-this-validators-lock
 Level 3 (issue #214, [`docs/pq-schemes.md`](pq-schemes.md#level-3-issue-214)): one
 `<role> <holder> <scheme>` line per key still holding a validator, PQ guardian, pause-key or
 custody-signer role with a scheme below ML-DSA-65, then the policy's heights and the chain's
-custody accounts. Nothing refuses these keys; they are what must rotate.
+custody accounts. Once a custody-hybrid height is scheduled (issue #216), guardian, pause and
+custody keys that are level 3 but not the hybrid are listed too, marked `(needs hybrid)`, and the
+summary names that height. Nothing refuses these keys; they are what must rotate.
 
 ### `rand-node status`
 

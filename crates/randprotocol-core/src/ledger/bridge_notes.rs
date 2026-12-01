@@ -2047,6 +2047,65 @@ mod tests {
 
     // ---- B3: the Dilithium2 co-signature ------------------------------------------------------
 
+    /// Issue #216: six guardians holding the custody hybrid (ML-DSA-65 + SLH-DSA-SHA2-128s) co-sign
+    /// one mint under `rand-bridge-pq-cosign-2`, all six; under a policy active from block 0 the
+    /// attestation validates and deposits, and its six co-signatures are ≈ 67 KB. The same bytes
+    /// are refused by the scheme policy while unscheduled; a co-signature with its SLH-DSA half
+    /// missing is refused before any SLH-DSA verify runs; and a hybrid co-signature over the `-1`
+    /// message (the one every other scheme signs) does not verify.
+    #[test]
+    fn a_six_guardian_hybrid_attestation_verifies() {
+        use crate::crypto::{SigScheme, Signature};
+        let hybrid: Vec<Keypair> =
+            (0..6u8).map(|i| Keypair::from_seed_with(SigScheme::HybridMlDsa65SlhDsa128s, [0x90 + i; 32]).unwrap()).collect();
+        let (mut l, secrets) = ledger();
+        l.bridge_mut().unwrap().pq_guardians = hybrid.iter().map(|k| k.public_key().clone()).collect();
+        let a = attest(&secrets, transfer(1_000, 0, recipient().recipient_hash(), 0));
+        let mu = digest(Attestation::body_bytes(&a).unwrap());
+        let sigs: Vec<PqSignature> = hybrid.iter().enumerate().map(|(i, k)| pq_cosign(k, i as u8, 7, &mu)).collect();
+        let bytes: usize = sigs.iter().map(|s| s.signature.len()).sum();
+        assert_eq!(bytes, 6 * 11_166, "six hybrid co-signatures");
+        let m2 = crate::bridge::pq::pq_cosign_message_for(SigScheme::HybridMlDsa65SlhDsa128s, 7, &mu);
+        assert_eq!(&m2[..23], b"rand-bridge-pq-cosign-2");
+        let with = |l: &Ledger, pq_signatures: Vec<PqSignature>| {
+            let mut tx = attest_tx_cosigned(l, a.clone(), recipient(), 20, &[]);
+            let Action::BridgeAttest { pq_signatures: p, .. } = &mut tx.action else { unreachable!() };
+            *p = pq_signatures;
+            StubExecutor::bound(tx)
+        };
+        let tx = with(&l, sigs.clone());
+        assert!(
+            matches!(l.validate(&tx, &StubExecutor), Err(TxError::SchemeNotAllowed(_))),
+            "refused while the agility height is unscheduled"
+        );
+        l.set_pq_policy(crate::pq_policy::PqPolicy::with_activation(Some(0)));
+        // One co-signature cut to its ML-DSA-65 half (a well-formed ML-DSA-65 signature): refused
+        // as a scheme mismatch before any SLH-DSA verify, wherever it sits in the list.
+        let mut half = sigs.clone();
+        half[5].signature = [&[SigScheme::MlDsa65.id()][..], &sigs[5].signature[1..3310]].concat();
+        let slh = || crate::crypto::hybrid_verdicts::SLH_VERIFIES.with(|c| c.get());
+        let n0 = slh();
+        assert_eq!(l.validate(&with(&l, half), &StubExecutor), Err(TxError::Bridge(BridgeError::PqBadSignature { index: 5 })));
+        assert_eq!(slh(), n0, "no SLH-DSA verify ran");
+        // A hybrid signature over M (`-1`) is not one over M₂.
+        let mut legacy_domain = sigs.clone();
+        legacy_domain[0].signature = hybrid[0].sign(&crate::bridge::pq_cosign_message(7, &mu)).as_bytes().to_vec();
+        assert_eq!(
+            l.validate(&with(&l, legacy_domain), &StubExecutor),
+            Err(TxError::Bridge(BridgeError::PqBadSignature { index: 0 }))
+        );
+        // Every half corrupted in turn fails; the honest six deposit.
+        for at in [10, 5_000] {
+            let mut bad = sigs.clone();
+            bad[2].signature[at] ^= 1;
+            assert!(Signature::from_bytes(&bad[2].signature).is_ok());
+            assert_eq!(l.validate(&with(&l, bad), &StubExecutor), Err(TxError::Bridge(BridgeError::PqBadSignature { index: 2 })));
+        }
+        assert_eq!(l.validate(&tx, &StubExecutor), Ok(()));
+        l.apply_tx(&tx, &proposer().address(), &StubExecutor).unwrap();
+        assert!(l.has_commitment(&expected_cm(&tx, 1, 1_000, 1)));
+    }
+
     /// A mint whose ECDSA quorum is valid but that carries no PQ co-signatures is refused at
     /// admission, and so is one short of the PQ quorum; the relayer's lowest five is admitted and
     /// deposits. The digest is not consumed by a refusal.

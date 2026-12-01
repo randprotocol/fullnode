@@ -17,7 +17,7 @@ Code: `crates/randprotocol-core/src/crypto.rs` (`SigScheme`, `PublicKey`, `Signa
 | `0x02` | ML-DSA-44 (FIPS 204) | 1 + 1 312 | 1 + 2 420 |
 | `0x03` | ML-DSA-65 (FIPS 204) | 1 + 1 952 | 1 + 3 309 |
 | `0x04` | ML-DSA-87 (FIPS 204) | 1 + 2 592 | 1 + 4 627 |
-| `0x20` | reserved: ML-DSA-65 + SLH-DSA-SHA2-128s hybrid | — | — |
+| `0x20` | ML-DSA-65 + SLH-DSA-SHA2-128s hybrid (FIPS 204 + FIPS 205), custody roles only | 1 + 1 952 + 32 | 1 + 3 309 + 7 856 |
 
 The ids are fixed and shared by every later task. The KEM ids (`0x01` ML-KEM-768, the untagged
 1 184-byte encapsulation key; `0x02` ML-KEM-1024; `0x03` X25519 + ML-KEM-1024) are a separate
@@ -240,9 +240,106 @@ the CLI, `"pending": true` in the RPC). It is available in three places:
    `rand-node pq-legacy-keys` shows what is left.
 4. A later fork (F2) refuses Dilithium2 for those roles outright. That is not built.
 
+## Custody hybrid (issue #216)
+
+Level 3 rests custody on one assumption: module lattices. The custody hybrid adds a second,
+unrelated one — SLH-DSA (FIPS 205), whose security rests only on its hash function — for the keys
+that hold value: the bridge's PQ guardians, its pause key, and the custody multisig signers. A
+forgery has to break both ML-DSA-65 and SLH-DSA-SHA2-128s.
+
+**Encoding.** Scheme id `0x20`. The key is `0x20 ‖ ML-DSA-65 pk (1 952) ‖ SLH-DSA pk (32)`, 1 985
+bytes; the signature is `0x20 ‖ ML-DSA-65 sig (3 309) ‖ SLH-DSA sig (7 856)`, 11 166 bytes. Fixed
+lengths, so the split is unambiguous. Both halves must verify: `PublicKey::verify` parses both
+halves first (no signature work), verifies the ML-DSA-65 half (~50 µs), and runs the SLH-DSA verify
+only when that passed. Both are pure mode with `ctx = "randprotocol"`, and signing is
+deterministic (SLH-DSA signs with `opt_rand = PK.seed`, FIPS 205 §10.2.1), so one key signs one
+message to one signature.
+
+**Keys.** One 32-byte seed derives both halves under their own domains:
+
+- ML-DSA-65: `ξ = blake3_domain("rand-hybrid-mldsa65", seed)` (`Hash::digest_domain`);
+- SLH-DSA-SHA2-128s: the first 48 bytes of blake3's XOF over `"rand-hybrid-slhdsa128s" ‖ seed`
+  are `SK.seed ‖ SK.prf ‖ PK.seed` (16 bytes each), fed to `slh_keygen_internal` (FIPS 205 Alg. 18).
+
+The two halves share no key material, and neither is the seed's plain ML-DSA-65 key.
+
+**Crate.** RustCrypto `slh-dsa = "=0.2.0-rc.5"` (pure Rust, `default-features = false`,
+`alloc`). 0.1.0, the only non-prerelease, depends on prerelease `signature` 2.3 and
+`hybrid-array` 0.2 and lacks the FIPS 205 context API; 0.2.0-rc.5 adds no crate to the lock beyond
+itself (`sha2`, `hmac`, `digest`, `hybrid-array`, `signature`, `zerocopy`… are already there). It
+passes `cargo deny check bans licenses sources`; `cargo deny check advisories` and `cargo audit`
+report only the three advisories the base already carries (`curve25519-dalek` RUSTSEC-2026-0620
+on 4.1.3 and 5.0.0, `snow` RUSTSEC-2026-0626), none in `slh-dsa`'s tree. Its key generation is
+checked against NIST's ACVP `SLH-DSA-keyGen-FIPS205` vectors (vsId 53, SHA2-128s, all ten cases:
+`crypto::tests::slh_dsa_sha2_128s_matches_the_acvp_keygen_vectors`). ACVP publishes no SHA2-128s
+signature vectors, so signing is checked by verifying each half with the crate's own verify, with
+and without the context, and by a pinned digest of our deterministic signature
+(`hybrid_signs_under_the_randprotocol_context`).
+
+**Policy.** A third height, keyed by genesis hash like the others:
+`pq_policy::PQ_CUSTODY_HYBRID_ACTIVATIONS`, chain 22's row
+`CHAIN_22_PQ_CUSTODY_HYBRID_HEIGHT: Option<u64> = None`, a set row at or after the same genesis's
+level-3 row (compile-time check over both tables; in force only where level 3 is). Held in
+`Ledger::pq_policy`, outside the state root, equality and genesis hash; a test sets its own with
+`.with_hybrid(Some(h))`.
+
+- The hybrid scheme is allowed from the agility height for the `Guardian`, `PauseKey` and
+  `MultisigSigner` roles only. Never for `Validator`, `PeerBinding`, `Aggregator`, `Account` or
+  `MsAuthSigner` (the msauth guest verifies Dilithium2 only). It counts as level 3.
+- From the custody-hybrid height (that block included), a key that **enters** the Guardian,
+  PauseKey or CustodySigner role must be the hybrid. `check_new_keys` refuses anything else with
+  `PqPolicyError::NotHybrid { role, scheme, height }` (a legacy key there is still
+  `BelowLevel3`). Keys already in state are never refused, as at level 3; validators stay at
+  level 3 and are not required to be hybrid.
+- The legacy-key report lists, once a custody-hybrid height is scheduled, every guardian, pause
+  and custody key that is not the hybrid, with `"needs": "hybrid"` (level-3 entries carry
+  `"needs": "level3"`). `rand_getPqLegacyKeys` adds `hybrid_height` and `hybrid_active`;
+  `rand-node pq-legacy-keys` marks those lines `(needs hybrid)` and names the height; the startup
+  log warns under a `pq custody hybrid:` prefix. While the height is unset nothing of this prints.
+
+**Bridge co-signatures.** A guardian holding the hybrid co-signs
+`M₂ = "rand-bridge-pq-cosign-2" ‖ rand_chain_id ‖ mu` (`bridge::pq::pq_cosign_message_for`). Every
+non-hybrid co-signature is over `-1` exactly as before. Because the scheme policy refuses a hybrid
+signature until activation, every chain-22 co-signature is over `-1`. Rule 4
+(`verify_pq_signatures`) first checks, for every signature, that it is one scheme's encoding of
+the **same scheme as its key** — no signature work — and refuses the list (`PqBadSignature
+{ index }`) before any verify if one is not; then it verifies each. So a hybrid co-signature with
+its SLH-DSA half stripped (a valid-looking ML-DSA-65 signature) costs no SLH-DSA verify. The bridge
+repository's guardian daemons must sign `-2` with a hybrid key before a hybrid set is rotated in.
+
+**Cost at admission.**
+
+- *Verdict memo.* `crypto::hybrid_verdicts`: a process-wide, bounded (4 096 entries, FIFO) set
+  of `blake3("rand-hybrid-verdict-1" ‖ len ‖ key ‖ len ‖ msg ‖ len ‖ sig)` for hybrid verifies that
+  returned `true`. A refusal is never remembered. The pool's re-verdicts already verify no PQ
+  co-signature (`Mempool::still_applies` compares the bridge's `rotation_nonce`, BRG-12); the
+  proposer's trial apply and every replica's validation of the block verify the same triple
+  again and hit the memo. `mempool::tests::a_pooled_hybrid_attestation_runs_its_slh_dsa_verifies_once`.
+- *Per-peer budget.* A gossiped transaction costs `1 + 0.5 × (hybrid signatures)` of the
+  per-peer allowance (`admission::transaction_cost`, `HYBRID_SIGNATURE_COST`; burst 16, 4/s),
+  capped at the burst. Exactly 1 for every transaction without one, so for all of chain 22. A
+  six-guardian hybrid attestation costs 4. The 11 KB signatures are already charged by the frame
+  byte meter and the pool's byte accounting.
+- `SlashEquivocation`'s evidence bound counts only lattice lengths (`MAX_LATTICE_*`), since a
+  validator can never hold the hybrid. `MAX_SIGNATURE_LEN` is now 11 166.
+
+**Tools.** `rand-node keygen --scheme hybrid-ml-dsa-65-slh-dsa-128s`; the file names its scheme
+like any tagged key. `bridge-gov … sign` (quorum and possession lines) and `multisig … sign` sign
+with it. The msauth signer refuses it by name.
+
+### Migration to the hybrid
+
+1. Level 3 is scheduled and in force (above).
+2. Schedule the chain's custody-hybrid row (`CHAIN_22_PQ_CUSTODY_HYBRID_HEIGHT`, at or after level 3). The report and log list the custody
+   keys that are not hybrid.
+3. Each guardian and the pause-key holder runs `rand-node keygen --scheme
+   hybrid-ml-dsa-65-slh-dsa-128s`; the guardians rotate with `rand-node bridge-gov rotate-pq` (the
+   current quorum signs, each new key signs possession), and the daemons switch to cosign `-2`.
+   Treasury signers rotate with `rand-node multisig rotate`, keeping 5 of 6.
+
 ## Key files and tools
 
-`rand-node keygen --scheme {dilithium2,ml-dsa-44,ml-dsa-65,ml-dsa-87}`. The default is
+`rand-node keygen --scheme {dilithium2,ml-dsa-44,ml-dsa-65,ml-dsa-87,hybrid-ml-dsa-65-slh-dsa-128s}`. The default is
 `dilithium2`, and its file (`seed`, `address`, `public_key`) and output are byte-identical to
 earlier builds. Any other scheme adds `"scheme": "<name>"` to the file and a `scheme:` line to the
 output. The key is the seed under that scheme. A file that names a scheme must carry the public key
@@ -295,6 +392,32 @@ varied by up to 2× between runs on a loaded machine.
   transaction's binding. The binding keeps every key and signature of the action in its encoded,
   tagged form. Test: `verify_cache::tests::a_keys_scheme_is_in_the_auth_key`.
 
+### The custody hybrid
+
+`rand-node bench sig --iters 200 --validators 100 --qc-rounds 20` (release, Apple M4 Max,
+2026-12-01). Verify here is without the verdict memo (`verify_uncached`); the hybrid signs 8
+messages (sign is about 80 ms each) and verifies 200 times across them. "6 guardians" is six
+co-signatures over one attestation digest, bincode-encoded as `Vec<PqSignature>`, all six verified
+on one thread (median of 20). The same run's lattice rows are within run-to-run noise of the table
+above.
+
+| scheme | pk B | sig B | sign µs | verify µs | 6 guardians, B | 6 guardians verify, ms |
+|---|---|---|---|---|---|---|
+| dilithium2 | 1 312 | 2 420 | 128 | 37 | 14 582 | 0.18 |
+| ml-dsa-65 | 1 953 | 3 310 | 144 | 49 | 19 922 | 0.30 |
+| ml-dsa-87 | 2 593 | 4 628 | 186 | 83 | 27 830 | 0.50 |
+| hybrid-ml-dsa-65-slh-dsa-128s | 1 985 | 11 166 | 78 543 | 129 | 67 058 | 0.78 |
+
+- **SLH-DSA-SHA2-128s alone** (`crypto::slh_dsa_verify` on the hybrid's second half): 83 µs
+  verify. The hybrid verify (129 µs) is the ML-DSA-65 half plus that. A verdict-memo hit is 8 µs.
+- **Six guardians:** a hybrid attestation's co-signatures are 67 KB, 4.6× Dilithium2's 14.6 KB,
+  and verify in 0.8 ms uncached, 4.3× Dilithium2's 0.18 ms. That ratio sets
+  `HYBRID_SIGNATURE_COST` (1 + 6 × 0.5 = 4).
+- **Sign** is about 80 ms, the "s" (small) parameter set's price for its 7.9 KB signature. Only
+  guardians, the pause key and custody signers sign with it, offline or a few times per
+  attestation; nothing on the consensus path does.
+- The hybrid has no QC row: no validator may hold it.
+
 ## Key lists in hashed and signed bytes
 
 Several preimages were laid out by hand when every key was 1 312 bytes. They write public keys
@@ -338,7 +461,7 @@ before each key. That covers the bridge state root, the token registry, `multisi
 the genesis validators and bridge sections, and every transaction id.
 
 Only lists holding a non-legacy key are encoded differently. The scheme policy refuses such lists
-until `PQ_AGILITY_HEIGHT`, which is unset, so no chain-22 byte moves. Tests:
+until the agility height, which is unset, so no chain-22 byte moves. Tests:
 `crypto::tests::key_layout_is_legacy_exactly_for_1312_byte_keys`,
 `multisig::tests::a_signer_list_split_differently_is_another_id_and_leaf`,
 `vesting::tests::revoker_lists_split_differently_are_two_leaves`,

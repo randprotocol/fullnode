@@ -3747,6 +3747,38 @@ mod tests {
         );
     }
 
+    /// Issue #216: a pooled attestation co-signed by six custody-hybrid guardians costs its six
+    /// SLH-DSA verifies once, at admission. Every re-verdict after it runs none: `prune` at a tip
+    /// change compares the rotation nonce (BRG-12) and verifies nothing, `candidates` likewise,
+    /// and the proposer's trial apply (`Ledger::validate`, also a replica's validation of the
+    /// block) verifies the same key, message and signature again — a hit in the process-wide
+    /// hybrid verdict memo (`crypto::hybrid_verdicts`).
+    #[test]
+    fn a_pooled_hybrid_attestation_runs_its_slh_dsa_verifies_once() {
+        use randprotocol_core::crypto::{hybrid_verdicts, Keypair, SigScheme};
+        let (mut l, secrets) = bridged_ledger();
+        let hybrid: Vec<Keypair> =
+            (0..6u8).map(|i| Keypair::from_seed_with(SigScheme::HybridMlDsa65SlhDsa128s, [0xc0 + i; 32]).unwrap()).collect();
+        l.bridge_mut().unwrap().pq_guardians = hybrid.iter().map(|k| k.public_key().clone()).collect();
+        l.set_pq_policy(randprotocol_core::pq_policy::PqPolicy::with_activation(Some(0)));
+        let a = attestation(&secrets);
+        let mu = randprotocol_core::bridge::digest(randprotocol_core::bridge::Attestation::body_bytes(&a).unwrap());
+        let mut tx = attest_tx(&l, a, 10);
+        let Action::BridgeAttest { pq_signatures, .. } = &mut tx.action else { unreachable!() };
+        *pq_signatures = hybrid.iter().enumerate().map(|(i, k)| randprotocol_core::bridge::pq_cosign(k, i as u8, l.chain_id(), &mu)).collect();
+        let tx = StubExecutor::bound(tx);
+        let mut m = Mempool::new(100);
+        let n0 = hybrid_verdicts::slh_verifies();
+        m.insert(tx.clone(), &l, &StubExecutor).unwrap();
+        let at_admission = hybrid_verdicts::slh_verifies() - n0;
+        assert!((1..=6).contains(&at_admission), "admission verified the co-signatures: {at_admission}");
+        m.prune(&l);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.candidates(&l, 10).len(), 1);
+        assert_eq!(l.validate(&tx, &StubExecutor), Ok(()));
+        assert_eq!(hybrid_verdicts::slh_verifies() - n0, at_admission, "no SLH-DSA verify after admission");
+    }
+
     /// Audit v6, BRG-14: under `bridge.rotation.delay_secs` a PQ rotation is accepted pending and
     /// takes effect later, at a block's end (`BridgeState::activate_due_rotations`). A pooled
     /// attestation co-signed by the old set must stay while the rotation is only pending — the

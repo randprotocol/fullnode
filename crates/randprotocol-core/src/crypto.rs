@@ -1,6 +1,6 @@
 //! Cryptographic primitives: BLAKE3 hashes, scheme-tagged post-quantum keys and signatures
-//! (round-3 Dilithium2, the legacy untagged form, and FIPS 204 ML-DSA-44/65/87), and 32-byte
-//! addresses derived from public keys.
+//! (round-3 Dilithium2, the legacy untagged form; FIPS 204 ML-DSA-44/65/87; and the custody
+//! hybrid ML-DSA-65 + FIPS 205 SLH-DSA-SHA2-128s), and 32-byte addresses derived from public keys.
 //!
 //! **Encoding (issue #213, `docs/pq-schemes.md`).** A [`PublicKey`] or [`Signature`] is a
 //! length-prefixed byte vector exactly as before. A key of exactly [`PUBLIC_KEY_LEN`] (1 312)
@@ -12,6 +12,7 @@
 
 use crystals_dilithium::{dilithium2, ml_dsa_44, ml_dsa_65, ml_dsa_87, RandomMode};
 use serde::{Deserialize, Serialize};
+use slh_dsa::Sha2_128s;
 use std::fmt;
 use zeroize::Zeroize;
 
@@ -25,19 +26,41 @@ pub const PUBLIC_KEY_LEN: usize = dilithium2::PUBLICKEYBYTES;
 pub const SIGNATURE_LEN: usize = dilithium2::SIGNBYTES;
 /// The longest encoded public key of any scheme this build knows (ML-DSA-87: 1 + 2 592).
 pub const MAX_PUBLIC_KEY_LEN: usize = SigScheme::max_public_key_len();
-/// The longest encoded signature of any scheme this build knows (ML-DSA-87: 1 + 4 627).
+/// The longest encoded signature of any scheme this build knows (the custody hybrid:
+/// 1 + 3 309 + 7 856).
 pub const MAX_SIGNATURE_LEN: usize = SigScheme::max_signature_len();
+/// The longest encoded public key of a scheme that is not the custody hybrid (ML-DSA-87) — the
+/// bound for roles the hybrid is never allowed in (validators, peer bindings; `pq_policy`).
+pub const MAX_LATTICE_PUBLIC_KEY_LEN: usize = SigScheme::max_len(false, false);
+/// The longest encoded signature of a scheme that is not the custody hybrid (ML-DSA-87: 1 + 4 627):
+/// what bounds a validator's vote and every consensus message (`staking::evidence_bound`).
+pub const MAX_LATTICE_SIGNATURE_LEN: usize = SigScheme::max_len(true, false);
 /// The FIPS 204 context string every ML-DSA signature on this chain is made and verified under
 /// (pure mode): `M' = 0x00 ‖ len(ctx) ‖ ctx ‖ M`.
 pub const ML_DSA_CONTEXT: &[u8] = b"randprotocol";
+/// The FIPS 205 context string of the hybrid's SLH-DSA half — the same string as ML-DSA's
+/// (`M' = 0x00 ‖ len(ctx) ‖ ctx ‖ M`, pure mode).
+pub const SLH_DSA_CONTEXT: &[u8] = ML_DSA_CONTEXT;
+
+/// The hybrid's halves (issue #216): ML-DSA-65's key and signature lengths, then SLH-DSA-SHA2-128s's
+/// (FIPS 205 table 2: n = 16, pk 2n, sig 7 856).
+pub const HYBRID_ML_DSA_PUBLIC_KEY_LEN: usize = ml_dsa_65::PUBLICKEYBYTES;
+pub const HYBRID_ML_DSA_SIGNATURE_LEN: usize = ml_dsa_65::SIGNBYTES;
+pub const SLH_DSA_PUBLIC_KEY_LEN: usize = 32;
+pub const SLH_DSA_SIGNATURE_LEN: usize = 7_856;
+/// The domains the hybrid's two keys are derived under from one 32-byte seed: ML-DSA-65's
+/// `ξ = blake3(HYBRID_ML_DSA_DOMAIN ‖ seed)`, SLH-DSA's `SK.seed ‖ SK.prf ‖ PK.seed` the first 48
+/// bytes of blake3's XOF over `HYBRID_SLH_DSA_DOMAIN ‖ seed` (whose first 32 are
+/// `Hash::digest_domain(HYBRID_SLH_DSA_DOMAIN, seed)`).
+pub const HYBRID_ML_DSA_DOMAIN: &[u8] = b"rand-hybrid-mldsa65";
+pub const HYBRID_SLH_DSA_DOMAIN: &[u8] = b"rand-hybrid-slhdsa128s";
 
 // ---------------------------------------------------------------------------
 // Signature schemes
 // ---------------------------------------------------------------------------
 
 /// A signature scheme a key and its signatures belong to (issue #213). The ids are fixed and
-/// shared with every later scheme (`0x20` is reserved for the ML-DSA-65 + SLH-DSA hybrid); a
-/// signature verifies only under a key of the same scheme.
+/// shared with every later scheme; a signature verifies only under a key of the same scheme.
 ///
 /// Every `match` on it is exhaustive, so a new scheme does not compile until its lengths, its
 /// verify arm and its policy (`PqPolicy::allowed`) are given.
@@ -52,11 +75,22 @@ pub enum SigScheme {
     MlDsa65,
     /// FIPS 204 ML-DSA-87 (`0x04`), context [`ML_DSA_CONTEXT`].
     MlDsa87,
+    /// The custody hybrid (`0x20`, issue #216): ML-DSA-65 + FIPS 205 SLH-DSA-SHA2-128s, both under
+    /// the context `randprotocol`. Key `ML-DSA-65 pk ‖ SLH-DSA pk`, signature `ML-DSA-65 sig ‖
+    /// SLH-DSA sig`; it verifies only when **both** halves verify the same message, so a forger
+    /// must break a lattice and a hash-based scheme.
+    HybridMlDsa65SlhDsa128s,
 }
 
 impl SigScheme {
     /// Every scheme this build knows, in id order.
-    pub const ALL: [SigScheme; 4] = [SigScheme::Dilithium2, SigScheme::MlDsa44, SigScheme::MlDsa65, SigScheme::MlDsa87];
+    pub const ALL: [SigScheme; 5] = [
+        SigScheme::Dilithium2,
+        SigScheme::MlDsa44,
+        SigScheme::MlDsa65,
+        SigScheme::MlDsa87,
+        SigScheme::HybridMlDsa65SlhDsa128s,
+    ];
 
     /// The scheme's one-byte id (Global Constraint 3).
     pub const fn id(self) -> u8 {
@@ -65,6 +99,7 @@ impl SigScheme {
             SigScheme::MlDsa44 => 0x02,
             SigScheme::MlDsa65 => 0x03,
             SigScheme::MlDsa87 => 0x04,
+            SigScheme::HybridMlDsa65SlhDsa128s => 0x20,
         }
     }
 
@@ -75,6 +110,7 @@ impl SigScheme {
             0x02 => Some(SigScheme::MlDsa44),
             0x03 => Some(SigScheme::MlDsa65),
             0x04 => Some(SigScheme::MlDsa87),
+            0x20 => Some(SigScheme::HybridMlDsa65SlhDsa128s),
             _ => None,
         }
     }
@@ -83,7 +119,15 @@ impl SigScheme {
     pub const fn is_legacy(self) -> bool {
         match self {
             SigScheme::Dilithium2 => true,
-            SigScheme::MlDsa44 | SigScheme::MlDsa65 | SigScheme::MlDsa87 => false,
+            SigScheme::MlDsa44 | SigScheme::MlDsa65 | SigScheme::MlDsa87 | SigScheme::HybridMlDsa65SlhDsa128s => false,
+        }
+    }
+
+    /// The custody hybrid: an SLH-DSA half (≈ 11 KB a signature, a slow verify).
+    pub const fn is_hybrid(self) -> bool {
+        match self {
+            SigScheme::HybridMlDsa65SlhDsa128s => true,
+            SigScheme::Dilithium2 | SigScheme::MlDsa44 | SigScheme::MlDsa65 | SigScheme::MlDsa87 => false,
         }
     }
 
@@ -94,6 +138,7 @@ impl SigScheme {
             SigScheme::MlDsa44 => ml_dsa_44::PUBLICKEYBYTES,
             SigScheme::MlDsa65 => ml_dsa_65::PUBLICKEYBYTES,
             SigScheme::MlDsa87 => ml_dsa_87::PUBLICKEYBYTES,
+            SigScheme::HybridMlDsa65SlhDsa128s => HYBRID_ML_DSA_PUBLIC_KEY_LEN + SLH_DSA_PUBLIC_KEY_LEN,
         }
     }
 
@@ -104,6 +149,7 @@ impl SigScheme {
             SigScheme::MlDsa44 => ml_dsa_44::SIGNBYTES,
             SigScheme::MlDsa65 => ml_dsa_65::SIGNBYTES,
             SigScheme::MlDsa87 => ml_dsa_87::SIGNBYTES,
+            SigScheme::HybridMlDsa65SlhDsa128s => HYBRID_ML_DSA_SIGNATURE_LEN + SLH_DSA_SIGNATURE_LEN,
         }
     }
 
@@ -127,24 +173,21 @@ impl SigScheme {
     }
 
     const fn max_public_key_len() -> usize {
-        let mut i = 0;
-        let mut m = 0;
-        while i < Self::ALL.len() {
-            let n = Self::ALL[i].public_key_len();
-            if n > m {
-                m = n;
-            }
-            i += 1;
-        }
-        m
+        Self::max_len(false, true)
     }
 
     const fn max_signature_len() -> usize {
+        Self::max_len(true, true)
+    }
+
+    /// The largest encoded signature (`signature`) or key length over every scheme, the hybrid
+    /// included or not.
+    const fn max_len(signature: bool, with_hybrid: bool) -> usize {
         let mut i = 0;
         let mut m = 0;
         while i < Self::ALL.len() {
-            let n = Self::ALL[i].signature_len();
-            if n > m {
+            let n = if signature { Self::ALL[i].signature_len() } else { Self::ALL[i].public_key_len() };
+            if n > m && (with_hybrid || !Self::ALL[i].is_hybrid()) {
                 m = n;
             }
             i += 1;
@@ -183,6 +226,7 @@ impl fmt::Display for SigScheme {
             SigScheme::MlDsa44 => "ml-dsa-44",
             SigScheme::MlDsa65 => "ml-dsa-65",
             SigScheme::MlDsa87 => "ml-dsa-87",
+            SigScheme::HybridMlDsa65SlhDsa128s => "hybrid-ml-dsa-65-slh-dsa-128s",
         })
     }
 }
@@ -419,12 +463,32 @@ impl PublicKey {
             SigScheme::MlDsa44 => ml_dsa_44::PublicKey::from_bytes(raw).is_ok(),
             SigScheme::MlDsa65 => ml_dsa_65::PublicKey::from_bytes(raw).is_ok(),
             SigScheme::MlDsa87 => ml_dsa_87::PublicKey::from_bytes(raw).is_ok(),
+            SigScheme::HybridMlDsa65SlhDsa128s => {
+                let (ml, slh) = raw.split_at(HYBRID_ML_DSA_PUBLIC_KEY_LEN);
+                ml_dsa_65::PublicKey::from_bytes(ml).is_ok() && slh_dsa::VerifyingKey::<Sha2_128s>::try_from(slh).is_ok()
+            }
         }
     }
 
     /// Verify `sig` over `msg` under this key's scheme. Returns false on any malformed input
     /// and whenever the signature's scheme is not the key's: a signature never crosses schemes.
+    ///
+    /// A hybrid verdict is remembered (issue #216, [`hybrid_verdicts`]): its SLH-DSA half costs
+    /// about a millisecond, and the same attestation or multisig signature is verified at
+    /// admission, at proposal and on every block replay. Only `true` is remembered, keyed by the
+    /// key, message and signature bytes, so a cached verdict is exactly the one a verify returns.
     pub fn verify(&self, msg: &[u8], sig: &Signature) -> bool {
+        match self.scheme() {
+            Some(SigScheme::HybridMlDsa65SlhDsa128s) if sig.scheme() == Some(SigScheme::HybridMlDsa65SlhDsa128s) => {
+                hybrid_verdicts::verify(self, msg, sig)
+            }
+            Some(_) | None => self.verify_uncached(msg, sig),
+        }
+    }
+
+    /// [`PublicKey::verify`] without the hybrid verdict cache: every call runs the scheme's verify
+    /// (benches measure this).
+    pub fn verify_uncached(&self, msg: &[u8], sig: &Signature) -> bool {
         let Some(scheme) = self.scheme() else { return false };
         if sig.scheme() != Some(scheme) {
             return false;
@@ -441,6 +505,7 @@ impl PublicKey {
             SigScheme::MlDsa87 => {
                 ml_dsa_87::PublicKey::from_bytes(pk).is_ok_and(|pk| pk.verify(msg, sig, Some(ML_DSA_CONTEXT)))
             }
+            SigScheme::HybridMlDsa65SlhDsa128s => verify_hybrid(pk, msg, sig),
         }
     }
 
@@ -513,6 +578,133 @@ impl fmt::Debug for Signature {
 }
 
 // ---------------------------------------------------------------------------
+// The custody hybrid (issue #216)
+// ---------------------------------------------------------------------------
+
+impl HybridKeypair {
+    /// Both halves from one seed, domain-separated: ML-DSA-65 from
+    /// `ξ = blake3(HYBRID_ML_DSA_DOMAIN ‖ seed)`; SLH-DSA-SHA2-128s from `SK.seed ‖ SK.prf ‖ PK.seed`,
+    /// the first 48 bytes of blake3's XOF over `HYBRID_SLH_DSA_DOMAIN ‖ seed`.
+    fn from_seed(seed: &[u8; SEED_LEN]) -> Result<HybridKeypair, crystals_dilithium::Error> {
+        let mut xi = Hash::digest_domain(HYBRID_ML_DSA_DOMAIN, seed).0;
+        let ml_dsa = ml_dsa_65::Keypair::generate(Some(&xi));
+        xi.zeroize();
+        let mut s = [0u8; 48];
+        let mut h = blake3::Hasher::new();
+        h.update(HYBRID_SLH_DSA_DOMAIN);
+        h.update(seed);
+        h.finalize_xof().fill(&mut s);
+        let slh_dsa = slh_dsa::SigningKey::<Sha2_128s>::slh_keygen_internal(&s[..16], &s[16..32], &s[32..]);
+        s.zeroize();
+        Ok(HybridKeypair { ml_dsa: ml_dsa?, slh_dsa })
+    }
+}
+
+/// Both halves of a hybrid signature over `msg` under the raw key `pk`: the cheap parses first,
+/// then ML-DSA-65 (~50 µs), and SLH-DSA (the slow half) only when that passed.
+fn verify_hybrid(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    let (ml_pk, slh_pk) = pk.split_at(HYBRID_ML_DSA_PUBLIC_KEY_LEN);
+    let (ml_sig, slh_sig) = sig.split_at(HYBRID_ML_DSA_SIGNATURE_LEN);
+    let (Ok(ml_pk), Ok(slh_pk), Ok(slh_sig)) = (
+        ml_dsa_65::PublicKey::from_bytes(ml_pk),
+        slh_dsa::VerifyingKey::<Sha2_128s>::try_from(slh_pk),
+        slh_dsa::Signature::<Sha2_128s>::try_from(slh_sig),
+    ) else {
+        return false;
+    };
+    ml_pk.verify(msg, ml_sig, Some(ML_DSA_CONTEXT)) && {
+        hybrid_verdicts::SLH_VERIFIES.with(|c| c.set(c.get() + 1));
+        slh_pk.try_verify_with_context(msg, SLH_DSA_CONTEXT, &slh_sig).is_ok()
+    }
+}
+
+/// The SLH-DSA-SHA2-128s half alone: `sig` (7 856 bytes) over `msg` under `pk` (32 bytes), pure
+/// FIPS 205 with the context `randprotocol`. No consensus rule calls it — a hybrid signature is
+/// only ever checked whole ([`PublicKey::verify`]) — it is here so `rand-node bench sig` can time
+/// the slow half by itself.
+pub fn slh_dsa_verify(pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    match (slh_dsa::VerifyingKey::<Sha2_128s>::try_from(pk), slh_dsa::Signature::<Sha2_128s>::try_from(sig)) {
+        (Ok(pk), Ok(sig)) => pk.try_verify_with_context(msg, SLH_DSA_CONTEXT, &sig).is_ok(),
+        _ => false,
+    }
+}
+
+/// The process-wide memo of hybrid verdicts (issue #216). Verifying is a pure function of the
+/// key, the message and the signature, so remembering a `true` changes no answer: it saves the
+/// SLH-DSA verify when the same guardian co-signature or custody signature is verified again —
+/// at admission, in the proposer's trial apply, and in every replica's validation of the block.
+/// Bounded and FIFO; a refusal is never remembered (it is cheap to repeat only when the ML-DSA
+/// half fails, and a remembered refusal could be a lever).
+pub mod hybrid_verdicts {
+    use super::{PublicKey, Signature};
+    use std::collections::{HashSet, VecDeque};
+    use std::sync::{Mutex, OnceLock};
+
+    /// Verdicts held: a 6-guardian attestation is six, a 5-of-6 custody payment five.
+    pub const ENTRIES: usize = 4096;
+
+    #[derive(Default)]
+    struct Memo {
+        seen: HashSet<[u8; 32]>,
+        order: VecDeque<[u8; 32]>,
+    }
+
+    fn memo() -> &'static Mutex<Memo> {
+        static MEMO: OnceLock<Mutex<Memo>> = OnceLock::new();
+        MEMO.get_or_init(Mutex::default)
+    }
+
+    thread_local! {
+        /// SLH-DSA verifies of hybrid signatures this thread has run ([`slh_verifies`]).
+        pub(crate) static SLH_VERIFIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// How many hybrid signatures' SLH-DSA halves this thread has verified — what tests (here
+    /// and the node's mempool) read to show a memo hit runs none. A thread-local add beside an
+    /// ~80 µs verify.
+    pub fn slh_verifies() -> usize {
+        SLH_VERIFIES.with(|c| c.get())
+    }
+
+    /// `blake3("rand-hybrid-verdict-1" ‖ len ‖ key ‖ len ‖ msg ‖ len ‖ sig)`, lengths `u64` BE.
+    fn key_of(pk: &PublicKey, msg: &[u8], sig: &Signature) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"rand-hybrid-verdict-1");
+        for part in [pk.as_bytes(), msg, sig.as_bytes()] {
+            h.update(&(part.len() as u64).to_be_bytes());
+            h.update(part);
+        }
+        *h.finalize().as_bytes()
+    }
+
+    pub(super) fn verify(pk: &PublicKey, msg: &[u8], sig: &Signature) -> bool {
+        let k = key_of(pk, msg, sig);
+        if memo().lock().map(|m| m.seen.contains(&k)).unwrap_or(false) {
+            return true;
+        }
+        let ok = pk.verify_uncached(msg, sig);
+        if ok {
+            if let Ok(mut m) = memo().lock() {
+                if m.seen.insert(k) {
+                    m.order.push_back(k);
+                    while m.order.len() > ENTRIES {
+                        if let Some(old) = m.order.pop_front() {
+                            m.seen.remove(&old);
+                        }
+                    }
+                }
+            }
+        }
+        ok
+    }
+
+    /// Verdicts held now.
+    pub fn len() -> usize {
+        memo().lock().map(|m| m.seen.len()).unwrap_or(0)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Keypair
 // ---------------------------------------------------------------------------
 
@@ -522,6 +714,13 @@ enum Inner {
     MlDsa44(Box<ml_dsa_44::Keypair>),
     MlDsa65(Box<ml_dsa_65::Keypair>),
     MlDsa87(Box<ml_dsa_87::Keypair>),
+    Hybrid(Box<HybridKeypair>),
+}
+
+/// The custody hybrid's two secret halves.
+struct HybridKeypair {
+    ml_dsa: ml_dsa_65::Keypair,
+    slh_dsa: slh_dsa::SigningKey<Sha2_128s>,
 }
 
 /// A keypair of one [`SigScheme`], deterministically derived from a 32-byte seed. ML-DSA
@@ -564,6 +763,13 @@ impl Keypair {
                 let raw = k.public.to_bytes().to_vec();
                 (Inner::MlDsa87(Box::new(k)), raw)
             }
+            SigScheme::HybridMlDsa65SlhDsa128s => {
+                let k = HybridKeypair::from_seed(&seed).map_err(keygen)?;
+                let vk: &slh_dsa::VerifyingKey<Sha2_128s> = k.slh_dsa.as_ref();
+                let mut raw = k.ml_dsa.public.to_bytes().to_vec();
+                raw.extend_from_slice(&vk.to_bytes());
+                (Inner::Hybrid(Box::new(k)), raw)
+            }
         };
         Ok(Keypair { seed, inner, public: PublicKey(encode(scheme, &raw)) })
     }
@@ -586,6 +792,7 @@ impl Keypair {
             Inner::MlDsa44(_) => SigScheme::MlDsa44,
             Inner::MlDsa65(_) => SigScheme::MlDsa65,
             Inner::MlDsa87(_) => SigScheme::MlDsa87,
+            Inner::Hybrid(_) => SigScheme::HybridMlDsa65SlhDsa128s,
         }
     }
 
@@ -609,6 +816,14 @@ impl Keypair {
             Inner::MlDsa44(k) => k.sign(msg, Some(ML_DSA_CONTEXT), RandomMode::Deterministic).expect(CTX).to_vec(),
             Inner::MlDsa65(k) => k.sign(msg, Some(ML_DSA_CONTEXT), RandomMode::Deterministic).expect(CTX).to_vec(),
             Inner::MlDsa87(k) => k.sign(msg, Some(ML_DSA_CONTEXT), RandomMode::Deterministic).expect(CTX).to_vec(),
+            Inner::Hybrid(k) => {
+                let mut raw = k.ml_dsa.sign(msg, Some(ML_DSA_CONTEXT), RandomMode::Deterministic).expect(CTX).to_vec();
+                // FIPS 205's deterministic variant (`opt_rand = PK.seed`): one key, one message,
+                // one signature, as every other scheme here.
+                let slh = k.slh_dsa.try_sign_with_context(msg, SLH_DSA_CONTEXT, None).expect(CTX);
+                raw.extend_from_slice(&slh.to_bytes());
+                raw
+            }
         };
         Signature(encode(self.scheme(), &raw))
     }
@@ -656,7 +871,7 @@ impl fmt::Debug for Keypair {
 ///   1 312-byte "key" that spells out a length-prefixed list.
 ///
 /// Changing these bytes is consensus-visible only for lists holding a non-legacy key, which the
-/// scheme policy refuses until `pq_policy::PQ_AGILITY_HEIGHT` (unset). `docs/pq-schemes.md`,
+/// scheme policy refuses until the chain's agility height (`pq_policy::PQ_AGILITY_ACTIVATIONS`, unset). `docs/pq-schemes.md`,
 /// "Key lists in hashed and signed bytes".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyLayout {
@@ -961,7 +1176,7 @@ mod tests {
     #[test]
     fn scheme_ids_and_lengths() {
         let table: Vec<_> = SigScheme::ALL.iter().map(|s| (s.id(), s.public_key_len(), s.signature_len())).collect();
-        assert_eq!(table, [(0x01, 1312, 2420), (0x02, 1313, 2421), (0x03, 1953, 3310), (0x04, 2593, 4628)]);
+        assert_eq!(table, [(0x01, 1312, 2420), (0x02, 1313, 2421), (0x03, 1953, 3310), (0x04, 2593, 4628), (0x20, 1985, 11166)]);
         for s in SigScheme::ALL {
             assert_eq!(SigScheme::from_id(s.id()), Some(s));
             assert_eq!(s.to_string().parse::<SigScheme>(), Ok(s));
@@ -970,8 +1185,10 @@ mod tests {
                 assert_ne!(s.signature_len(), SIGNATURE_LEN);
             }
         }
-        assert_eq!(SigScheme::from_id(0x20), None, "0x20 is reserved for the hybrid, not known yet");
-        assert_eq!((MAX_PUBLIC_KEY_LEN, MAX_SIGNATURE_LEN), (2593, 4628));
+        assert_eq!(SigScheme::from_id(0x20), Some(SigScheme::HybridMlDsa65SlhDsa128s));
+        assert_eq!(SigScheme::ALL.iter().filter(|s| s.is_hybrid()).count(), 1);
+        assert_eq!((MAX_PUBLIC_KEY_LEN, MAX_SIGNATURE_LEN), (2593, 11166));
+        assert_eq!((MAX_LATTICE_PUBLIC_KEY_LEN, MAX_LATTICE_SIGNATURE_LEN), (2593, 4628));
     }
 
     /// A tagged key and signature round-trip through `from_bytes`, hex, bincode and JSON, carry
@@ -1101,6 +1318,133 @@ mod tests {
             v
         };
         assert_ne!(put(&a), put(&b));
+    }
+
+    // ── the custody hybrid (issue #216) ─────────────────────────────────────────────────────
+
+    const HYBRID: SigScheme = SigScheme::HybridMlDsa65SlhDsa128s;
+
+    /// FIPS 205 SLH-DSA-SHA2-128s key generation against NIST's ACVP vectors (ACVP-Server
+    /// `SLH-DSA-keyGen-FIPS205` internalProjection, vsId 53, test group 1, all ten cases, as the
+    /// RustCrypto crate ships them): `slh_keygen_internal(SK.seed, SK.prf, PK.seed)` gives `pk`
+    /// byte for byte. ACVP publishes no SHA2-128s signature vectors; signing is checked by
+    /// [`hybrid_signs_under_the_randprotocol_context`] and the pinned digest below.
+    #[test]
+    fn slh_dsa_sha2_128s_matches_the_acvp_keygen_vectors() {
+        const KEYGEN: [(u32, &str, &str, &str, &str); 10] = [
+            (1, "2f896d61d9cd9038ca303394fadaa22a", "24ac5ec1d86a989ca2196c3c8632419c", "1a05a42fe300e87b16aee116cb2e2363", "1a05a42fe300e87b16aee116cb2e236358e2c3e62632c9de03d08a535a0eb7e7"),
+            (2, "87dd614ea188940d93c7df9943caa283", "cbdf2ccc4940e7007b7b6c799e95e160", "bbaca7b93fec1a097e115f10d18e6611", "bbaca7b93fec1a097e115f10d18e66112aa087f0eeed95be3ab301ebc812406f"),
+            (3, "0436b480d04c4c47f5ecd1e4b94f1039", "88c5f804913fac77a96572cdc26f6a92", "f18d59d50b6b13f71821526f3aa800a8", "f18d59d50b6b13f71821526f3aa800a8cde5ccb604485df0c6f14cd64b60979c"),
+            (4, "b9341d201d49b337c84e6ac2c26361e1", "f5dcab582f404fe89739df4ec64eccdd", "04519d0d7c1ad543cd1b479602e41784", "04519d0d7c1ad543cd1b479602e417848aeb88695d05f531a8415a4365b62983"),
+            (5, "cbcaec354573e8cee1373b7aced67cdc", "683ed4491e17ef1dff9a9163fe7bcf74", "d91e0df4756c799ada2a0cf1b1aada1d", "d91e0df4756c799ada2a0cf1b1aada1d1fddc3692e8909f2185e11654dc84def"),
+            (6, "1d92b6cc53e5bb08841b2669f1fb481c", "62db8f494e1bac12a6c6163142842a33", "771c182ffb096207da6476874ebdaf15", "771c182ffb096207da6476874ebdaf158c0143adbd0f66057a5180c96467d31d"),
+            (7, "94b11b26e2ec430f413f353fae96c144", "915e7ec84e9c786c895593b859bdb0ed", "d54cc085cb4f4265f8288a9d67ae5806", "d54cc085cb4f4265f8288a9d67ae5806ac638ad976a1fc8e2c7c5b9db2ea0573"),
+            (8, "9078f099c6420c6bb1303977029b1e1b", "ac048a4375f3c48862f74a6ccedb5be4", "755e624791fbfd27cd195ce3aa32c62c", "755e624791fbfd27cd195ce3aa32c62cd9030c131ca25c8c442c4ac0b27ae548"),
+            (9, "e0c67d9fb2434e27165c861c0f1040ed", "58c13b7f5e9517d000770bd3e88fbdb4", "8cdf5f1cc1aa770a8bafcf1b8c5c843b", "8cdf5f1cc1aa770a8bafcf1b8c5c843ba659b85d99ca18f555b8452f411b519c"),
+            (10, "ccae2481cecc4a55aa2afe4874b0ce50", "1984d48423fc2452f24f49b2a68ef9b8", "d66807ecbfd2dc999d274d0d6414afc3", "d66807ecbfd2dc999d274d0d6414afc3dfba899a4f7799cf74e98dc1c82a26ab"),
+        ];
+        for (tc, sk_seed, sk_prf, pk_seed, pk) in KEYGEN {
+            let h = |x: &str| hex::decode(x).unwrap();
+            let sk = slh_dsa::SigningKey::<Sha2_128s>::slh_keygen_internal(&h(sk_seed), &h(sk_prf), &h(pk_seed));
+            let vk: &slh_dsa::VerifyingKey<Sha2_128s> = sk.as_ref();
+            assert_eq!(hex::encode(vk.to_bytes()), pk, "ACVP tcId {tc}");
+        }
+    }
+
+    /// The hybrid key is `ML-DSA-65 pk ‖ SLH-DSA pk` under tag `0x20`, both halves derived from one
+    /// seed under their own domains (ML-DSA-65's `ξ = blake3("rand-hybrid-mldsa65" ‖ seed)`;
+    /// SLH-DSA's three seeds the first 48 bytes of blake3's XOF over `"rand-hybrid-slhdsa128s" ‖
+    /// seed`, whose first 32 are `Hash::digest_domain`); signing is deterministic; the signature is
+    /// `ML-DSA-65 sig ‖ SLH-DSA sig`, each half verifying under the crates' own verify with the
+    /// context `randprotocol` and not without it; the signature digest is pinned.
+    #[test]
+    fn hybrid_signs_under_the_randprotocol_context() {
+        let seed = [0x2a; 32];
+        let kp = Keypair::from_seed_with(HYBRID, seed).unwrap();
+        let pk = kp.public_key();
+        assert_eq!((kp.scheme(), pk.scheme(), pk.as_bytes()[0], pk.as_bytes().len()), (HYBRID, Some(HYBRID), 0x20, 1985));
+        assert!(pk.parses());
+        let ml = ml_dsa_65::Keypair::generate(Some(&Hash::digest_domain(b"rand-hybrid-mldsa65", &seed).0)).unwrap();
+        let mut xof = [0u8; 48];
+        let mut h = blake3::Hasher::new();
+        h.update(b"rand-hybrid-slhdsa128s");
+        h.update(&seed);
+        h.finalize_xof().fill(&mut xof);
+        assert_eq!(&xof[..32], &Hash::digest_domain(b"rand-hybrid-slhdsa128s", &seed).0, "the XOF extends the domain hash");
+        let slh = slh_dsa::SigningKey::<Sha2_128s>::slh_keygen_internal(&xof[..16], &xof[16..32], &xof[32..]);
+        let slh_vk: &slh_dsa::VerifyingKey<Sha2_128s> = slh.as_ref();
+        assert_eq!(&pk.raw().unwrap()[..1952], &ml.public.to_bytes()[..]);
+        assert_eq!(&pk.raw().unwrap()[1952..], &slh_vk.to_bytes()[..]);
+
+        let sig = kp.sign(b"m");
+        assert_eq!((sig.scheme(), sig.as_bytes()[0], sig.as_bytes().len()), (Some(HYBRID), 0x20, 11166));
+        assert_eq!(kp.sign(b"m"), sig, "deterministic");
+        assert!(pk.verify_uncached(b"m", &sig) && !pk.verify_uncached(b"n", &sig));
+        let (ml_sig, slh_sig) = sig.as_bytes()[1..].split_at(3309);
+        assert!(ml.verify(b"m", ml_sig, Some(b"randprotocol")) && !ml.verify(b"m", ml_sig, None));
+        let slh_sig = slh_dsa::Signature::<Sha2_128s>::try_from(slh_sig).unwrap();
+        assert!(slh_vk.try_verify_with_context(b"m", b"randprotocol", &slh_sig).is_ok());
+        assert!(slh_vk.try_verify_with_context(b"m", b"", &slh_sig).is_err());
+        assert_eq!(Hash::digest(sig.as_bytes()).to_hex(), HYBRID_SIG_BLAKE3, "the pinned hybrid signature");
+        assert_eq!(Keypair::from_seed_with(HYBRID, seed).unwrap().public_key(), pk, "deterministic from the seed");
+        // Round trips like every tagged encoding.
+        assert_eq!(PublicKey::from_hex(&pk.to_hex()).unwrap(), *pk);
+        let bin = bincode::serialize(&(pk.clone(), sig.clone())).unwrap();
+        assert_eq!(bincode::deserialize::<(PublicKey, Signature)>(&bin).unwrap(), (pk.clone(), sig.clone()));
+    }
+
+    const HYBRID_SIG_BLAKE3: &str = "72dc69092c69acc2a1feb82c9ff27d2d3e2da5a9536723c316a29cc607a8f2e7";
+
+    /// Both halves must verify: corrupting either half (or swapping in another key's half, or
+    /// presenting the ML-DSA-65 half alone as an ML-DSA-65 signature) fails, and so does a hybrid
+    /// signature under the same seed's plain ML-DSA-65 key.
+    #[test]
+    fn a_hybrid_with_one_half_corrupted_fails() {
+        let kp = Keypair::from_seed_with(HYBRID, [3; 32]).unwrap();
+        let other = Keypair::from_seed_with(HYBRID, [4; 32]).unwrap();
+        let (pk, sig) = (kp.public_key(), kp.sign(b"m"));
+        assert!(pk.verify_uncached(b"m", &sig));
+        for at in [1, 1 + 3308, 1 + 3309, sig.as_bytes().len() - 1] {
+            let mut bad = sig.as_bytes().to_vec();
+            bad[at] ^= 1;
+            assert!(!pk.verify_uncached(b"m", &Signature::from_bytes(&bad).unwrap()), "a flipped byte at {at}");
+            assert!(!pk.verify(b"m", &Signature::from_bytes(&bad).unwrap()), "cached path, byte {at}");
+        }
+        let osig = other.sign(b"m");
+        let ml_from_other = [&sig.as_bytes()[..1], &osig.as_bytes()[1..3310], &sig.as_bytes()[3310..]].concat();
+        let slh_from_other = [&sig.as_bytes()[..3310], &osig.as_bytes()[3310..]].concat();
+        for mixed in [ml_from_other, slh_from_other] {
+            assert!(!pk.verify_uncached(b"m", &Signature::from_bytes(&mixed).unwrap()));
+        }
+        let ml_alone = [&[SigScheme::MlDsa65.id()][..], &sig.as_bytes()[1..3310]].concat();
+        let ml_alone = Signature::from_bytes(&ml_alone).unwrap();
+        assert_eq!(ml_alone.scheme(), Some(SigScheme::MlDsa65));
+        assert!(!pk.verify(b"m", &ml_alone), "half a hybrid is no hybrid signature");
+        let ml_key = PublicKey::from_bytes(&[&[SigScheme::MlDsa65.id()][..], &pk.as_bytes()[1..1953]].concat()).unwrap();
+        assert!(!ml_key.verify(b"m", &sig), "a hybrid signature never verifies under an ML-DSA-65 key");
+        assert!(ml_key.verify(b"m", &ml_alone), "(the half itself is a good ML-DSA-65 signature)");
+    }
+
+    /// The verdict memo: a second verify of the same key, message and signature runs no SLH-DSA
+    /// verify; a different message does; a failure is not remembered.
+    #[test]
+    fn hybrid_verdicts_are_remembered_only_when_true() {
+        let kp = Keypair::from_seed_with(HYBRID, [5; 32]).unwrap();
+        let sig = kp.sign(b"cached");
+        let count = || hybrid_verdicts::SLH_VERIFIES.with(|c| c.get());
+        let n0 = count();
+        assert!(kp.public_key().verify(b"cached", &sig));
+        assert_eq!(count(), n0 + 1);
+        assert!(kp.public_key().verify(b"cached", &sig));
+        assert_eq!(count(), n0 + 1, "the second verify is a memo hit");
+        assert!(hybrid_verdicts::len() >= 1);
+        let mut bad = sig.as_bytes().to_vec();
+        *bad.last_mut().unwrap() ^= 1;
+        let bad = Signature::from_bytes(&bad).unwrap();
+        assert!(!kp.public_key().verify(b"cached", &bad));
+        assert!(!kp.public_key().verify(b"cached", &bad));
+        assert_eq!(count(), n0 + 3, "a refusal runs every time");
+        assert!(!kp.public_key().verify(b"other", &sig), "another message is another verdict");
     }
 
     #[test]

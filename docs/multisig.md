@@ -83,9 +83,12 @@ id = blake3("rand-multisig-id-1", chain_id (u64 BE) ‖ salt ‖ threshold (u8) 
 
 The chain id is in it, so one creation file cannot name the same account on two chains; the signers'
 order is in it, so a reordered set is another account. A signer set holding any key that is not
-1 312 bytes (a scheme-tagged key, issue #213, refused until `PQ_AGILITY_HEIGHT`) is hashed under
+1 312 bytes (a scheme-tagged key, issue #213, refused until the agility height, `PQ_AGILITY_ACTIVATIONS`) is hashed under
 `rand-multisig-id-2` with each key as `len (u32 BE) ‖ pk_i`, and its register leaf under
-`rand-multisig-leaf-2` the same way (`docs/pq-schemes.md`, "Key lists in hashed and signed bytes"). `rand-node genesis … --multisig multisig.json`
+`rand-multisig-leaf-2` the same way (`docs/pq-schemes.md`, "Key lists in hashed and signed bytes"). A
+custody account's signers may be custody-hybrid keys (issue #216, `hybrid-ml-dsa-65-slh-dsa-128s`,
+1 985-byte keys and 11 166-byte signatures; from the custody-hybrid height (`PQ_CUSTODY_HYBRID_ACTIVATIONS`) a new custody signer
+must be one), still 5 of 6. `rand-node genesis … --multisig multisig.json`
 prints, after the genesis hash:
 
 ```

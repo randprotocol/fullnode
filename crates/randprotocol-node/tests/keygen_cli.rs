@@ -59,13 +59,13 @@ fn a_default_keygen_is_byte_for_byte_the_legacy_output() {
     }
 }
 
-/// `--scheme ml-dsa-65` (and 44, 87) writes the scheme into the file and says it on a third line;
+/// `--scheme ml-dsa-65` (and 44, 87, and the custody hybrid of issue #216) writes the scheme into the file and says it on a third line;
 /// `address` reads the key back under that scheme (the tagged encoding: one scheme byte, then the
 /// raw key) and names it. An unknown scheme is refused before anything is written.
 #[test]
 fn keygen_with_a_scheme_records_it_and_address_reads_it_back() {
     let dir = tempfile::tempdir().unwrap();
-    for (scheme, raw_len) in [("ml-dsa-44", 1312), ("ml-dsa-65", 1952), ("ml-dsa-87", 2592)] {
+    for (scheme, raw_len) in [("ml-dsa-44", 1312), ("ml-dsa-65", 1952), ("ml-dsa-87", 2592), ("hybrid-ml-dsa-65-slh-dsa-128s", 1952 + 32)] {
         let out = dir.path().join(format!("{scheme}.key.json"));
         let o = rand_node(&["keygen".as_ref(), "--out".as_ref(), out.as_os_str(), "--scheme".as_ref(), scheme.as_ref()]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));

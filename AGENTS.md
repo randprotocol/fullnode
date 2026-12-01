@@ -11,7 +11,7 @@ invariants, and known traps.
 `PublicKey` / `Signature` are scheme-tagged (`crypto::SigScheme`; `docs/pq-schemes.md`). An
 exactly 1 312 / 2 420-byte value is legacy round-3 Dilithium2 (id `0x01`, never tagged). Every
 other scheme is `id ‖ raw`: ML-DSA-44/65/87 are `0x02`/`0x03`/`0x04`, FIPS 204 pure mode,
-`ctx = "randprotocol"`, deterministic. `0x20` is reserved for the hybrid (Task 3). A signature
+`ctx = "randprotocol"`, deterministic. `0x20` is the custody hybrid (issue #216, below). A signature
 verifies only under its own scheme. The role policy is `pq_policy` (`KeyRole`, `PqPolicy`,
 `check_transaction`, `check_genesis`), behind an activation keyed by genesis hash:
 **`pq_policy::PQ_AGILITY_ACTIVATIONS`**, chain 22's row **`CHAIN_22_PQ_AGILITY_HEIGHT = None`**,
@@ -77,6 +77,25 @@ its `KeysInState`. A key already **active** in its role is never refused. `docs/
   builds its key with `NodeConfig::keypair()`; never `Keypair::from_seed(cfg.seed)`. The wallet's
   `load_authority_key` follows the file. The msauth signer refuses a non-Dilithium2 file.
 - `rand-node bench sig` measures sign/verify and QC sizes per scheme.
+
+### Custody hybrid ML-DSA-65 + SLH-DSA-SHA2-128s, issue #216 (2026-12-01, branch `feat/pq-hybrid-custody`, not merged; nothing activates)
+
+Scheme `0x20` (`SigScheme::HybridMlDsa65SlhDsa128s`): key `0x20 ‖ ML-DSA-65 pk ‖ SLH-DSA pk`, sig
+`0x20 ‖ ML-DSA-65 sig ‖ SLH-DSA sig`, both halves must verify; crate `slh-dsa =0.2.0-rc.5`
+(exact pin; a bump is a supply-chain review). **`pq_policy::PQ_CUSTODY_HYBRID_ACTIVATIONS`** (by genesis hash; chain 22's row
+**`CHAIN_22_PQ_CUSTODY_HYBRID_HEIGHT = None`**), a set row at or after the level-3 row (compile-time check), `PqPolicy::with_hybrid`. `docs/pq-schemes.md` "Custody
+hybrid" is the prose and holds the measured numbers.
+
+- The hybrid is allowed only for `Guardian`, `PauseKey`, `MultisigSigner` (from activation).
+  Never a validator: `staking::evidence_bound` counts `MAX_LATTICE_*`, not `MAX_*` (the 11 KB
+  signature would not fit). Don't widen it to validators without redoing that bound and the QC
+  sizes.
+- `PublicKey::verify` on a hybrid goes through `crypto::hybrid_verdicts` (positive verdicts only,
+  bounded FIFO). `verify_uncached` is for benches and tests that must time or count real work.
+- `bridge::pq`: a hybrid co-signature is over `rand-bridge-pq-cosign-2`; rule 4 scheme-checks the
+  whole list before any verify. `pq_cosign` follows the key's scheme.
+- `pq_policy::hybrid_signatures` (the same exhaustive walk as `check_transaction`) feeds
+  `admission::transaction_cost`; legacy cost is exactly 1.0.
 
 ### v0.8.9: the hardening fork, chain 22 block 900 000 (monorepo #93, #94, #98, #100; 2026-11-29, branch `fix/atk-consensus-hardening`, PR #206; not tagged, signed or rolled as of this writing)
 

@@ -139,7 +139,7 @@ mod tests {
         let old = dir.path().join("old.key.json");
         std::fs::write(&old, format!(r#"{{"seed":"{}","address":"x","public_key":"y"}}"#, hex::encode([3u8; 32]))).unwrap();
         assert_eq!(load_keypair(&old).unwrap().public_key(), legacy.public_key(), "an older file is Dilithium2");
-        for scheme in [SigScheme::MlDsa44, SigScheme::MlDsa65, SigScheme::MlDsa87] {
+        for scheme in [SigScheme::MlDsa44, SigScheme::MlDsa65, SigScheme::MlDsa87, SigScheme::HybridMlDsa65SlhDsa128s] {
             let kp = Keypair::from_seed_with(scheme, [3; 32]).unwrap();
             let path = dir.path().join(format!("{scheme}.key.json"));
             KeyFile::from_keypair(&kp).write_new(&path).unwrap();

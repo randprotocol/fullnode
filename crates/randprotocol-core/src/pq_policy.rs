@@ -28,6 +28,13 @@
 //! a transaction (stateful: it asks [`KeysInState`] what is already held), and
 //! [`LegacyKeyReport`] lists the legacy keys still holding those roles, for the node's startup
 //! warning and `rand_getPqLegacyKeys`.
+//!
+//! **Custody hybrid** (issue #216): the hybrid ML-DSA-65 + SLH-DSA-SHA2-128s
+//! ([`SigScheme::HybridMlDsa65SlhDsa128s`]) is allowed from activation for the custody roles only
+//! ([`KeyRole::Guardian`], [`KeyRole::PauseKey`], [`KeyRole::MultisigSigner`]) — never for
+//! validators or peer bindings, whose keys and signatures ride in every vote and QC. From
+//! the chain's [`PQ_CUSTODY_HYBRID_ACTIVATIONS`] height a key that enters the guardian, pause-key or custody-signer role
+//! must be the hybrid; keys already in state keep working, as under level 3.
 
 use crate::crypto::{PublicKey, SigScheme, Signature};
 use crate::types::{Action, Transaction};
@@ -125,6 +132,34 @@ const _: () = assert!(
     "a PQ_LEVEL3_ACTIVATIONS row needs its genesis's PQ_AGILITY_ACTIVATIONS row set, at or below it"
 );
 
+/// Chain 22's custody-hybrid height (issue #216). `None`: listed, not scheduled — chain 22 byte
+/// for byte. **The one place it is set**; [`PQ_CUSTODY_HYBRID_ACTIVATIONS`] reads it.
+pub const CHAIN_22_PQ_CUSTODY_HYBRID_HEIGHT: Option<u64> = None;
+
+/// The custody-hybrid height (issue #216), by genesis hash (hex): `(chain id, genesis hash,
+/// height)`, the [`PQ_AGILITY_ACTIVATIONS`] shape. From the height on (the block at it included)
+/// a key that enters the PQ guardian or pause-key role, or the signer set of a custody multisig
+/// account, must be the hybrid ML-DSA-65 + SLH-DSA-SHA2-128s ([`PqPolicy::check_new_key`]).
+/// Validators are not held to it (an 11 KB signature per vote). Keys already active in a role are
+/// never refused. `None` (or no row) is "unscheduled", which is chain 22 byte for byte.
+///
+/// A set row must be at or after the same genesis's level-3 row, which must be set (checked at
+/// compile time): the hybrid's ML-DSA half is level 3, and the hybrid is allowed only where the
+/// agility height is in force.
+pub const PQ_CUSTODY_HYBRID_ACTIVATIONS: [(u64, &str, Option<u64>); 1] =
+    [(22, CHAIN_22_GENESIS, CHAIN_22_PQ_CUSTODY_HYBRID_HEIGHT)];
+
+/// The custody-hybrid height of the chain whose genesis hash is `genesis_hex`, if it has a row
+/// and the row's height is set ([`PQ_CUSTODY_HYBRID_ACTIVATIONS`]).
+pub fn pq_custody_hybrid_activation(genesis_hex: &str) -> Option<u64> {
+    PQ_CUSTODY_HYBRID_ACTIVATIONS.iter().find(|(_, h, _)| *h == genesis_hex).and_then(|(_, _, height)| *height)
+}
+
+const _: () = assert!(
+    ordered(&PQ_LEVEL3_ACTIVATIONS, &PQ_CUSTODY_HYBRID_ACTIVATIONS),
+    "a PQ_CUSTODY_HYBRID_ACTIVATIONS row needs its genesis's PQ_LEVEL3_ACTIVATIONS row set, at or below it"
+);
+
 /// The custody multisig accounts (issue #214) — the treasury and the bridge admin — whose signer
 /// sets are held to level 3 from the chain's [`PQ_LEVEL3_ACTIVATIONS`] height. Nothing in a genesis file or in state marks
 /// an account as custody (a multisig account is a signer set and a threshold, nothing else), so
@@ -204,39 +239,62 @@ impl KeyRole {
     ];
 }
 
-/// The scheme policy a ledger (or a node component) runs with: the activation height and the
-/// level-3 height, nothing else. A chain's ledger takes [`PqPolicy::for_genesis`] (its rows in
-/// [`PQ_AGILITY_ACTIVATIONS`] and [`PQ_LEVEL3_ACTIVATIONS`]); a devnet or a test passes its own
-/// ([`PqPolicy::with_activation`], [`PqPolicy::with_level3`]).
+/// The scheme policy a ledger (or a node component) runs with: the activation height, the
+/// level-3 height and the custody-hybrid height, nothing else. A chain's ledger takes
+/// [`PqPolicy::for_genesis`] (its rows in [`PQ_AGILITY_ACTIVATIONS`], [`PQ_LEVEL3_ACTIVATIONS`] and
+/// [`PQ_CUSTODY_HYBRID_ACTIVATIONS`]); a devnet or a test passes its own
+/// ([`PqPolicy::with_activation`], [`PqPolicy::with_level3`], [`PqPolicy::with_hybrid`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct PqPolicy {
     activation: Option<u64>,
     level3: Option<u64>,
+    #[serde(default)]
+    hybrid: Option<u64>,
 }
 
 impl PqPolicy {
-    /// Nothing scheduled: Dilithium2 only and no level-3 rule, at every height — every chain
-    /// without a row, and a ledger before `Genesis::build` has set its chain's policy.
+    /// Nothing scheduled: Dilithium2 only, no level-3 and no custody-hybrid rule, at every
+    /// height — every chain without a row, and a ledger before `Genesis::build` has set its
+    /// chain's policy.
     pub const fn unscheduled() -> PqPolicy {
-        PqPolicy { activation: None, level3: None }
+        PqPolicy { activation: None, level3: None, hybrid: None }
     }
 
     /// This build's policy for the chain whose genesis hash is `genesis_hex`: its rows in
-    /// [`PQ_AGILITY_ACTIVATIONS`] and [`PQ_LEVEL3_ACTIVATIONS`], unscheduled where it has none.
+    /// [`PQ_AGILITY_ACTIVATIONS`], [`PQ_LEVEL3_ACTIVATIONS`] and [`PQ_CUSTODY_HYBRID_ACTIVATIONS`],
+    /// unscheduled where it has none.
     pub fn for_genesis(genesis_hex: &str) -> PqPolicy {
-        PqPolicy::with_activation(pq_agility_activation(genesis_hex)).with_level3(pq_level3_activation(genesis_hex))
+        PqPolicy::with_activation(pq_agility_activation(genesis_hex))
+            .with_level3(pq_level3_activation(genesis_hex))
+            .with_hybrid(pq_custody_hybrid_activation(genesis_hex))
     }
 
-    /// A policy activating at `activation` (`None`: never), with no level-3 height — a devnet's
-    /// or a test's.
+    /// A policy activating at `activation` (`None`: never), with no level-3 or hybrid height — a
+    /// devnet's or a test's.
     pub const fn with_activation(activation: Option<u64>) -> PqPolicy {
-        PqPolicy { activation, level3: None }
+        PqPolicy { activation, level3: None, hybrid: None }
     }
 
     /// This policy with the level-3 height `level3` (`None`: never). Level 3 is in force only
     /// where the policy is also active ([`PqPolicy::level3_active`]).
     pub const fn with_level3(self, level3: Option<u64>) -> PqPolicy {
-        PqPolicy { activation: self.activation, level3 }
+        PqPolicy { activation: self.activation, level3, hybrid: self.hybrid }
+    }
+
+    /// This policy with the custody-hybrid height `hybrid` (`None`: never). In force only where
+    /// level 3 is too ([`PqPolicy::hybrid_active`]).
+    pub const fn with_hybrid(self, hybrid: Option<u64>) -> PqPolicy {
+        PqPolicy { activation: self.activation, level3: self.level3, hybrid }
+    }
+
+    /// The custody-hybrid height, `None` when unscheduled.
+    pub const fn hybrid(&self) -> Option<u64> {
+        self.hybrid
+    }
+
+    /// Whether the block at `height` is at or past the custody-hybrid height (and level 3).
+    pub fn hybrid_active(&self, height: u64) -> bool {
+        self.level3_active(height) && self.hybrid.is_some_and(|h| height >= h)
     }
 
     /// The activation height, `None` when unscheduled.
@@ -261,20 +319,34 @@ impl PqPolicy {
     }
 
     /// The schemes level 3 accepts for a new key: ML-DSA-65 and ML-DSA-87 (NIST categories 3 and
-    /// 5). Task 3's hybrid joins them.
+    /// 5), and the custody hybrid (whose lattice half is ML-DSA-65).
     pub const fn level3_scheme(scheme: SigScheme) -> bool {
         match scheme {
-            SigScheme::MlDsa65 | SigScheme::MlDsa87 => true,
+            SigScheme::MlDsa65 | SigScheme::MlDsa87 | SigScheme::HybridMlDsa65SlhDsa128s => true,
             SigScheme::Dilithium2 | SigScheme::MlDsa44 => false,
         }
     }
 
+    /// Whether the custody-hybrid rule holds `role` (issue #216): the guardian, pause-key and
+    /// custody-signer roles; not validators.
+    pub const fn hybrid_role(role: Level3Role) -> bool {
+        match role {
+            Level3Role::Guardian | Level3Role::PauseKey | Level3Role::CustodySigner => true,
+            Level3Role::Validator => false,
+        }
+    }
+
     /// A key entering `role` at `height`: refused when level 3 is in force and the key is of a
-    /// scheme below it. A key of no scheme is another rule's to refuse.
+    /// scheme below it, and — from the custody-hybrid height — when `role` is a custody role and
+    /// the key is not the hybrid. A key of no scheme is another rule's to refuse. Cheap: a length
+    /// and a tag byte.
     pub fn check_new_key(&self, role: Level3Role, key: &PublicKey, height: u64) -> Result<(), PqPolicyError> {
         match key.scheme() {
             Some(scheme) if self.level3_active(height) && !Self::level3_scheme(scheme) => {
                 Err(PqPolicyError::BelowLevel3 { role, scheme, height })
+            }
+            Some(scheme) if self.hybrid_active(height) && Self::hybrid_role(role) && !scheme.is_hybrid() => {
+                Err(PqPolicyError::NotHybrid { role, scheme, height })
             }
             Some(_) | None => Ok(()),
         }
@@ -284,6 +356,21 @@ impl PqPolicy {
     pub fn allowed(&self, role: KeyRole, scheme: SigScheme, height: u64) -> bool {
         match scheme {
             SigScheme::Dilithium2 => true,
+            // The custody hybrid (issue #216): the custody roles only. A validator's or a peer
+            // binding's key rides in every vote, QC and binding (11 KB a signature), an
+            // aggregator signs per block, the msauth guest verifies Dilithium2 only, and an
+            // account key gains nothing from custody-grade signatures at that size.
+            SigScheme::HybridMlDsa65SlhDsa128s => {
+                self.is_active(height)
+                    && match role {
+                        KeyRole::Guardian | KeyRole::PauseKey | KeyRole::MultisigSigner => true,
+                        KeyRole::Validator
+                        | KeyRole::MsAuthSigner
+                        | KeyRole::Account
+                        | KeyRole::Aggregator
+                        | KeyRole::PeerBinding => false,
+                    }
+            }
             SigScheme::MlDsa44 | SigScheme::MlDsa65 | SigScheme::MlDsa87 => {
                 self.is_active(height)
                     && match role {
@@ -356,6 +443,10 @@ pub enum PqPolicyError {
     /// Issue #214: a new key for a level-3 role, of a scheme below level 3.
     #[error("a new {role:?} key must be ml-dsa-65 or ml-dsa-87 from the level-3 height; this one is {scheme} (height {height})")]
     BelowLevel3 { role: Level3Role, scheme: SigScheme, height: u64 },
+    /// Issue #216: a new guardian, pause or custody-signer key that is not the hybrid, from the
+    /// custody-hybrid height.
+    #[error("a new {role:?} key must be hybrid-ml-dsa-65-slh-dsa-128s from the custody-hybrid height; this one is {scheme} (height {height})")]
+    NotHybrid { role: Level3Role, scheme: SigScheme, height: u64 },
 }
 
 /// The roles level 3 holds (issue #214): who signs for custody. A custody signer is a
@@ -485,21 +576,32 @@ pub fn check_new_keys(policy: &PqPolicy, tx: &Transaction, height: u64, state: &
     }
 }
 
-/// One key still holding a level-3 role with a scheme below level 3 ([`LegacyKeyReport`]).
+/// One key still holding a level-3 role with a scheme below level 3, or (issue #216) a custody
+/// role without the hybrid once the custody-hybrid height is scheduled ([`LegacyKeyReport`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LegacyKey {
     pub role: Level3Role,
     /// Who holds it: a validator's address (base58), `guardian <i>`, `pause key`, or
     /// `<account id hex> signer <i>`.
     pub holder: String,
-    /// The key's scheme (`dilithium2`, `ml-dsa-44`), or `unknown` for bytes of no scheme.
+    /// The key's scheme (`dilithium2`, `ml-dsa-44`, `ml-dsa-65`, …), or `unknown` for bytes of no
+    /// scheme.
     pub scheme: String,
+    /// What it must rotate to: `level3` (ML-DSA-65/87) or `hybrid` (the custody hybrid).
+    #[serde(default = "LegacyKey::level3")]
+    pub needs: String,
     /// The key is in a rotation accepted under the delay and not yet in effect, not active in
     /// the role. From the level-3 height such a rotation is dropped when it would take effect
-    /// (`BridgeState::drop_due_rotations_below_level3`), so a pending legacy key is one to
-    /// resubmit, not one that will hold the role.
+    /// with a key below level 3 (`BridgeState::drop_due_rotations_below_level3`), so a pending
+    /// legacy key is one to resubmit, not one that will hold the role.
     #[serde(default)]
     pub pending: bool,
+}
+
+impl LegacyKey {
+    fn level3() -> String {
+        "level3".to_string()
+    }
 }
 
 /// The legacy keys still active in level-3 roles (issue #214): what must rotate before (or since)
@@ -513,50 +615,77 @@ pub struct LegacyKeyReport {
     pub level3_height: Option<u64>,
     /// Whether level 3 is in force at `height`.
     pub level3_active: bool,
+    /// The custody-hybrid height (issue #216).
+    #[serde(default)]
+    pub hybrid_height: Option<u64>,
+    /// Whether the custody-hybrid rule is in force at `height`.
+    #[serde(default)]
+    pub hybrid_active: bool,
     /// Custody accounts this build lists for the chain, hex (whether or not they exist yet).
     pub custody_accounts: Vec<String>,
     pub keys: Vec<LegacyKey>,
 }
 
 impl LegacyKeyReport {
-    /// The report over `roles`: each `(role, holder, key)` whose key is below level 3.
+    /// The report over `roles`: each `(role, holder, key)` whose key is below level 3 and — once
+    /// the custody-hybrid height is scheduled (before or past it) — each guardian, pause or
+    /// custody-signer key that is not the hybrid.
     pub fn new(
         policy: &PqPolicy,
         height: u64,
         custody: &[[u8; 32]],
         roles: impl IntoIterator<Item = (Level3Role, String, PublicKey)>,
     ) -> LegacyKeyReport {
+        let hybrid_scheduled = policy.hybrid().is_some();
         let keys = roles
             .into_iter()
-            .filter(|(_, _, k)| !k.scheme().is_some_and(PqPolicy::level3_scheme))
-            .map(|(role, holder, k)| LegacyKey::of(role, holder, &k, false))
+            .filter_map(|(role, holder, k)| LegacyKey::of(role, holder, &k, hybrid_scheduled, false))
             .collect();
         LegacyKeyReport {
             height,
             agility_height: policy.activation(),
             level3_height: policy.level3(),
             level3_active: policy.level3_active(height),
+            hybrid_height: policy.hybrid(),
+            hybrid_active: policy.hybrid_active(height),
             custody_accounts: custody.iter().map(hex::encode).collect(),
             keys,
         }
     }
 
     /// The report with `pending` — keys in rotations accepted and not yet in effect — added
-    /// after the active ones, each below level 3 marked `pending`.
+    /// after the active ones, by the same rule, each marked `pending`.
     pub fn with_pending(mut self, pending: impl IntoIterator<Item = (Level3Role, String, PublicKey)>) -> LegacyKeyReport {
-        self.keys.extend(
-            pending
-                .into_iter()
-                .filter(|(_, _, k)| !k.scheme().is_some_and(PqPolicy::level3_scheme))
-                .map(|(role, holder, k)| LegacyKey::of(role, holder, &k, true)),
-        );
+        let hybrid_scheduled = self.hybrid_height.is_some();
+        self.keys.extend(pending.into_iter().filter_map(|(role, holder, k)| LegacyKey::of(role, holder, &k, hybrid_scheduled, true)));
         self
     }
 }
 
 impl LegacyKey {
-    fn of(role: Level3Role, holder: String, k: &PublicKey, pending: bool) -> LegacyKey {
-        LegacyKey { role, holder, scheme: k.scheme().map_or_else(|| "unknown".to_string(), |s| s.to_string()), pending }
+    /// The row for `k` holding `role`, or `None` when it needs nothing: below level 3 it needs
+    /// `level3` (or `hybrid` in a hybrid role once that height is scheduled); a level-3 key in a
+    /// hybrid role that is not the hybrid needs `hybrid` once scheduled.
+    fn of(role: Level3Role, holder: String, k: &PublicKey, hybrid_scheduled: bool, pending: bool) -> Option<LegacyKey> {
+        let scheme = k.scheme();
+        let needs = if !scheme.is_some_and(PqPolicy::level3_scheme) {
+            if hybrid_scheduled && PqPolicy::hybrid_role(role) {
+                "hybrid"
+            } else {
+                "level3"
+            }
+        } else if hybrid_scheduled && PqPolicy::hybrid_role(role) && !scheme.is_some_and(SigScheme::is_hybrid) {
+            "hybrid"
+        } else {
+            return None;
+        };
+        Some(LegacyKey {
+            role,
+            holder,
+            scheme: scheme.map_or_else(|| "unknown".to_string(), |s| s.to_string()),
+            needs: needs.to_string(),
+            pending,
+        })
     }
 
     /// `" (pending)"` for a pending key, empty otherwise — the marker the log and the CLI print.
@@ -578,7 +707,7 @@ impl PqPolicyError {
     pub fn never(&self) -> bool {
         match self {
             PqPolicyError::NotAllowed { never, .. } => *never,
-            PqPolicyError::BelowLevel3 { .. } => false,
+            PqPolicyError::BelowLevel3 { .. } | PqPolicyError::NotHybrid { .. } => false,
         }
     }
 }
@@ -587,14 +716,39 @@ impl PqPolicyError {
 /// signature `tx` carries, classified to its role, must be allowed by `policy` in the block at
 /// `height`. Cheap — it parses lengths and a tag byte — so it runs before any verify.
 ///
-/// The `match` names every [`Action`] variant: a new variant does not compile until it is
-/// classified here. A shielded bundle carries no key or signature of these schemes (its
+/// The walk's `match` names every [`Action`] variant: a new variant does not compile until it is
+/// classified there. A shielded bundle carries no key or signature of these schemes (its
 /// authorisation is a STARK), so only the action is read.
 pub fn check_transaction(policy: &PqPolicy, tx: &Transaction, height: u64) -> Result<(), PqPolicyError> {
+    walk(tx, policy.is_active(height), &|role, carrier, scheme| policy.check(role, scheme, carrier, height))
+}
+
+/// How many custody-hybrid signatures `tx` carries, from its bytes (a tag byte and a length
+/// each): what admission weighs a peer's transaction by, since each costs an SLH-DSA verify
+/// (issue #216). Zero for every transaction chain 22 has seen.
+pub fn hybrid_signatures(tx: &Transaction) -> usize {
+    let n = std::cell::Cell::new(0usize);
+    let _ = walk::<()>(tx, false, &|_, carrier, scheme| {
+        if carrier == Carrier::Signature && scheme.is_some_and(SigScheme::is_hybrid) {
+            n.set(n.get() + 1);
+        }
+        Ok(())
+    });
+    n.get()
+}
+
+/// Every key and signature `tx` carries, with its role, handed to `visit` in order; the first
+/// `Err` stops the walk. `perp_trading_key` says whether a `PerpDeposit`'s trading key counts as
+/// an account key (from activation only — see the arm).
+fn walk<E>(
+    tx: &Transaction,
+    perp_trading_key: bool,
+    visit: &dyn Fn(KeyRole, Carrier, Option<SigScheme>) -> Result<(), E>,
+) -> Result<(), E> {
     use KeyRole::*;
-    let key = |role, k: &PublicKey| policy.check_key(role, k, height);
-    let sig = |role, s: &Signature| policy.check_signature(role, s, height);
-    let raw = |role, s: &[u8]| policy.check_signature_bytes(role, s, height);
+    let key = |role, k: &PublicKey| visit(role, Carrier::Key, k.scheme());
+    let sig = |role, s: &Signature| visit(role, Carrier::Signature, s.scheme());
+    let raw = |role, s: &[u8]| visit(role, Carrier::Signature, SigScheme::of_signature(s));
     let quorum = |sigs: &[crate::bridge::PqSignature]| sigs.iter().try_for_each(|s| raw(Guardian, &s.signature));
     let registration = |r: &Option<crate::types::actions::Registration>| match r {
         Some(r) => key(Validator, &r.public_key).and(sig(Validator, &r.signature)),
@@ -666,7 +820,7 @@ pub fn check_transaction(policy: &PqPolicy, tx: &Transaction, height: u64) -> Re
         // The trading key enters state unsigned, and chain 22's rules accept any bytes there:
         // refused from activation on only, so no deposit chain 22 admitted is refused before it.
         // (Before activation its account can sign nothing — the signature arms below refuse.)
-        Action::PerpDeposit { trading_key } if policy.is_active(height) => key(Account, trading_key),
+        Action::PerpDeposit { trading_key } if perp_trading_key => key(Account, trading_key),
         Action::PerpDeposit { .. } => Ok(()),
         Action::PerpOrder { signature, .. } | Action::PerpCancel { signature, .. } | Action::PerpWithdraw { signature, .. } => {
             sig(Account, signature)

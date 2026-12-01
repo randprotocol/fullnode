@@ -105,7 +105,9 @@ fn tagged_keys_and_signatures_are_refused_until_activation() {
                     assert_eq!((r, scheme, height), (role, SigScheme::MlDsa65, h), "{:?}", t.action)
                 }
                 Ok(()) => panic!("admitted before activation: {:?}", t.action),
-                Err(e @ PqPolicyError::BelowLevel3 { .. }) => panic!("the stateless walk has no level 3: {e}"),
+                Err(e @ (PqPolicyError::BelowLevel3 { .. } | PqPolicyError::NotHybrid { .. })) => {
+                    panic!("the stateless walk has no level 3: {e}")
+                }
             }
         }
         assert_eq!(check_transaction(&scheduled, &t, ACTIVATION), Ok(()), "{:?}", t.action);
@@ -231,7 +233,10 @@ fn level3_is_unscheduled_and_needs_the_activation() {
     assert!(!p.level3_active(LEVEL3 - 1) && p.level3_active(LEVEL3) && p.level3_active(u64::MAX));
     // Below the activation a level-3 height has nothing to hold: no ML-DSA scheme is allowed.
     assert!(!PqPolicy::with_activation(Some(500)).with_level3(Some(LEVEL3)).level3_active(LEVEL3));
-    assert!(SigScheme::ALL.iter().filter(|s| PqPolicy::level3_scheme(**s)).eq([SigScheme::MlDsa65, SigScheme::MlDsa87].iter()));
+    assert!(SigScheme::ALL
+        .iter()
+        .filter(|s| PqPolicy::level3_scheme(**s))
+        .eq([SigScheme::MlDsa65, SigScheme::MlDsa87, SigScheme::HybridMlDsa65SlhDsa128s].iter()));
 }
 
 /// One transaction per way a key enters a level-3 role. At the level-3 height a Dilithium2 or
@@ -428,4 +433,134 @@ fn activation_tables_are_checked_in_order() {
     assert!(!ordered(&[(1, A, None)], &[(1, A, Some(9))]), "earlier unset");
     assert!(!ordered(&[(1, A, Some(1))], &[(2, B, Some(9))]), "no earlier row");
     assert!(ordered(&PQ_AGILITY_ACTIVATIONS, &PQ_LEVEL3_ACTIVATIONS));
+    assert!(ordered(&PQ_LEVEL3_ACTIVATIONS, &PQ_CUSTODY_HYBRID_ACTIVATIONS));
+}
+
+// ── the custody hybrid (issue #216) ───────────────────────────────────────────────────────────
+
+const HYBRID: SigScheme = SigScheme::HybridMlDsa65SlhDsa128s;
+const HYBRID_H: u64 = 300;
+
+fn hybrid_policy() -> PqPolicy {
+    level3_policy().with_hybrid(Some(HYBRID_H))
+}
+
+/// The hybrid is refused everywhere while unscheduled, and from activation is allowed for the
+/// custody roles (guardian, pause key, multisig signer) only — never validators, peer bindings,
+/// aggregators, accounts or msauth signers. A validator's hybrid signature is refused by the walk
+/// even past every height.
+#[test]
+fn the_hybrid_is_for_custody_roles_only() {
+    assert_eq!(CHAIN_22_PQ_CUSTODY_HYBRID_HEIGHT, None, "nothing activates by itself");
+    assert_eq!(PqPolicy::for_genesis(CHAIN_22_GENESIS).hybrid(), None, "chain 22's row is unscheduled");
+    assert_eq!(pq_custody_hybrid_activation(&"00".repeat(32)), None, "no row: unscheduled");
+    assert_eq!(PqPolicy::unscheduled().hybrid(), None);
+    let unscheduled = PqPolicy::with_activation(None);
+    let p = PqPolicy::with_activation(Some(ACTIVATION));
+    for role in KeyRole::ALL {
+        for h in [0, ACTIVATION, u64::MAX] {
+            assert!(!unscheduled.allowed(role, HYBRID, h));
+        }
+        assert!(!p.allowed(role, HYBRID, ACTIVATION - 1));
+        let custody = matches!(role, KeyRole::Guardian | KeyRole::PauseKey | KeyRole::MultisigSigner);
+        assert_eq!(p.allowed(role, HYBRID, ACTIVATION), custody, "{role:?}");
+    }
+    let k = key(HYBRID, 1);
+    let sig = k.sign(b"m");
+    let unbond = tx(Action::Unbond { validator: k.address(), amount: 1, nonce: 0, signature: sig.clone() });
+    assert!(matches!(
+        check_transaction(&hybrid_policy(), &unbond, u64::MAX),
+        Err(PqPolicyError::NotAllowed { role: KeyRole::Validator, scheme: HYBRID, .. })
+    ));
+    let pause = tx(Action::PauseMints { nonce: 0, signature: sig.clone() });
+    assert_eq!(check_transaction(&p, &pause, ACTIVATION), Ok(()));
+    assert!(check_transaction(&p, &pause, ACTIVATION - 1).is_err());
+    let quorum = tx(Action::UnpauseMints { nonce: 0, pq_signatures: vec![PqSignature { index: 0, signature: sig.as_bytes().to_vec() }] });
+    assert_eq!(check_transaction(&p, &quorum, ACTIVATION), Ok(()));
+    let pay = tx(Action::MultisigPay { account: [0; 32], nonce: 0, time: 0, pays: vec![], signatures: vec![SignerSignature { index: 0, signature: sig }] });
+    assert_eq!(check_transaction(&p, &pay, ACTIVATION), Ok(()));
+}
+
+/// From the custody-hybrid height (inclusive) a key entering the guardian, pause-key or
+/// custody-signer role must be the hybrid: an ML-DSA-65 or -87 key is refused there as
+/// `NotHybrid`, a legacy one still as `BelowLevel3`; a validator stays at level 3 (ML-DSA-65 is
+/// fine, the hybrid is not its scheme at all). The block before the height takes ML-DSA-65.
+#[test]
+fn from_the_hybrid_height_new_custody_keys_must_be_hybrid() {
+    let p = hybrid_policy();
+    assert!(!p.hybrid_active(HYBRID_H - 1) && p.hybrid_active(HYBRID_H));
+    assert!(!level3_policy().hybrid_active(u64::MAX), "no hybrid height, no hybrid rule");
+    assert!(!PqPolicy::with_activation(Some(ACTIVATION)).with_hybrid(Some(0)).hybrid_active(u64::MAX), "needs level 3");
+    let custody_id = crate::ledger::multisig::account_id(1, &[5; 32], 5, &[]);
+    let hybrid = pk(HYBRID, 9);
+    let ml65 = pk(SigScheme::MlDsa65, 9);
+    let cases = |k: &PublicKey| {
+        vec![
+            (Level3Role::Guardian, tx(Action::RotatePqGuardiansV2 { new_pq_guardians: vec![k.clone()], possession: vec![], nonce: 0, pq_signatures: vec![] })),
+            (Level3Role::PauseKey, tx(Action::RotatePauseKeyV2 { new_pause_key: k.clone(), possession: vec![], nonce: 0, pq_signatures: vec![] })),
+            (
+                Level3Role::CustodySigner,
+                tx(Action::MultisigRotate { account: custody_id, nonce: 0, signers: vec![k.clone()], threshold: 1, signatures: vec![] }),
+            ),
+        ]
+    };
+    let state = Held { keys: vec![], custody: Some((custody_id, vec![])), rows: vec![] };
+    for (role, t) in cases(&ml65) {
+        assert_eq!(check_new_keys(&p, &t, HYBRID_H - 1, &state), Ok(()), "{role:?} below the height");
+        assert_eq!(check_new_keys(&p, &t, HYBRID_H, &state), Err(PqPolicyError::NotHybrid { role, scheme: SigScheme::MlDsa65, height: HYBRID_H }));
+    }
+    for (role, t) in cases(&pk(SigScheme::Dilithium2, 9)) {
+        assert_eq!(check_new_keys(&p, &t, HYBRID_H, &state), Err(PqPolicyError::BelowLevel3 { role, scheme: SigScheme::Dilithium2, height: HYBRID_H }));
+    }
+    for (role, t) in cases(&hybrid) {
+        assert_eq!(check_new_keys(&p, &t, HYBRID_H, &state), Ok(()), "{role:?}");
+    }
+    let admit = tx(Action::AdmitValidator { candidate: ml65.clone(), signatures: vec![] });
+    assert_eq!(check_new_keys(&p, &admit, u64::MAX, &state), Ok(()), "validators are level 3, not hybrid");
+    // A key in state keeps its role: a 5-of-6 custody rotation keeping five ML-DSA-65 signers and
+    // adding a hybrid sixth passes; adding a sixth ML-DSA-65 key does not.
+    let old: Vec<PublicKey> = (0..6u8).map(|i| pk(SigScheme::MlDsa65, 0x50 + i)).collect();
+    let held = Held { keys: vec![], custody: Some((custody_id, old.clone())), rows: vec![] };
+    let rotate = |extra: PublicKey| {
+        let mut set = old[..5].to_vec();
+        set.push(extra);
+        tx(Action::MultisigRotate { account: custody_id, nonce: 0, signers: set, threshold: 5, signatures: vec![] })
+    };
+    assert_eq!(check_new_keys(&p, &rotate(hybrid.clone()), HYBRID_H, &held), Ok(()));
+    assert!(matches!(check_new_keys(&p, &rotate(pk(SigScheme::MlDsa87, 1)), HYBRID_H, &held), Err(PqPolicyError::NotHybrid { .. })));
+}
+
+/// The report: once the custody-hybrid height is scheduled, every guardian, pause and custody key
+/// that is not the hybrid is listed as needing it; a validator's ML-DSA-65 key is not listed; and
+/// a legacy key in a custody role needs the hybrid too. Without the height nothing changes.
+#[test]
+fn the_report_lists_non_hybrid_custody_keys_once_the_hybrid_height_is_scheduled() {
+    let roles = || {
+        vec![
+            (Level3Role::Validator, "v".to_string(), pk(SigScheme::MlDsa65, 1)),
+            (Level3Role::Validator, "w".to_string(), pk(SigScheme::Dilithium2, 2)),
+            (Level3Role::Guardian, "guardian 0".to_string(), pk(SigScheme::MlDsa65, 3)),
+            (Level3Role::Guardian, "guardian 1".to_string(), pk(HYBRID, 4)),
+            (Level3Role::PauseKey, "pause key".to_string(), pk(SigScheme::Dilithium2, 5)),
+            (Level3Role::CustodySigner, "acct signer 0".to_string(), pk(SigScheme::MlDsa87, 6)),
+        ]
+    };
+    let r = LegacyKeyReport::new(&hybrid_policy(), HYBRID_H, &[], roles());
+    assert_eq!((r.hybrid_height, r.hybrid_active), (Some(HYBRID_H), true));
+    let listed: Vec<(&str, &str, &str)> = r.keys.iter().map(|k| (k.holder.as_str(), k.scheme.as_str(), k.needs.as_str())).collect();
+    assert_eq!(
+        listed,
+        vec![
+            ("w", "dilithium2", "level3"),
+            ("guardian 0", "ml-dsa-65", "hybrid"),
+            ("pause key", "dilithium2", "hybrid"),
+            ("acct signer 0", "ml-dsa-87", "hybrid"),
+        ]
+    );
+    let before = LegacyKeyReport::new(&hybrid_policy(), HYBRID_H - 1, &[], roles());
+    assert_eq!((before.keys.len(), before.hybrid_active), (4, false), "listed before the height too");
+    let level3_only = LegacyKeyReport::new(&level3_policy(), HYBRID_H, &[], roles());
+    let listed: Vec<&str> = level3_only.keys.iter().map(|k| k.holder.as_str()).collect();
+    assert_eq!(listed, vec!["w", "pause key"]);
+    assert!(level3_only.keys.iter().all(|k| k.needs == "level3"));
 }

@@ -563,6 +563,7 @@ mod tests {
         assert_eq!(gs.hash().to_hex(), "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0", "chain 22's genesis is unchanged");
         assert_eq!(gs.ledger.custody_accounts(), &[accounts[0].id(22)]);
         assert_eq!(gs.ledger.pq_policy().level3(), None, "level 3 is unscheduled");
+        assert_eq!(gs.ledger.pq_policy().hybrid(), None, "the custody hybrid is unscheduled");
         for (chain, hash) in committed_genesis_files() {
             if chain != 22 {
                 assert!(custody_accounts(&hash).is_empty(), "chain {chain}");

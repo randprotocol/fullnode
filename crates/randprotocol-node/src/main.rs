@@ -536,9 +536,22 @@ fn test_fri_profile_allowed(cli: &Cli) -> bool {
 /// after a key in a rotation not yet in effect), then the policy line.
 fn pq_legacy_keys_text(r: &randprotocol_core::pq_policy::LegacyKeyReport) -> String {
     let h = |x: Option<u64>| x.map_or_else(|| "unscheduled".to_string(), |h| h.to_string());
-    let mut out: String = r.keys.iter().map(|k| format!("{:?} {} {}{}\n", k.role, k.holder, k.scheme, k.pending_marker())).collect();
+    // A key below level 3 prints as it always has; one that is level 3 but not the custody hybrid
+    // (listed only once a custody-hybrid height is scheduled, issue #216) says so.
+    let mut out: String = r
+        .keys
+        .iter()
+        .map(|k| match k.needs.as_str() {
+            "hybrid" => format!("{:?} {} {} (needs hybrid){}\n", k.role, k.holder, k.scheme, k.pending_marker()),
+            _ => format!("{:?} {} {}{}\n", k.role, k.holder, k.scheme, k.pending_marker()),
+        })
+        .collect();
+    let hybrid = match r.hybrid_height {
+        Some(_) => format!(", custody-hybrid height {} ({})", h(r.hybrid_height), if r.hybrid_active { "in force" } else { "not in force" }),
+        None => String::new(),
+    };
     out += &format!(
-        "{} legacy key(s) at height {}; agility height {}, level-3 height {} ({}); custody accounts: {}\n",
+        "{} legacy key(s) at height {}; agility height {}, level-3 height {} ({}){hybrid}; custody accounts: {}\n",
         r.keys.len(),
         r.height,
         h(r.agility_height),
@@ -549,7 +562,8 @@ fn pq_legacy_keys_text(r: &randprotocol_core::pq_policy::LegacyKeyReport) -> Str
     out
 }
 
-/// `--scheme`: a signature scheme's name (`dilithium2`, `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`).
+/// `--scheme`: a signature scheme's name (`dilithium2`, `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`,
+/// `hybrid-ml-dsa-65-slh-dsa-128s`).
 fn parse_scheme(s: &str) -> Result<randprotocol_core::crypto::SigScheme> {
     s.parse().map_err(|_| {
         anyhow::anyhow!("{s:?} is not a scheme: one of {}", randprotocol_core::crypto::SigScheme::ALL.map(|k| k.to_string()).join(", "))
@@ -564,10 +578,12 @@ enum Cmd {
         #[arg(long, default_value = "node.key.json")]
         out: PathBuf,
         /// The signature scheme: dilithium2 (the default, every chain today), ml-dsa-44,
-        /// ml-dsa-65 or ml-dsa-87. A chain accepts an ML-DSA key only from its activation height
-        /// (`pq_policy`); from the level-3 height a new validator, guardian, pause or custody
-        /// signer key must be ml-dsa-65 or ml-dsa-87. The default moves when activation is
-        /// scheduled.
+        /// ml-dsa-65, ml-dsa-87 or hybrid-ml-dsa-65-slh-dsa-128s. A chain accepts an ML-DSA key
+        /// only from its activation height (`pq_policy`); from the level-3 height a new
+        /// validator, guardian, pause or custody signer key must be ml-dsa-65 or ml-dsa-87 (or
+        /// the hybrid, for the custody roles); from the custody-hybrid height a new guardian,
+        /// pause or custody signer key must be the hybrid, which is for those roles only. The
+        /// default moves when activation is scheduled.
         #[arg(long, default_value = "dilithium2", value_parser = parse_scheme)]
         scheme: randprotocol_core::crypto::SigScheme,
     },
@@ -1342,9 +1358,12 @@ enum BenchCmd {
         #[arg(long, default_value_t = 300)]
         fail_over_ms: u64,
     },
-    /// Signature schemes side by side (issue #214, `docs/pq-schemes.md`): per-signature sign and
-    /// verify time (median, one thread), one vote's and a `--validators`-vote QC's encoded size,
-    /// and that QC's verify time on consensus's parallel path. Build with `--release`.
+    /// Signature schemes side by side (issues #214, #216, `docs/pq-schemes.md`): per-signature
+    /// sign and verify time (median, one thread), one vote's and a `--validators`-vote QC's
+    /// encoded size, that QC's verify time on consensus's parallel path (none for the custody
+    /// hybrid, which no validator may hold), and six bridge guardians' co-signatures' encoded size
+    /// and verify time; plus the hybrid's SLH-DSA half alone and a verdict-memo hit. Build with
+    /// `--release`.
     Sig {
         #[arg(long, default_value_t = 500)]
         iters: usize,
@@ -5308,7 +5327,7 @@ mod tests {
     /// message for that price and nonce before anything is sent — another genesis, price or nonce
     /// is named, a voter listed twice refused — and orders the votes ascending. Prices are dollars
     /// with at most six decimals.
-    /// Issue #214: `keygen --scheme` takes the four scheme names and defaults to dilithium2;
+    /// Issue #214: `keygen --scheme` takes every scheme name (the custody hybrid's too, #216) and defaults to dilithium2;
     /// `pq-legacy-keys` parses and its text names every key and the heights.
     #[test]
     fn keygen_takes_a_scheme_and_pq_legacy_keys_parses() {
@@ -5332,6 +5351,21 @@ mod tests {
         assert_eq!(
             pq_legacy_keys_text(&r),
             format!("PauseKey pause key dilithium2\n1 legacy key(s) at height 9; agility height 5, level-3 height 9 (in force); custody accounts: {}\n", hex::encode([1u8; 32]))
+        );
+        // Issue #216: with a custody-hybrid height, an ML-DSA-65 guardian needs the hybrid.
+        let r = randprotocol_core::pq_policy::LegacyKeyReport::new(
+            &randprotocol_core::pq_policy::PqPolicy::with_activation(Some(5)).with_level3(Some(9)).with_hybrid(Some(12)),
+            10,
+            &[],
+            vec![(
+                randprotocol_core::pq_policy::Level3Role::Guardian,
+                "guardian 0".into(),
+                Keypair::from_seed_with(SigScheme::MlDsa65, [1; 32]).unwrap().public_key().clone(),
+            )],
+        );
+        assert_eq!(
+            pq_legacy_keys_text(&r),
+            "Guardian guardian 0 ml-dsa-65 (needs hybrid)\n1 legacy key(s) at height 10; agility height 5, level-3 height 9 (in force), custody-hybrid height 12 (not in force); custody accounts: none\n"
         );
     }
 

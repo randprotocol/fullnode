@@ -26,16 +26,29 @@
 //! 5. the PQ signer indices are counted on their own, independent of the ECDSA signers'.
 //!
 //! Rules 1–3 are [`check_pq_structure`] (no signature work); rule 4 is [`verify_pq_signatures`].
+//!
+//! **Custody hybrid (issue #216).** A guardian whose key is the hybrid ML-DSA-65 + SLH-DSA-SHA2-128s
+//! signs `M₂ = b"rand-bridge-pq-cosign-2" ‖ rand_chain_id ‖ mu` instead ([`pq_cosign_message_for`]):
+//! a hybrid co-signature is never a signature over the `-1` message any other scheme signs.
+//! Every non-hybrid co-signature, and so every chain-22 one, is over `-1` exactly as before; the
+//! scheme policy refuses hybrid keys and signatures until the chain's agility height
+//! (`PQ_AGILITY_ACTIVATIONS`). Rule 4 first checks every signature's scheme against its key's —
+//! no signature work — so a list with a signature of the wrong scheme (a hybrid signature missing its SLH-DSA half, say) is refused
+//! before any verify.
 //! `BridgeState::check_attest` runs the first before anything else it checks and the second
 //! after every other check, the ECDSA recoveries included — Dilithium verification is last.
 
 use serde::{Deserialize, Serialize};
 
 use crate::bridge::{quorum, BridgeError};
-use crate::crypto::{Keypair, PublicKey, Signature};
+use crate::crypto::{Keypair, PublicKey, SigScheme, Signature};
 
 /// The co-signature's domain tag: the first 23 bytes of `M`, ASCII, no terminator.
 pub const PQ_COSIGN_DOMAIN: &[u8] = b"rand-bridge-pq-cosign-1";
+
+/// The hybrid co-signature's domain tag (issue #216): what a guardian holding a custody-hybrid key
+/// signs under; 23 bytes, the last differing from [`PQ_COSIGN_DOMAIN`].
+pub const PQ_COSIGN_DOMAIN_HYBRID: &[u8] = b"rand-bridge-pq-cosign-2";
 
 /// A legacy Dilithium2 signature's exact length (rule 3; a tagged scheme's is
 /// `SigScheme::signature_len`).
@@ -63,17 +76,33 @@ pub struct PqSignature {
 /// is deliberately not in it (as it is not in `mu`): a co-signature stays valid across an ECDSA
 /// rotation. The chain id is: a testnet co-signature never verifies on a mainnet chain.
 pub fn pq_cosign_message(chain_id: u64, mu: &[u8; 32]) -> Vec<u8> {
-    let mut m = Vec::with_capacity(PQ_COSIGN_DOMAIN.len() + 8 + 32);
-    m.extend_from_slice(PQ_COSIGN_DOMAIN);
+    cosign_message(PQ_COSIGN_DOMAIN, chain_id, mu)
+}
+
+/// The message a co-signature of `scheme` is over: `M₂` ([`PQ_COSIGN_DOMAIN_HYBRID`]) for the
+/// custody hybrid, [`pq_cosign_message`] for every other scheme (issue #216).
+pub fn pq_cosign_message_for(scheme: SigScheme, chain_id: u64, mu: &[u8; 32]) -> Vec<u8> {
+    match scheme {
+        SigScheme::HybridMlDsa65SlhDsa128s => cosign_message(PQ_COSIGN_DOMAIN_HYBRID, chain_id, mu),
+        SigScheme::Dilithium2 | SigScheme::MlDsa44 | SigScheme::MlDsa65 | SigScheme::MlDsa87 => {
+            pq_cosign_message(chain_id, mu)
+        }
+    }
+}
+
+fn cosign_message(domain: &[u8], chain_id: u64, mu: &[u8; 32]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(domain.len() + 8 + 32);
+    m.extend_from_slice(domain);
     m.extend_from_slice(&chain_id.to_be_bytes());
     m.extend_from_slice(mu);
     m
 }
 
-/// A guardian's co-signature: deterministic Dilithium2 over [`pq_cosign_message`]. What the
-/// guardian daemon produces, and what tests and tools build quorums with.
+/// A guardian's co-signature: deterministic, under the key's scheme, over the message that scheme
+/// signs ([`pq_cosign_message_for`]; Dilithium2 over [`pq_cosign_message`] for every chain-22
+/// guardian). What the guardian daemon produces, and what tests and tools build quorums with.
 pub fn pq_cosign(key: &Keypair, index: u8, chain_id: u64, mu: &[u8; 32]) -> PqSignature {
-    PqSignature { index, signature: key.sign(&pq_cosign_message(chain_id, mu)).as_bytes().to_vec() }
+    PqSignature { index, signature: key.sign(&pq_cosign_message_for(key.scheme(), chain_id, mu)).as_bytes().to_vec() }
 }
 
 /// Rules 1–3, in the vectors' order, with no signature work: the count against the quorum and
@@ -99,17 +128,25 @@ pub fn check_pq_structure(sigs: &[PqSignature], n: usize) -> Result<(), BridgeEr
     Ok(())
 }
 
-/// Rule 4: every listed signature verifies `M(chain_id, mu)` under `keys[index]`. One failure
-/// refuses the whole list. Must run after [`check_pq_structure`] accepted the same list (every
-/// index is then in range and every length exact); an index out of range here is still a
-/// refusal, never a panic.
+/// Rule 4: every listed signature verifies `M(chain_id, mu)` under `keys[index]` — `M₂` for a
+/// hybrid signature (issue #216). One failure refuses the whole list. Must run after
+/// [`check_pq_structure`] accepted the same list (every index is then in range and every length
+/// exact); an index out of range here is still a refusal, never a panic.
 pub fn verify_pq_signatures(
     sigs: &[PqSignature],
     keys: &[PublicKey],
     chain_id: u64,
     mu: &[u8; 32],
 ) -> Result<(), BridgeError> {
-    verify_pq_message(sigs, keys, &pq_cosign_message(chain_id, mu))
+    let legacy = pq_cosign_message(chain_id, mu);
+    let hybrid = std::cell::OnceCell::new();
+    verify_pq_by(sigs, keys, |scheme| {
+        if scheme.is_hybrid() {
+            hybrid.get_or_init(|| pq_cosign_message_for(scheme, chain_id, mu)).as_slice()
+        } else {
+            legacy.as_slice()
+        }
+    })
 }
 
 /// Rule 4 over any message: every listed signature verifies `message` under `keys[index]`. The
@@ -118,13 +155,30 @@ pub fn verify_pq_signatures(
 /// ([`crate::bridge::gov`]: unpause, list, register) — so a governance quorum is judged by
 /// exactly the function a mint's is, rule for rule.
 pub fn verify_pq_message(sigs: &[PqSignature], keys: &[PublicKey], message: &[u8]) -> Result<(), BridgeError> {
+    verify_pq_by(sigs, keys, |_| message)
+}
+
+/// Rule 4 with the message chosen by the signature's scheme. Two passes: first every signature
+/// is checked to be one scheme's encoding of the **same scheme as its key** (no signature work —
+/// issue #216: a hybrid signature missing a half, or any scheme mismatch, is refused before any
+/// SLH-DSA verify), then each verifies. A list that only a verify could refuse is refused at the
+/// first failing index, as before.
+fn verify_pq_by<'m>(
+    sigs: &[PqSignature],
+    keys: &[PublicKey],
+    message: impl Fn(SigScheme) -> &'m [u8],
+) -> Result<(), BridgeError> {
+    let mut parsed = Vec::with_capacity(sigs.len());
     for s in sigs {
-        let ok = match (keys.get(s.index as usize), Signature::from_bytes(&s.signature)) {
-            (Some(key), Ok(sig)) => key.verify(message, &sig),
-            _ => false,
-        };
-        if !ok {
-            return Err(BridgeError::PqBadSignature { index: s.index });
+        match (keys.get(s.index as usize), Signature::from_bytes(&s.signature)) {
+            (Some(key), Ok(sig)) if key.scheme().is_some() && key.scheme() == sig.scheme() => parsed.push((s.index, key, sig)),
+            _ => return Err(BridgeError::PqBadSignature { index: s.index }),
+        }
+    }
+    for (index, key, sig) in parsed {
+        let scheme = sig.scheme().expect("checked in the first pass");
+        if !key.verify(message(scheme), &sig) {
+            return Err(BridgeError::PqBadSignature { index });
         }
     }
     Ok(())

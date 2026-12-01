@@ -894,6 +894,15 @@ the ECDSA quorum signs. Naming the Rand chain id in `M` means a testnet co-signa
 on a mainnet Rand chain, even if guardian keys were reused; the guardian-set index is not in `M`,
 so a co-signature survives an ECDSA-set rotation without re-signing.
 
+**Custody hybrid (issue #216).** A guardian whose key is the hybrid ML-DSA-65 + SLH-DSA-SHA2-128s
+(scheme `0x20`, allowed from the agility height, required for new guardian and pause keys from
+`PQ_CUSTODY_HYBRID_ACTIVATIONS`; both unset) co-signs `M₂ = b"rand-bridge-pq-cosign-2" ‖ rand_chain_id ‖
+mu` instead (`bridge::pq::pq_cosign_message_for`). Every other co-signature, so every chain-22
+one, is over `-1` exactly as above. Rule 4 first checks every signature's scheme against its
+key's, with no signature work, and only then verifies. The guardian daemons (bridge repository)
+must sign `-2` with a hybrid key before a hybrid set is rotated in. Details and costs:
+[`docs/pq-schemes.md`](pq-schemes.md#custody-hybrid-issue-216).
+
 `Action::BridgeAttest` gains a last field, `pq_signatures: Vec<PqSignature { index: u8, signature:
 Vec<u8> }>` (inside the transaction binding, so it cannot be stripped or swapped on a copy).
 `crate::bridge::pq::check_pq_structure` enforces, in this exact order, cheap before expensive:
@@ -1203,7 +1212,9 @@ register-bridged`/`token list-backing` check a file against the chain's form
 (`governance::GovState::bound_to`, `RpcClient::binding_domain` — decided by chain id, never by
 the node's `rand_getLimits.binding_domain` claim).
 
-**Open, deliberately not done here — the mint co-signature.** `rand-bridge-pq-cosign-1 ‖
+**Open, deliberately not done here — the mint co-signature.** (The genesis-bound design below
+would need a new tag: `rand-bridge-pq-cosign-2` is now the custody hybrid's co-signature domain,
+issue #216, with the same `chain_id ‖ mu` layout as `-1`.) `rand-bridge-pq-cosign-1 ‖
 chain_id ‖ mu` (§4, `bridge/pq.rs`) still binds the chain id only, on every chain: the guardian
 daemons sign it, in another repository, and a half-measure (the ledger demanding a `…-2`
 co-signature the daemons do not make) would refuse every deposit. What it leaves: a same-id copy
@@ -1211,7 +1222,7 @@ of a chain that also copies the guardian set (the re-cut case) accepts a deposit
 made for the original — bounded by the copy needing the same guardian keys, the same emitters
 and the ECDSA attestation itself, which names the source chain, the sequence and the recipient
 but never the Rand genesis. The change, when the bridge repository takes it: the daemon signs
-`rand-bridge-pq-cosign-2 ‖ genesis [32] ‖ chain_id ‖ mu` on a `binding_domain: 1` chain, and
+`rand-bridge-pq-cosign-3 ‖ genesis [32] ‖ chain_id ‖ mu` (then the hybrid's `-4`) on a `binding_domain: 1` chain, and
 `BridgeState::check_attest` verifies that message under the flag (`verify_pq_signatures` takes
 the domain); its vectors (`tests/fixtures/pq-cosignatures.json`) gain a `genesis` field.
 

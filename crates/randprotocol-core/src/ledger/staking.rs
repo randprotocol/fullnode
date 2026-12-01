@@ -72,10 +72,12 @@ pub const MAX_EVIDENCE_BYTES: usize = 1 << 20;
 pub const MAX_EVIDENCE_BYTES_PQ: usize = 2 << 20;
 
 /// The most two signed headers can encode to when every vote and both proposer signatures are of
-/// the largest scheme: [`MAX_VALIDATORS`] votes a certificate (view, hash, two length prefixes,
-/// key, signature), the proposer's key and signature, and 4 KiB a header for the rest.
+/// the largest scheme a validator may use: [`MAX_VALIDATORS`] votes a certificate (view, hash, two
+/// length prefixes, key, signature), the proposer's key and signature, and 4 KiB a header for the
+/// rest. The custody hybrid (issue #216) is never a validator's scheme (`pq_policy::PqPolicy::allowed`),
+/// so the lattice maxima bound it.
 pub const fn evidence_bound() -> usize {
-    use crate::crypto::{MAX_PUBLIC_KEY_LEN, MAX_SIGNATURE_LEN};
+    use crate::crypto::{MAX_LATTICE_PUBLIC_KEY_LEN as MAX_PUBLIC_KEY_LEN, MAX_LATTICE_SIGNATURE_LEN as MAX_SIGNATURE_LEN};
     let vote = 8 + 32 + 8 + MAX_PUBLIC_KEY_LEN + 8 + MAX_SIGNATURE_LEN;
     2 * (MAX_VALIDATORS * vote + MAX_PUBLIC_KEY_LEN + MAX_SIGNATURE_LEN + 4096)
 }

@@ -2732,16 +2732,27 @@ pub async fn start(cfg: NodeConfig) -> Result<NodeHandle> {
 /// past the height) and one per key.
 pub fn pq_legacy_key_warnings(r: &randprotocol_core::pq_policy::LegacyKeyReport) -> Vec<String> {
     let Some(level3) = r.level3_height else { return Vec::new() };
-    if r.keys.is_empty() {
-        return Vec::new();
+    let (hybrid, legacy): (Vec<_>, Vec<_>) = r.keys.iter().partition(|k| k.needs == "hybrid");
+    let mut out = Vec::new();
+    if !legacy.is_empty() {
+        let when = if r.level3_active { format!("past the level-3 height {level3}") } else { format!("before the level-3 height {level3}") };
+        out.push(format!(
+            "pq level 3: {} legacy key(s) still hold validator/guardian/pause/custody roles at height {} ({when}); new keys in these roles must be ml-dsa-65 or ml-dsa-87 — rotate these (`rand-node pq-legacy-keys`)",
+            legacy.len(),
+            r.height
+        ));
+        out.extend(legacy.iter().map(|k| format!("pq level 3: legacy {:?} key {} ({}){}", k.role, k.holder, k.scheme, k.pending_marker())));
     }
-    let when = if r.level3_active { format!("past the level-3 height {level3}") } else { format!("before the level-3 height {level3}") };
-    let mut out = vec![format!(
-        "pq level 3: {} legacy key(s) still hold validator/guardian/pause/custody roles at height {} ({when}); new keys in these roles must be ml-dsa-65 or ml-dsa-87 — rotate these (`rand-node pq-legacy-keys`)",
-        r.keys.len(),
-        r.height
-    )];
-    out.extend(r.keys.iter().map(|k| format!("pq level 3: legacy {:?} key {} ({}){}", k.role, k.holder, k.scheme, k.pending_marker())));
+    // Issue #216: listed only once a custody-hybrid height is scheduled.
+    if let (Some(at), false) = (r.hybrid_height, hybrid.is_empty()) {
+        let when = if r.hybrid_active { format!("past the custody-hybrid height {at}") } else { format!("before the custody-hybrid height {at}") };
+        out.push(format!(
+            "pq custody hybrid: {} guardian/pause/custody key(s) are not the hybrid at height {} ({when}); new keys in these roles must be hybrid-ml-dsa-65-slh-dsa-128s — rotate these (`rand-node pq-legacy-keys`)",
+            hybrid.len(),
+            r.height
+        ));
+        out.extend(hybrid.iter().map(|k| format!("pq custody hybrid: {:?} key {} ({}){}", k.role, k.holder, k.scheme, k.pending_marker())));
+    }
     out
 }
 
@@ -6158,6 +6169,17 @@ mod tests {
         let past = pq_legacy_key_warnings(&LegacyKeyReport::new(&scheduled, 10, &[], legacy()));
         assert!(past[0].contains("past the level-3 height 10"));
         assert!(pq_legacy_key_warnings(&LegacyKeyReport::new(&scheduled, 10, &[], vec![])).is_empty(), "nothing left to rotate");
+        // Issue #216: a custody-hybrid height adds its own lines for custody keys that are level 3
+        // but not the hybrid; the legacy lines are unchanged.
+        let hybrid = scheduled.with_hybrid(Some(20));
+        let mut keys = legacy();
+        let ml65 = Keypair::from_seed_with(randprotocol_core::crypto::SigScheme::MlDsa65, [2; 32]).unwrap();
+        keys.push((Level3Role::Guardian, "guardian 0".to_string(), ml65.public_key().clone()));
+        let w = pq_legacy_key_warnings(&LegacyKeyReport::new(&hybrid, 20, &[], keys));
+        assert_eq!(w.len(), 4, "{w:?}");
+        assert_eq!(w[1], "pq level 3: legacy Validator key v1 (dilithium2)");
+        assert!(w[2].contains("1 guardian/pause/custody key(s) are not the hybrid") && w[2].contains("past the custody-hybrid height 20"), "{w:?}");
+        assert_eq!(w[3], "pq custody hybrid: Guardian key guardian 0 (ml-dsa-65)");
     }
 
     /// Constraint set 9 (the MODQ chip) moved every verifier key and the proof encoding, so a

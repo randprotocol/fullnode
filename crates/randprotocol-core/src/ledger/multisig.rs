@@ -1322,6 +1322,52 @@ mod rule_tests {
         assert_eq!(l.multisig().unwrap().len(), 1, "the id does not move");
     }
 
+    /// Issue #216: a 5-of-6 custody account whose six signers hold the custody hybrid
+    /// (ML-DSA-65 + SLH-DSA-SHA2-128s). Under a policy active from block 0: four signatures are
+    /// below the threshold; five pay, with one signature's SLH-DSA half corrupted the pay is
+    /// refused naming it; a rotation to six fresh hybrid keys at 5-of-6 applies and the new set
+    /// pays. While the agility height is unscheduled the same pay is refused by the scheme policy.
+    #[test]
+    fn a_five_of_six_custody_account_with_hybrid_keys_pays_and_rotates() {
+        use crate::crypto::SigScheme;
+        let hk = |seed: u8| Keypair::from_seed_with(SigScheme::HybridMlDsa65SlhDsa128s, [seed; 32]).unwrap();
+        let six: Vec<Keypair> = (0..6u8).map(|i| hk(0xa0 + i)).collect();
+        let cfg = MultisigAccountConfig { salt: [9; 32], signers: six.iter().map(|k| k.public_key().clone()).collect(), threshold: 5, balance: 10 * U };
+        let id = cfg.id(CHAIN);
+        let mut l = ledger(vec![cfg]);
+        let sign = |l: &Ledger, nonce: u64, pays: Vec<Payout>, by: &[(u8, &Keypair)]| {
+            let time = l.height() as u32;
+            let m = multisig_pay_message(&l.signing_domain().genesis, CHAIN, &id, nonce, time, &pays);
+            let signatures = by.iter().map(|(i, k)| SignerSignature { index: *i, signature: k.sign(m.as_bytes()) }).collect();
+            Transaction { chain_id: CHAIN, bundle: None, action: Action::MultisigPay { account: id, nonce, time, pays, signatures } }
+        };
+        let five: Vec<(u8, &Keypair)> = six.iter().enumerate().skip(1).map(|(i, k)| (i as u8, k)).collect();
+        let tx = sign(&l, 0, vec![pay(0, U, 1)], &five);
+        assert!(matches!(refusal(&l, &tx), TxError::SchemeNotAllowed(_)), "unscheduled: no hybrid anywhere");
+        l.set_pq_policy(crate::pq_policy::PqPolicy::with_activation(Some(0)));
+        assert_eq!(refusal(&l, &sign(&l, 0, vec![pay(0, U, 1)], &five[..4])), ms(MultisigError::BelowThreshold { have: 4, need: 5 }));
+        let mut corrupt = tx.clone();
+        let Action::MultisigPay { signatures, .. } = &mut corrupt.action else { unreachable!() };
+        let mut bytes = signatures[2].signature.as_bytes().to_vec();
+        *bytes.last_mut().unwrap() ^= 1; // the SLH-DSA half
+        signatures[2].signature = crate::crypto::Signature::from_bytes(&bytes).unwrap();
+        assert_eq!(refusal(&l, &corrupt), ms(MultisigError::BadSignature(3)));
+        apply(&mut l, &tx).unwrap();
+        assert_eq!(acct(&l, &id).nonce, 1);
+
+        let fresh: Vec<Keypair> = (0..6u8).map(|i| hk(0xb0 + i)).collect();
+        let new: Vec<PublicKey> = fresh.iter().map(|k| k.public_key().clone()).collect();
+        let m = multisig_rotate_message(&l.signing_domain().genesis, CHAIN, &id, 1, &new, 5);
+        let signatures = five.iter().map(|(i, k)| SignerSignature { index: *i, signature: k.sign(m.as_bytes()) }).collect();
+        let rotate = Transaction { chain_id: CHAIN, bundle: None, action: Action::MultisigRotate { account: id, nonce: 1, signers: new.clone(), threshold: 5, signatures } };
+        apply(&mut l, &rotate).unwrap();
+        let a = acct(&l, &id);
+        assert_eq!((a.signers, a.threshold, a.nonce), (new, 5, 2));
+        let by_new: Vec<(u8, &Keypair)> = fresh.iter().enumerate().take(5).map(|(i, k)| (i as u8, k)).collect();
+        ap!(l, sign(&l, 2, vec![pay(0, U, 2)], &by_new)).unwrap();
+        assert_eq!(refusal(&l, &sign(&l, 3, vec![pay(0, U, 3)], &five)), ms(MultisigError::BadSignature(1)), "the old set is gone");
+    }
+
     #[test]
     fn a_repeated_payout_commitment_is_refused() {
         let (mut l, id) = account_with(10 * U, &[]);

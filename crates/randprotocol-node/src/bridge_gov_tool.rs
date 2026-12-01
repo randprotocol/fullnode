@@ -234,6 +234,45 @@ mod tests {
         );
     }
 
+    /// Issue #216: from the custody-hybrid height the tool rotates in six hybrid guardians (their
+    /// possession lines 11 166-byte hybrid signatures) and refuses six ML-DSA-65 ones as
+    /// `NotHybrid`; the new hybrid set then signs the next rotation's quorum with the same tool.
+    #[test]
+    fn the_signing_tool_rotates_in_hybrid_guardians_and_they_sign_the_next_rotation() {
+        use randprotocol_core::crypto::SigScheme;
+        use randprotocol_core::pq_policy::{Level3Role, PqPolicy, PqPolicyError};
+        const HYBRID: SigScheme = SigScheme::HybridMlDsa65SlhDsa128s;
+        let mut l = ledger(RotationRules { delay_secs: None, needs_possession: Some(true) });
+        l.set_pq_policy(PqPolicy::with_activation(Some(0)).with_level3(Some(1)).with_hybrid(Some(1)));
+        let rotate = |l: &Ledger, quorum_keys: &[Keypair], new: &[Keypair]| {
+            let new_pks: Vec<PublicKey> = new.iter().map(|k| k.public_key().clone()).collect();
+            let rotation = Rotation::Pq(new_pks.clone());
+            let nonce = l.bridge().unwrap().rotation_nonce;
+            let message = rotation_message(l.binding_domain(), l.chain_id(), nonce, &rotation);
+            let current = l.bridge().unwrap().pq_guardians.clone();
+            let quorum: String =
+                (0..5u8).map(|i| sign_line(&quorum_keys[i as usize], i, &message, Some(&current[i as usize])).unwrap() + "\n").collect();
+            let possession: String =
+                (0..6u8).map(|i| sign_line(&new[i as usize], i, &message, Some(&new_pks[i as usize])).unwrap() + "\n").collect();
+            let lines = parse_signature_lines(&possession).unwrap();
+            assert!(lines.iter().all(|(_, s)| s.len() == new[0].scheme().signature_len()));
+            assemble_rotation(rotation, nonce, parse_signature_lines(&quorum).unwrap(), lines, &message).unwrap()
+        };
+        let keys = |scheme: SigScheme, base: u8| -> Vec<Keypair> { (0..6u8).map(|i| Keypair::from_seed_with(scheme, [base + i; 32]).unwrap()).collect() };
+        let old = pq_keys();
+        assert_eq!(
+            submit(&l, rotate(&l, &old, &keys(SigScheme::MlDsa65, 0xb0))),
+            Err(randprotocol_core::TxError::SchemeNotAllowed(PqPolicyError::NotHybrid { role: Level3Role::Guardian, scheme: SigScheme::MlDsa65, height: 1 }))
+        );
+        let hybrid = keys(HYBRID, 0xd0);
+        let tx = Transaction { chain_id: l.chain_id(), bundle: None, action: rotate(&l, &old, &hybrid) };
+        let p = *l.validators().keys().next().unwrap();
+        l.apply_tx(&tx, &p, &StubExecutor).unwrap();
+        assert_eq!(l.bridge().unwrap().pq_guardians, hybrid.iter().map(|k| k.public_key().clone()).collect::<Vec<_>>());
+        let next = keys(HYBRID, 0xe0);
+        assert_eq!(submit(&l, rotate(&l, &hybrid, &next)), Ok(()), "the hybrid set signs its successor");
+    }
+
     #[test]
     fn signature_lines_parse_in_index_order_and_refuse_a_repeat() {
         let got = parse_signature_lines("2:0a0b # comment\n0:ff\n\n1:00 ").unwrap();

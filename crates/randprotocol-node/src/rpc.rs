@@ -6808,6 +6808,9 @@ pub(crate) mod tests {
         let keys = v["keys"].as_array().unwrap();
         assert_eq!(keys.len(), gs.validators.len());
         assert!(keys.iter().all(|k| k["role"] == "Validator" && k["scheme"] == "dilithium2"), "{keys:?}");
+        // Issue #216: the custody-hybrid fields, unscheduled; every listed key needs level 3.
+        assert_eq!((v["hybrid_height"].clone(), v["hybrid_active"].clone()), (Value::Null, json!(false)));
+        assert!(keys.iter().all(|k| k["needs"] == "level3"), "{keys:?}");
         assert!(!PUBLIC_METHODS.contains(&"rand_getPqLegacyKeys"), "operator-side");
     }
 

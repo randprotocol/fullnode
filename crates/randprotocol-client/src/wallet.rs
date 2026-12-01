@@ -4646,7 +4646,7 @@ pub fn check_pq_cosignatures(
         .iter()
         .map(|k| {
             randprotocol_core::PublicKey::from_hex(k.as_str().unwrap_or_default())
-                .map_err(|e| anyhow!("the node's pq_guardians entry is not a Dilithium2 key: {e}"))
+                .map_err(|e| anyhow!("the node's pq_guardians entry is not a guardian key: {e}"))
         })
         .collect::<Result<Vec<_>>>()?;
     let body = Attestation::body_bytes(attestation).map_err(|e| anyhow!("not a bridge attestation: {e:?}"))?;
