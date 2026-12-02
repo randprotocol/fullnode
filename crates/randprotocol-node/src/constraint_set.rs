@@ -517,4 +517,94 @@ mod tests {
             }
         }
     }
+
+    /// v0.8.10: the ledger the committed `deploy/genesis-chain22.json` builds — file and hash
+    /// unchanged — carries the engine-v2 fork at exactly block 1 000 000 (the contract's entry:
+    /// V2 hc, program height 14 = the chain's pin, 62 bps / 10 heights), the hardening fork at
+    /// 900 000 and open mint at 140 000. No other committed genesis has an engine-v2 entry.
+    #[test]
+    fn chain_22_forks_engine_v2_at_1_000_000_hardening_at_900_000_and_open_mint_at_140_000() {
+        use randprotocol_core::ledger::perps::{self, engine_v2_activation, ENGINE_V2_ACTIVATIONS};
+        for (chain, hash, _) in ENGINE_V2_ACTIVATIONS {
+            assert_eq!(listed(hash).map(|(c, _)| c), Some(chain), "the activation names chain {chain}'s listed genesis");
+        }
+        let deploy = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy");
+        let file = randprotocol_core::genesis::Genesis::from_json(&std::fs::read_to_string(format!("{deploy}/genesis-chain22.json")).unwrap()).unwrap();
+        let executor = crate::node::executor_for_profile(&file.fri_profile).unwrap();
+        let gs = file.build(executor.as_ref()).unwrap();
+        assert_eq!(gs.hash().to_hex(), "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0", "chain 22's genesis is unchanged");
+        let fork = gs.ledger.perps_engine_v2().copied().expect("chain 22 carries the engine-v2 fork");
+        assert_eq!(fork.fork_height, 1_000_000);
+        assert_eq!(fork, perps::EngineV2Fork::this_builds(1_000_000));
+        assert_eq!((fork.hc, fork.program_log_height, fork.heartbeat_move_bps, fork.heartbeat_min_heights), (perps::ENGINE_V2_HC, 14, 62, 10));
+        assert_eq!(gs.ledger.perps().unwrap().config.engine_program_log_height, 14, "the V2 image's height is the chain's pin");
+        assert_eq!(gs.ledger.hardening_from(), Some(900_000));
+        assert_eq!(gs.ledger.open_mint_from(), Some(140_000));
+        assert_eq!(gs.ledger.perps().unwrap().upgraded_height(), None, "the genesis ledger is below the fork");
+        for (chain, hash) in committed_genesis_files() {
+            if chain != 22 {
+                assert_eq!(engine_v2_activation(&hash), None, "chain {chain}");
+            }
+        }
+    }
+
+    /// Crypto agility (issue #213): the activation is keyed by genesis hash like the hardening
+    /// fork. Chain 22's row names its listed genesis and is unscheduled, so the ledger the
+    /// committed `deploy/genesis-chain22.json` builds — file and hash unchanged — runs Dilithium2
+    /// only; no other committed genesis has a row. The KEM activation (issue #217,
+    /// `PQ_KEM_ACTIVATIONS`) the same way: ML-KEM-768 only on chain 22.
+    #[test]
+    fn the_pq_agility_activation_is_keyed_by_chain_22s_genesis_and_unscheduled() {
+        use randprotocol_core::pq_policy::{
+            pq_agility_activation, pq_kem_activation, KemGate, PqPolicy, CHAIN_22_GENESIS, PQ_AGILITY_ACTIVATIONS,
+            PQ_KEM_ACTIVATIONS,
+        };
+        for (chain, hash, _) in PQ_AGILITY_ACTIVATIONS.into_iter().chain(PQ_KEM_ACTIVATIONS) {
+            assert_eq!(listed(hash).map(|(c, _)| c), Some(chain), "the activation names chain {chain}'s listed genesis");
+        }
+        let deploy = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy");
+        let file = randprotocol_core::genesis::Genesis::from_json(&std::fs::read_to_string(format!("{deploy}/genesis-chain22.json")).unwrap()).unwrap();
+        let executor = crate::node::executor_for_profile(&file.fri_profile).unwrap();
+        let gs = file.build(executor.as_ref()).unwrap();
+        assert_eq!(gs.hash().to_hex(), CHAIN_22_GENESIS, "chain 22's genesis is unchanged");
+        assert_eq!(gs.ledger.pq_policy(), PqPolicy::for_genesis(CHAIN_22_GENESIS));
+        assert_eq!(gs.ledger.pq_policy(), PqPolicy::unscheduled(), "unscheduled on chain 22");
+        // Issue #217: the KEM row likewise — no height, so a tagged value keeps `main`'s error.
+        assert_eq!(gs.ledger.kem_gate_for_admission(), KemGate::Never, "no KEM height on chain 22");
+        for (chain, hash) in committed_genesis_files() {
+            if chain != 22 {
+                assert_eq!(pq_agility_activation(&hash), None, "chain {chain}");
+                assert_eq!(pq_kem_activation(&hash), None, "chain {chain}");
+            }
+        }
+    }
+
+    /// Level 3's custody table (issue #214, `pq_policy::CUSTODY_ACCOUNTS`) names chain 22's listed
+    /// genesis and, in it, exactly the treasury: the committed `deploy/genesis-chain22.json`'s only
+    /// multisig account, 5 of 6. The ledger it builds carries the list; no other committed
+    /// genesis has a row.
+    #[test]
+    fn the_custody_table_is_chain_22s_treasury() {
+        use randprotocol_core::pq_policy::{custody_accounts, CHAIN_22_TREASURY, CUSTODY_ACCOUNTS};
+        for (chain, hash, _) in CUSTODY_ACCOUNTS {
+            assert_eq!(listed(hash).map(|(c, _)| c), Some(chain), "the custody row names chain {chain}'s listed genesis");
+        }
+        let deploy = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy");
+        let file = randprotocol_core::genesis::Genesis::from_json(&std::fs::read_to_string(format!("{deploy}/genesis-chain22.json")).unwrap()).unwrap();
+        let accounts = &file.multisig.as_ref().expect("chain 22 seeds the treasury").accounts;
+        assert_eq!(accounts.len(), 1, "the treasury is chain 22's only genesis multisig account");
+        assert_eq!((accounts[0].threshold, accounts[0].signers.len()), (5, 6), "5 of 6");
+        assert_eq!(hex::encode(accounts[0].id(22)), CHAIN_22_TREASURY);
+        let executor = crate::node::executor_for_profile(&file.fri_profile).unwrap();
+        let gs = file.build(executor.as_ref()).unwrap();
+        assert_eq!(gs.hash().to_hex(), "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0", "chain 22's genesis is unchanged");
+        assert_eq!(gs.ledger.custody_accounts(), &[accounts[0].id(22)]);
+        assert_eq!(gs.ledger.pq_policy().level3(), None, "level 3 is unscheduled");
+        assert_eq!(gs.ledger.pq_policy().hybrid(), None, "the custody hybrid is unscheduled");
+        for (chain, hash) in committed_genesis_files() {
+            if chain != 22 {
+                assert!(custody_accounts(&hash).is_empty(), "chain {chain}");
+            }
+        }
+    }
 }

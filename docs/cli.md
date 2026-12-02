@@ -13,14 +13,15 @@ on chain (`docs/shielded.md` §1).
 
 ```
 rand-node <COMMAND>
-  keygen    Generate a new Dilithium2 key file (refuses to overwrite an existing one)
+  keygen    Generate a new key file, Dilithium2 unless --scheme names another (refuses to overwrite)
   address   Print the address, public key, and libp2p peer id of a key file
   genesis   Write a genesis.json: every validator key is staked, each --alloc becomes a deposit note
   init      Initialise a data directory from a genesis file
   run       Run the node
   verify    Verify the chain in a data directory without running the node
   status    Show node status
-  bench     Measure the validator hot path at synthetic load (`bench apply`)
+  pq-legacy-keys  List the legacy keys still in validator, guardian, pause and custody roles
+  bench     Measure the validator hot path (`bench apply`) and the signature schemes (`bench sig`)
   register  Print this node's Registration, for the wallet that bonds it in
   unbond    Move bonded stake into unbonding
   withdraw  Pay released stake and rewards into a note at the payout address
@@ -45,9 +46,21 @@ neither.
 | argument | default | meaning |
 |---|---|---|
 | `--out <OUT>` | `node.key.json` | where to write the key file |
+| `--scheme <SCHEME>` | `dilithium2` | `dilithium2`, `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87` (issue #214) or `hybrid-ml-dsa-65-slh-dsa-128s` (issue #216: guardian, pause and custody keys only) ([`docs/pq-schemes.md`](pq-schemes.md)) |
 
 Writes `{ "seed": <32-byte hex>, "address": <base58>, "public_key": <hex> }` with mode 0600. Only the
-seed is secret; the Dilithium2 key pair is re-derived from it on every load.
+seed is secret; the key pair is re-derived from it on every load.
+
+With the default scheme the file and the output (`wrote <OUT>` / `address: …`) are exactly what
+every earlier build wrote. Any other scheme adds `"scheme": "ml-dsa-65"` (its name) to the file and
+a third output line, `scheme: ml-dsa-65`; the public key is the tagged encoding (one scheme byte,
+then the raw key). Every command that reads a key file — `run`, `address` (which then prints a
+`scheme:` line), `register`, `unbond`, `withdraw`, `admit`, `price`, `multisig … sign`,
+`bridge-gov … sign`, and the wallet's token-authority and perps trading keys — signs with the
+file's scheme. A file that names a scheme must carry the public key its seed derives under it, or
+it is refused. Builds before this field ignore it and would derive the seed's Dilithium2 key — a
+different key and address — so never hand an ML-DSA key file to an older binary. A chain accepts
+ML-DSA keys only from its activation height, and the default moves only when that is scheduled.
 
 **The file is the only copy of the seed — back it up before it controls anything.** The same command
 writes a validator's key, a token authority's, a vesting beneficiary's and the pause key, and the key
@@ -470,6 +483,17 @@ takes about 100 seconds, and its anchor is only valid for 256 blocks. At the def
 is a little over four minutes of headroom; a chain paced much faster than that will reject honest
 transfers whose anchor expired mid-proof.
 
+### `rand-node bench sig`
+
+The signature schemes side by side (issues #214, #216): per-signature sign and verify time
+(median of `--iters`, default 500, one thread, verify without the hybrid verdict memo), one vote's
+encoded size, a QC of `--validators` votes (default 100) — its encoded size and its verify time on
+consensus's parallel path (median of `--qc-rounds`, default 20) — and six bridge guardians'
+co-signatures over one attestation: encoded size and the time to verify all six. The custody
+hybrid has no QC (`-`; no validator may hold it), signs at most 8 messages (about 80 ms each), and
+gets a last line: its SLH-DSA half's verify time alone and a verdict-memo hit's. Build with
+`--release`. The measured tables are in [`docs/pq-schemes.md`](pq-schemes.md#measured-cost).
+
 ### `rand-node bench apply`
 
 The validator hot path at synthetic load: one validator on the `StubExecutor`, `--bundles` bundles
@@ -558,6 +582,20 @@ rand-node safety release-lock --datadir <dir> --i-give-up-this-validators-lock
   to the committed head's certificate; it prints what is given up and needs the flag to write.
   One validator at a time, and only when the block is lost for good.
 
+### `rand-node pq-legacy-keys`
+
+| argument | default | meaning |
+|---|---|---|
+| `--rpc <URL>` | `http://127.0.0.1:8545` | node to ask |
+| `--json` | off | print `rand_getPqLegacyKeys` verbatim |
+
+Level 3 (issue #214, [`docs/pq-schemes.md`](pq-schemes.md#level-3-issue-214)): one
+`<role> <holder> <scheme>` line per key still holding a validator, PQ guardian, pause-key or
+custody-signer role with a scheme below ML-DSA-65, then the policy's heights and the chain's
+custody accounts. Once a custody-hybrid height is scheduled (issue #216), guardian, pause and
+custody keys that are level 3 but not the hybrid are listed too, marked `(needs hybrid)`, and the
+summary names that height. Nothing refuses these keys; they are what must rotate.
+
 ### `rand-node status`
 
 | argument | default | meaning |
@@ -603,7 +641,7 @@ node error is retried, every 0.5 s doubling to 5 s, until the wait's deadline (`
 | command | arguments | behaviour |
 |---|---|---|
 | `keygen` | | write a new spend-key file at `--key`, mode 0600; refuses to overwrite |
-| `address` | `--uri [--amount A] [--asset X] [--memo M]`, `--qr`, `--qr-png <FILE>` | print this wallet's `rand1…` shielded address on stdout — exactly the address and a newline, so `$(rand address)` works in a script — and its `fingerprint XXXX-XXXX-XXXX-XXXX` on stderr (spec 2026-09-26 §2.1 — 16 Crockford base32 characters, a human check of the address, never sent on the wire), then its `owner fingerprint <16 hex>` on stderr: what a private multisig's signer sees on the output that pays this address, so a payee can hand it over with the address. `--uri` also prints a `randpay:` link (§2.2: address plus optional `amount`/`asset`/`memo`), round-tripped through the same parser a payee's wallet uses before it is shown. `--qr` renders that link as a QR code in the terminal (Unicode half blocks); `--qr-png <FILE>` writes it as a PNG. A bare address's QR is the link with no parameters — a scanner always lands on `randpay:`, never a raw address |
+| `address` | `--uri [--amount A] [--asset X] [--memo M]`, `--qr`, `--qr-png <FILE>`, `--kem ml-kem-768\|ml-kem-1024\|hybrid` | print this wallet's `rand1…` shielded address on stdout — exactly the address and a newline, so `$(rand address)` works in a script — and its `fingerprint XXXX-XXXX-XXXX-XXXX` on stderr (spec 2026-09-26 §2.1 — 16 Crockford base32 characters, a human check of the address, never sent on the wire), then its `owner fingerprint <16 hex>` on stderr: what a private multisig's signer sees on the output that pays this address, so a payee can hand it over with the address. `--uri` also prints a `randpay:` link (§2.2: address plus optional `amount`/`asset`/`memo`), round-tripped through the same parser a payee's wallet uses before it is shown. `--qr` renders that link as a QR code in the terminal (Unicode half blocks); `--qr-png <FILE>` writes it as a PNG. A bare address's QR is the link with no parameters — a scanner always lands on `randpay:`, never a raw address. `--kem` (issue #217) picks which of the wallet's addresses is shown: `ml-kem-768` (`rand1…`, the default at every height), `ml-kem-1024` (`rand2…`) or `hybrid` (X25519 + ML-KEM-1024, `rand3…`); all three receive into this wallet, and a chain admits notes to `rand2`/`rand3` only from its KEM activation height. A `rand2`/`rand3` link's QR leaves room for a shorter memo (`docs/pq-schemes.md`) |
 | `contacts add <NAME> <TO>` / `list` / `show <NAME> [--qr]` / `remove <NAME>` | `--yes` (`add`) | named addresses this wallet can send to by name (§3.1). `TO` is a `rand1…` address or a `randpay:` link (only its address is kept); `add` prints the fingerprint and asks `add? [y/N]` unless `--yes`; on a stdin that is not a terminal it refuses (`stdin is not a terminal: pass --yes to add without confirmation`) instead of reading an answer nobody gave. `show` prints the address, its fingerprint, and — with `--qr` — a QR of its `randpay:` link. Stored at `<key>.contacts.json`, mode 0600, written atomically (temp file, then rename); a name is 1–64 characters, never starting with `rand1` or `randpay:` (case-insensitive), and unique — an address may be saved under one name only |
 | `prover pair <LINK>` / `show` / `forget` | `--name <NAME>`, `--yes` (`pair`) | pair this wallet with one delegated prover. `pair` takes the `randprover:` link `rand-prover pair` printed, refuses a URL that is not printable ASCII or not `https://` (plain `http://` only to `localhost`, `127.0.0.1` or `[::1]`, and never with a user name or password), then shows the prover's fingerprint and URL and **what it will receive** — `this prover will receive this wallet's viewing key: it can read the wallet's whole history; it cannot spend` — and asks `pair? [y/N]` (`--yes` skips the question; a stdin that is not a terminal is refused without it, as for `send`). Only then does it ask the prover's `prover_info`, refuse unless its key fingerprint is the one the link names, and write `<key>.prover.json`, mode 0600 (the token is a bearer credential), replacing any earlier pairing. `--name` is printed instead of the URL. The link's `own=1` is a label and changes nothing that is sent or shown: no prover is ever sent the spend key, and on a chain whose bundle guest is v1 or v2 every `--prover` use is refused (`docs/prover.md` §2, §5.1). `show` prints name, URL, fingerprint, `own` and the prover's key — never the token; `forget` deletes the file. `prover pair --trusted` takes no link: it pairs with the validators' prover pool, `https://prover.randprotocol.org`, from the link this build carries (`docs/prover.md` §9) — not your own prover: its operators can read this wallet's whole history and cannot spend |
 | `viewing-key` | | print this wallet's viewing key `nk`, 64 hex — the parameter `rand_importViewingKey` takes. It reads every note the wallet has sent or received and spends none; derived from the spend key on each run, never stored |
@@ -691,6 +729,13 @@ registry already names cannot move: an index is assigned once, forever.
 fallback: a missing driver is an error rather than a silent CPU run. A CUDA build given neither
 `--cuda` nor `--cpu` proves on a visible GPU and says so once on stderr; a build without the
 backend prints once, when a GPU is visible, that it is going unused (`docs/node-hardware.md` §6).
+`perp prove --cuda` (both the submitting path and `--out`) proves the state proof's STARK at the
+same shape as the CPU path — the canonical tier-18 shape on chain 22 — so it verifies under the
+same pinned key; what the GPU path covers and how to build and run it is
+[`docs/perps-gpu-proving.md`](perps-gpu-proving.md). With `RAND_PROVE_PROFILE=1`, `perp prove`
+prints after the proof where its wall time went, by Plonky3 stage (LDE/DFT, Merkle, quotient,
+`randomize polys`, FRI, opening), and the Amdahl bound a device that made the LDEs and Merkle
+commits free would give.
 
 **Public inputs.** `program deploy --public <FILE>` stores a public input with the program, on a
 chain whose genesis sets `max_program_public_words` (0, none, by default). The file is one of two
@@ -845,9 +890,12 @@ new account). Each waits for the commit unless `--no-wait`.
 | `perp cancel` | `--trading-key <FILE>`, `--target <NONCE>`, `--nonce <N>`, `--no-wait` | cancel the order whose nonce is `--target`; the cancel takes its own nonce |
 | `perp withdraw` | `--trading-key <FILE>`, `--amount <UNITS>` (collateral units, atomic), `--nonce <N>`, `--no-wait` | request a withdrawal to this wallet's address (`--key`). The request carries the note the chain will pay — `PERP_FROM`, the collateral asset, a fresh blinding `r` and `time` = the head height (held to the bundle time window) — and an envelope sealed to this wallet, which the ledger emits beside the note when a state proof pays it (the engine pays a request in full or not at all). Prints the request id (the transaction hash as 64 hex), the amount, `time`, `r` and the note's commitment; `rand sync` finds the note once paid |
 | `perp oracle` | `--node-key <FILE>`, `--price <MARKET>=<UNITS>[,…]`, `--every <SECS>`, `--no-wait` | a validator's prices, signed with its `rand-node keygen` key, sorted by market, nonce = the wall clock in ms. Without `--every`: one submission, waited for, and a refusal exits non-zero. With `--every`: for ever, one line per submission (`oracle <hash> nonce <n>`), a refusal logged on stderr and the loop carried on |
-| `perp prove` | `--image <FILE>`, `--job <FILE>`, `--tier <N>`, `--fri production\|test` (default: the node's `fri_profile`), `--no-submit`, `--no-wait`, `--canonical` / `--smallest` (prove at the chain's canonical state-proof shape — tier `max_tier`, the witness padded, `docs/perps.md` "The node", CON-60 — or at the smallest tier the window fits, unpadded; the default is the canonical shape on a chain whose `rand_getPerps.engine_program_log_height` is non-zero, chain 22 on, and the smallest shape on a chain without the pin, chain 21) | prove a `perp-prover` job (`{from_height, to_height, state_before, state_after, blocks: [{height, words}], payouts: [{request: <64 hex>, amount}], fees}`) with the engine image and submit the `PerpStateProof`. Before any proving: the job's blocks must be the consecutive heights `from+1..=to` (at most `max_window_blocks`, at most 8 payouts, each request at most once) — or, on a chain whose `rand_getPerps.sparse_windows` is true (PERP-101), ascending heights ending at `to`, exactly the `pending_heights` inside `from+1..=to`, the span at most `max_window_heights` and at most `max_window_blocks` blocks (`docs/perps.md`, "Sparse windows"); `R_from = perp_digest(22, state_before)` must be `rand_getPerps.proved_root` and `from_height` its `proved_height`; every `D_h = perp_digest(21, words)` must be the digest `rand_getPerpInputs h` serves; and a dry run of the engine must report the window's block count (the job's number of blocks). Then it sizes the window (the smallest tier the dry run fits) and, before proving, refuses a `--tier` below that or a tier over `max_tier`; it proves at `--tier`, else that tier, refuses a proof over `max_proof_bytes`, submits and waits for the commit. Prints the dry run's cycles and the proving time on stderr, then `tier`, `proof … bytes` and `committed <hash>` (`submitted` with `--no-wait`, `not submitted (would be …)` with `--no-submit`). **Exits non-zero on any refusal** — `perp-prover` reads status 0 as proved and included |
+| `perp prove` | `--image <FILE>`, `--job <FILE>`, `--tier <N>`, `--fri production\|test` (default: the node's `fri_profile`), `--no-submit`, `--no-wait`, `--canonical` / `--smallest` (prove at the chain's canonical state-proof shape — tier `max_tier`, the witness padded, `docs/perps.md` "The node", CON-60 — or at the smallest tier the window fits, unpadded; the default is the canonical shape on a chain whose `rand_getPerps.engine_program_log_height` is non-zero, chain 22 on, and the smallest shape on a chain without the pin, chain 21), `--cuda` (prove on an attached NVIDIA GPU; a build with `--features cuda`, refused otherwise with `built without CUDA support; rebuild with --features cuda` before the job is read; [`docs/perps-gpu-proving.md`](perps-gpu-proving.md)) | prove a `perp-prover` job (`{from_height, to_height, state_before, state_after, blocks: [{height, words}], payouts: [{request: <64 hex>, amount}], fees}`) with the engine image and submit the `PerpStateProof`. Before any proving: the job's blocks must be the consecutive heights `from+1..=to` (at most `max_window_blocks`, at most 8 payouts, each request at most once) — or, on a chain whose `rand_getPerps.sparse_windows` is true (PERP-101), ascending heights ending at `to`, exactly the `pending_heights` inside `from+1..=to`, the span at most `max_window_heights` and at most `max_window_blocks` blocks (`docs/perps.md`, "Sparse windows"); `R_from = perp_digest(22, state_before)` must be `rand_getPerps.proved_root` and `from_height` its `proved_height`; every `D_h = perp_digest(21, words)` must be the digest `rand_getPerpInputs h` serves; and a dry run of the engine must report the window's block count (the job's number of blocks). Then it sizes the window (the smallest tier the dry run fits) and, before proving, refuses a `--tier` below that or a tier over `max_tier`; it proves at `--tier`, else that tier, refuses a proof over `max_proof_bytes`, submits and waits for the commit. Prints the dry run's cycles and the proving time on stderr, then `tier`, `proof … bytes` and `committed <hash>` (`submitted` with `--no-wait`, `not submitted (would be …)` with `--no-submit`). **Exits non-zero on any refusal** — `perp-prover` reads status 0 as proved and included |
 | `perp genesis-root` | `--state <FILE.json>` | print the engine state root (`perp_digest(22, words)`, 64 hex) of a JSON array of u32 words — `perp-prover genesis-state`'s output, for the genesis `perps.genesis_root` |
-| `perp image-hc` | `--image <FILE>` | print an engine image's program commitment `hc` (64 hex, each u32 word as 8 little-endian hex characters, `word8_to_hex`) — the value for the genesis `perps.engine_hc`; on stderr, `engine_program_log_height N`, the value for the genesis `perps.engine_program_log_height` pin (CON-60). `perp prove` refuses an image whose hc is not the chain's `engine_hc` before proving |
+| `perp prove --out <FILE>` | as `perp prove` (`--cuda` included), without `--no-submit` / `--no-wait` | prove **ahead**: the same checks and the same proof, but nothing is submitted — the complete encoded `PerpStateProof` transaction is written to `<FILE>` (one line of hex, the bytes `rand_sendTransaction` takes; refused, before proving, when the file exists). The job may start **past** `rand_getPerps.proved_height`: a window is a function of the chain's recorded blocks alone, so a backlog of windows can be proved on several machines at once. `R_from` is then a root the chain has not reached and is not compared (it is when the job does start at the proved height; a job from below it is refused); every other check stands — the recorded heights of the span, each `D_h` against `rand_getPerpInputs`, the image's hc, the shape, the tier, the proof's size. A state proof binds no time, anchor or tip (its segment is the two heights, the two roots, the payouts digest, the fees and the block digests; the transaction has no bundle and no signature), so one made ahead does not expire: it stays admissible for as long as the chain's proved root is the root it starts from. Prints `tier`, `proof … bytes`, `wrote <FILE> (<hash>)` |
+| `perp verify-proof <FILE>` | `--job <FILE>` (required), `--keys-dir <DIR>` (default: beside the binary), `--fri production\|test` (default: the node's `fri_profile`) | verify a state proof `perp prove --out` wrote, on this machine, the way a node verifies it, and submit nothing: the transaction's heights, payouts, fees and new root must be the job's; the segment is rebuilt from the job (`R_from` from `state_before`, each `D_h` from the blocks); then the ledger's steps through the node's executor — the header against the engine program-height pin for the window's end (`engine_program_log_height`, or under the engine-v2 fork `engine_v2.program_log_height` for a window ending at or past `engine_v2.fork_height`; the hc likewise), the declared shape against `rand_getPerps.state_proof_keys`, every pinned `perp-vk-*.bin` in the directory against its pinned SHA-256 and installed (no key is ever built under pins, as on a node), the STARK under the installed key, and the engine's two outputs (its version, the window's block count). Prints `verified <hash> (<bytes> bytes, tier <t>)`; exits non-zero on any refusal. For a proof made on another machine or backend (`--cuda`) before it is sent |
+| `perp submit-proof <FILE>` | `--no-wait` | submit a state proof `perp prove --out` wrote and wait for it to commit. Refused, with nothing sent, when the file is not a `PerpStateProof` transaction of this chain or when `rand_getPerps.proved_height` is not the proof's `from_height` (`an earlier window has not committed yet` / `this window is already proved`): the ledger takes windows in order only. Prints `committed <hash>` (`submitted` with `--no-wait`); exits non-zero on any refusal |
+| `perp image-hc` | `--image <FILE>` | print an engine image's program commitment `hc` (64 hex, each u32 word as 8 little-endian hex characters, `word8_to_hex`) — the value for the genesis `perps.engine_hc`; on stderr, `engine_program_log_height N`, the value for the genesis `perps.engine_program_log_height` pin (CON-60). `perp prove` refuses an image whose hc is not the one the chain verifies the window against before proving: the genesis `engine_hc`, or under the engine-v2 fork (`rand_getPerps.engine_v2`; chain 22 from block 1 000 000, v0.8.10) the V2 image's hc for a window ending at or past `fork_height` — so a window ending below the fork is proved with the V1 image and one ending at or past it with the V2 image, with or without `--out` / `--cuda` |
 | `perp state` | | `rand_getPerps` verbatim |
 | `perp account [ID]` | `--trading-key <FILE>` (instead of `ID`) | `rand_getPerpAccount`: key, `nonce_high`, `used`, pending withdrawals |
 | `perp inputs <HEIGHT>` | | `rand_getPerpInputs`: the block's perp input words and digest |

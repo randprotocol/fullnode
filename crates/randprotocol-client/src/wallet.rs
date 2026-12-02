@@ -22,7 +22,7 @@
 use crate::prover::RemoteProver;
 use crate::tree::LocalTree;
 use crate::{AssetRow, ChainLimits, CommitmentRow, RpcClient};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use randprotocol_core::bridge::{AssetId, Attestation, Payload};
@@ -41,6 +41,7 @@ use randprotocol_zkvm::executor::{prove_auth, prove_bundle_for, ZkExecutor};
 use randprotocol_zkvm::hidden::{self, HiddenDigestInput, HiddenDigestInputV3, HiddenOutput, A_SLOTS, SLOTS};
 use randprotocol_zkvm::machine::{Backend, FriProfile};
 use randprotocol_zkvm::notes::{Note, SpendKey, ViewingKey};
+use randprotocol_zkvm::pq_kem::ScanKeys;
 use randprotocol_zkvm::viewing::{ScanKey, TxKey};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -78,20 +79,28 @@ pub struct Wallet {
     pub vk: ViewingKey,
     pub address: ShieldedAddress,
     /// The keys a scan opens envelopes with, derived from `vk` once: re-deriving the ML-KEM
-    /// keypair for every leaf was nearly half of what a scan spent per leaf.
-    pub scan_key: ScanKey,
+    /// keypair for every leaf was nearly half of what a scan spent per leaf. Every KEM scheme's
+    /// (issue #217): the ML-KEM-768 key of the `rand1` address, and the ML-KEM-1024 and hybrid
+    /// keys of the `rand2` / `rand3` addresses of the same viewing key — one decapsulation per
+    /// leaf, of the scheme its `kem_ct` names.
+    pub scan_keys: ScanKeys,
 }
 
 impl Wallet {
     pub fn from_spend_key(sk: SpendKey) -> Wallet {
         let vk = sk.viewing_key();
-        Wallet { sk: Some(sk), vk, address: address_of(&vk), scan_key: vk.scan_key() }
+        Wallet { sk: Some(sk), vk, address: address_of(&vk), scan_keys: ScanKeys::of(&vk) }
     }
 
     /// A wallet that can see and never spend: a private multisig account's, whose `nk` is
     /// `msauth::nk(msk, policy)` and has no spend key above it.
     pub fn from_viewing_key(vk: ViewingKey) -> Wallet {
-        Wallet { sk: None, vk, address: address_of(&vk), scan_key: vk.scan_key() }
+        Wallet { sk: None, vk, address: address_of(&vk), scan_keys: ScanKeys::of(&vk) }
+    }
+
+    /// The ML-KEM-768 scan key (`rand1` receiver key and `ovk`) — the vendored openers' key.
+    pub fn scan_key(&self) -> &ScanKey {
+        self.scan_keys.legacy()
     }
 
     /// The spend key, or the refusal a private multisig account answers every single-key spend with.
@@ -210,18 +219,33 @@ struct TokenAuthorityKeyFile {
     seed: String,
     address: String,
     public_key: String,
+    /// Issue #214: the key's scheme, absent for Dilithium2 — `rand-node keygen --scheme`'s field,
+    /// read the same way (`crates/randprotocol-node/src/keyfile.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scheme: Option<String>,
 }
 
-/// Read a token authority's Dilithium2 key file: `rand-node keygen`'s own shape, or `rand token
-/// create --authority-key-out`'s. Only the seed is read back; `address` and `public_key` are
-/// informational, exactly as `rand-node`'s own reader treats them.
+/// Read a token authority's (or a perps trading) key file: `rand-node keygen`'s own shape, or
+/// `rand token create --authority-key-out`'s. The key is the seed under the file's `scheme`
+/// (Dilithium2 when absent, issue #214), so every signature this wallet makes with it is of the
+/// file's scheme. For a Dilithium2 file `address` and `public_key` are informational, exactly as
+/// `rand-node`'s own reader treats them; a file naming another scheme must carry the public key
+/// its seed derives under it (an older tool would have derived a different, Dilithium2, key).
 pub fn load_authority_key(path: &Path) -> Result<Keypair> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let kf: TokenAuthorityKeyFile = serde_json::from_str(&text)
         .with_context(|| format!("{} is not a Dilithium2 key file (rand-node keygen's shape)", path.display()))?;
     let seed = hex::decode(kf.seed.trim()).context("seed must be hex")?;
     let seed: [u8; 32] = seed.try_into().map_err(|_| anyhow!("seed must be 32 bytes"))?;
-    Keypair::from_seed(seed).map_err(|e| anyhow!("{e}"))
+    let scheme = match &kf.scheme {
+        None => randprotocol_core::crypto::SigScheme::Dilithium2,
+        Some(name) => name.parse().map_err(|_| anyhow!("{}: unknown key scheme {name:?}", path.display()))?,
+    };
+    let kp = Keypair::from_seed_with(scheme, seed).map_err(|e| anyhow!("{e}"))?;
+    if kf.scheme.is_some() && !kf.public_key.trim().eq_ignore_ascii_case(&kp.public_key().to_hex()) {
+        bail!("{}: the key file's public_key is not the {scheme} key its seed derives", path.display());
+    }
+    Ok(kp)
 }
 
 /// Write a fresh Dilithium2 authority key file at `path` for `rand token create
@@ -229,7 +253,12 @@ pub fn load_authority_key(path: &Path) -> Result<Keypair> {
 /// discipline as [`Wallet::save_new`] and `rand-node keygen`'s own writer: the seed is a secret,
 /// and writing the file then chmodding it afterwards would leave it world-readable for a window.
 pub fn write_authority_key(kp: &Keypair, path: &Path) -> Result<()> {
-    let kf = TokenAuthorityKeyFile { seed: hex::encode(kp.seed()), address: kp.address().to_base58(), public_key: kp.public_key().to_hex() };
+    let kf = TokenAuthorityKeyFile {
+        seed: hex::encode(kp.seed()),
+        address: kp.address().to_base58(),
+        public_key: kp.public_key().to_hex(),
+        scheme: (!kp.scheme().is_legacy()).then(|| kp.scheme().to_string()),
+    };
     let text = serde_json::to_string_pretty(&kf)? + "\n";
     #[cfg(unix)]
     {
@@ -705,10 +734,10 @@ pub fn output_keys(w: &Wallet, tx: &Transaction) -> Vec<OutputKey> {
         let env = envelope_from_core(e);
         // Opening under the KEM is not ownership (see [`Found`]): only a note naming this
         // wallet's `pk` is received.
-        let received = env.open_as_receiver_with(cm, &w.scan_key).filter(|(_, n)| n.pk == w.vk.pk());
+        let received = w.scan_keys.open_as_receiver(e, cm).filter(|(_, n)| n.pk == w.vk.pk());
         // The sender part opening is not authorship (audit v14, VK-751, see [`Found`]): the
         // note's creator field decides what the opening means.
-        let sent = env.open_as_sender_with(cm, &w.scan_key).map(|s| (creator_of(&s.1.from, &w.vk.pk()), s));
+        let sent = w.scan_keys.open_as_sender(e, cm).map(|s| (creator_of(&s.1.from, &w.vk.pk()), s));
         let (role, (key, note)) = match (received, sent) {
             (Some(r), Some((Creator::Own, _))) => (KeyRole::Change, r),
             (Some(r), _) => (KeyRole::Received, r),
@@ -801,7 +830,9 @@ fn is_dummy(note: &Note) -> bool {
 pub fn classify(w: &Wallet, cm: Word8, envelope: &Envelope) -> Found {
     let env = envelope_from_core(envelope);
     let mut why = NOT_OURS;
-    if let Some((key, note)) = env.open_as_receiver_with(cm, &w.scan_key) {
+    // Every KEM scheme's receiver key (issue #217): a note sent to this wallet's `rand2` or
+    // `rand3` address opens here as one sent to its `rand1` address does.
+    if let Some((key, note)) = w.scan_keys.open_as_receiver(envelope, cm) {
         if note.pk == w.vk.pk() {
             return if is_dummy(&note) { Found::Skipped(DUMMY) } else { Found::Received(note, env.memo(cm, &key)) };
         }
@@ -809,7 +840,7 @@ pub fn classify(w: &Wallet, cm: Word8, envelope: &Envelope) -> Found {
     }
     // Still worth the sender path: an envelope this wallet sealed for someone else is opened
     // through `ovk`, not through the KEM, so the two openings are independent.
-    if let Some((key, note)) = env.open_as_sender_with(cm, &w.scan_key) {
+    if let Some((key, note)) = w.scan_keys.open_as_sender(envelope, cm) {
         if is_dummy(&note) {
             return Found::Skipped(DUMMY);
         }
@@ -4626,7 +4657,7 @@ pub fn check_pq_cosignatures(
         .iter()
         .map(|k| {
             randprotocol_core::PublicKey::from_hex(k.as_str().unwrap_or_default())
-                .map_err(|e| anyhow!("the node's pq_guardians entry is not a Dilithium2 key: {e}"))
+                .map_err(|e| anyhow!("the node's pq_guardians entry is not a guardian key: {e}"))
         })
         .collect::<Result<Vec<_>>>()?;
     let body = Attestation::body_bytes(attestation).map_err(|e| anyhow!("not a bridge attestation: {e:?}"))?;
@@ -4961,6 +4992,31 @@ pub(crate) mod tests {
         store.save(&path).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(std::fs::read_to_string(&path).unwrap().contains("\"scanned_index\": 9"));
+    }
+
+    /// Issue #214: an authority (or trading) key file follows its scheme. A Dilithium2 file keeps
+    /// the three fields it always had; an ML-DSA-65 one names its scheme, reads back as that key,
+    /// and signs with it; a file whose public key is not its seed's under the named scheme is
+    /// refused.
+    #[test]
+    fn an_authority_key_file_signs_with_its_own_scheme() {
+        use randprotocol_core::crypto::SigScheme;
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("legacy.key.json");
+        write_authority_key(&Keypair::generate(), &legacy).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&legacy).unwrap()).unwrap();
+        assert!(v.get("scheme").is_none());
+        let path = dir.path().join("pq.key.json");
+        let kp = Keypair::from_seed_with(SigScheme::MlDsa65, [5; 32]).unwrap();
+        write_authority_key(&kp, &path).unwrap();
+        let back = load_authority_key(&path).unwrap();
+        assert_eq!((back.scheme(), back.public_key()), (SigScheme::MlDsa65, kp.public_key()));
+        assert_eq!(back.sign(b"m").scheme(), Some(SigScheme::MlDsa65));
+        let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v["scheme"] = serde_json::json!("ml-dsa-87");
+        let edited = dir.path().join("edited.key.json");
+        std::fs::write(&edited, v.to_string()).unwrap();
+        assert!(load_authority_key(&edited).unwrap_err().to_string().contains("not the ml-dsa-87 key its seed derives"));
     }
 
     /// A fresh authority key file is `{seed, address, public_key}` — `rand-node keygen`'s own
@@ -5525,6 +5581,31 @@ pub(crate) mod tests {
         // Someone else's transaction between two strangers opens with no key of mine.
         let elsewhere = Note::new(stranger.vk.pk(), stranger.vk.pk(), 9, 0, 1);
         assert!(matches!(classify(&me, elsewhere.commitment(), &sealed(&stranger, &stranger, &elsewhere)), Found::Skipped(_)));
+    }
+
+    /// Issue #217: a note sent to this wallet's `rand2` (ML-KEM-1024) or `rand3` (hybrid) address
+    /// is received like one sent to its `rand1` address, with its memo; the sender sees its own
+    /// payment to a stranger's `rand3` address through `ovk`; nobody else opens either.
+    #[test]
+    fn scan_opens_notes_sent_to_every_kem_address_of_this_wallet() {
+        use randprotocol_core::kem::KemScheme;
+        let me = Wallet::from_spend_key(SpendKey([11; 8]));
+        let stranger = Wallet::from_spend_key(SpendKey([12; 8]));
+        let nobody = Wallet::from_spend_key(SpendKey([13; 8]));
+        for (i, s) in KemScheme::ALL.into_iter().enumerate() {
+            let to = randprotocol_zkvm::pq_kem::address_of(&me.vk, s);
+            assert_eq!(&to.to_string()[..5], s.address_prefix());
+            let mine = Note::new(me.vk.pk(), stranger.vk.pk(), 5 + i as u64, 0, 1);
+            let e = seal_note_as(EnvelopeFormat::Memo, &stranger.vk, &to, &mine, &TxKey::random(), "for you").unwrap();
+            assert_eq!(classify(&me, mine.commitment(), &e), Found::Received(mine, Some("for you".into())), "{s}");
+            assert!(matches!(classify(&nobody, mine.commitment(), &e), Found::Skipped(_)), "{s}");
+            // My payment to a stranger's address of the same scheme is my history.
+            let paid = Note::new(stranger.vk.pk(), me.vk.pk(), 30 + i as u64, 0, 1);
+            let to_them = randprotocol_zkvm::pq_kem::address_of(&stranger.vk, s);
+            let e = seal_note_as(EnvelopeFormat::Memo, &me.vk, &to_them, &paid, &TxKey::random(), "").unwrap();
+            assert_eq!(classify(&me, paid.commitment(), &e), Found::Sent(paid, None), "{s}");
+            assert_eq!(classify(&stranger, paid.commitment(), &e), Found::Received(paid, None), "{s}");
+        }
     }
 
     /// A bridged holding is a note whose `asset` word is the registry's index for it, and a bundle
@@ -9377,7 +9458,7 @@ pub(crate) mod tests {
         for format in [EnvelopeFormat::Legacy, EnvelopeFormat::Memo] {
             let memo = if format == EnvelopeFormat::Memo { "rent" } else { "" };
             let envelope = seal_note_as(format, &my_vk, &payee.address, &planted, &TxKey::random(), memo).unwrap();
-            assert!(envelope_from_core(&envelope).open_as_sender_with(cm, &me.scan_key).is_some(), "it does open under my ovk");
+            assert!(envelope_from_core(&envelope).open_as_sender_with(cm, me.scan_key()).is_some(), "it does open under my ovk");
             let Found::Skipped(why) = classify(&me, cm, &envelope) else {
                 panic!("a note another key created is not one this wallet sent");
             };

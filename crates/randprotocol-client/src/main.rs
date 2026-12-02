@@ -21,6 +21,7 @@ use randprotocol_prover::pairing::PairingLink;
 #[cfg(test)]
 use randprotocol_client::contacts;
 use randprotocol_client::contacts::Contacts;
+use randprotocol_core::kem::KemScheme;
 use randprotocol_core::ledger::staking::MIN_STAKE;
 use randprotocol_core::notes::{word8_to_hex, ShieldedAddress, Word8};
 use randprotocol_core::payment_uri::PaymentUri;
@@ -105,6 +106,12 @@ enum Cmd {
         /// Write the link as a QR code PNG to this path.
         #[arg(long = "qr-png")]
         qr_png: Option<PathBuf>,
+        /// Which of this wallet's addresses to show (issue #217): `ml-kem-768` (`rand1…`, the
+        /// default), `ml-kem-1024` (`rand2…`) or `hybrid` (X25519 + ML-KEM-1024, `rand3…`). All
+        /// three receive into this wallet; a chain admits notes to `rand2`/`rand3` addresses only
+        /// from its KEM activation height.
+        #[arg(long, value_name = "SCHEME", default_value = "ml-kem-768", value_parser = parse_kem_scheme)]
+        kem: KemScheme,
     },
     /// Delegated proving: pair this wallet with a prover (a `randprover:` link from
     /// `rand-prover pair`), show the pairing, or forget it. `--prover` then proves there.
@@ -808,6 +815,14 @@ enum PerpCmd {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Submit a state proof `rand perp prove --out` wrote. Refused, with nothing sent, unless
+    /// the chain's proved height is the height the proof starts from.
+    SubmitProof {
+        file: PathBuf,
+        /// Return once the node accepts the proof instead of waiting for it to commit.
+        #[arg(long)]
+        no_wait: bool,
+    },
     /// Prove a `perp-prover` job with the engine image and submit the state proof. Exits
     /// non-zero on any refusal.
     Prove {
@@ -824,6 +839,12 @@ enum PerpCmd {
         /// Prove and print, submit nothing.
         #[arg(long)]
         no_submit: bool,
+        /// Prove ahead: write the complete state-proof transaction to this file (never
+        /// overwritten) and submit nothing. The job may start past the chain's proved height —
+        /// every other check stands — so a backlog can be proved on several machines at once;
+        /// `rand perp submit-proof` sends the files, in order.
+        #[arg(long, conflicts_with_all = ["no_submit", "no_wait"])]
+        out: Option<PathBuf>,
         /// Return once the node accepts the proof instead of waiting for it to commit.
         #[arg(long)]
         no_wait: bool,
@@ -836,6 +857,25 @@ enum PerpCmd {
         /// program height (`rand_getPerps.engine_program_log_height`, chain 22 on).
         #[arg(long)]
         canonical: bool,
+        /// Prove on an attached NVIDIA GPU (requires a build with `--features cuda`): the LDEs
+        /// and Merkle commits on the device, the same proof at the same shape. No CPU fallback.
+        #[arg(long)]
+        cuda: bool,
+    },
+    /// Verify a state proof `rand perp prove --out` wrote, here, as a node does: against the job
+    /// it was proved from and under the chain's pinned state-proof keys (never built). Submits
+    /// nothing; exits non-zero unless it verifies.
+    VerifyProof {
+        file: PathBuf,
+        /// The `perp-prover` job the proof was made from.
+        #[arg(long)]
+        job: PathBuf,
+        /// Where the pinned `perp-vk-*.bin` files are (default: beside this binary).
+        #[arg(long)]
+        keys_dir: Option<PathBuf>,
+        /// production or test (default: the node's `rand_status.fri_profile`).
+        #[arg(long)]
+        fri: Option<String>,
     },
     /// Print the engine state root (hex) of a JSON array of u32 state words.
     GenesisRoot {
@@ -1298,8 +1338,32 @@ fn pretty(v: &serde_json::Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_default()
 }
 
+/// A shielded address of any KEM scheme — `rand1` (ML-KEM-768), `rand2` (ML-KEM-1024) or `rand3`
+/// (X25519 + ML-KEM-1024), issue #217. Whether the chain admits a `rand2` / `rand3` recipient yet
+/// is the ledger's rule (the KEM activation height); a send before it is refused by the node.
+/// A `rand1…` (ML-KEM-768) address only — what a call-input envelope's auditor must be. The
+/// refusals of every other input are [`parse_address`]'s, word for word.
+fn parse_address_768(s: &str) -> Result<ShieldedAddress> {
+    let a = parse_address(s)?;
+    match a.kem_scheme() {
+        Some(KemScheme::MlKem768) => Ok(a),
+        Some(k @ (KemScheme::MlKem1024 | KemScheme::XWingMlKem1024)) => {
+            Err(anyhow!("a call's auditor must be a rand1 (ML-KEM-768) address; this one is {k} ({}…)", k.address_prefix()))
+        }
+        None => Err(anyhow!("{s} names no KEM scheme")).context("invalid shielded address"),
+    }
+}
+
+/// `rand address --kem`: `ml-kem-768`, `ml-kem-1024`, or `hybrid` (also `x25519-ml-kem-1024`).
+fn parse_kem_scheme(s: &str) -> std::result::Result<KemScheme, String> {
+    match s {
+        "hybrid" => Ok(KemScheme::XWingMlKem1024),
+        _ => KemScheme::parse(s).ok_or_else(|| format!("{s} is not a KEM scheme: ml-kem-768, ml-kem-1024 or hybrid")),
+    }
+}
+
 fn parse_address(s: &str) -> Result<ShieldedAddress> {
-    ShieldedAddress::parse(s).map_err(|e| anyhow::anyhow!("{e}")).context("invalid shielded address")
+    ShieldedAddress::parse_any(s).map_err(|e| anyhow::anyhow!("{e}")).context("invalid shielded address")
 }
 
 /// `multisig-private check|sign --expect-to ADDR[:AMOUNT]…`: each a `rand1…` address with an
@@ -1317,7 +1381,7 @@ fn parse_expect_to(addrs: &[String]) -> Result<Vec<randprotocol_msig::ExpectedRe
 fn resolve_recipient(to: &str, contacts: &Contacts) -> Result<(ShieldedAddress, Option<PaymentUri>, Option<String>)> {
     // A pasted address or link names its saved contact too (final review B2): the confirmation
     // then says who it is, and a stranger's address shows no name at all.
-    if let Ok(a) = ShieldedAddress::parse(to) {
+    if let Ok(a) = ShieldedAddress::parse_any(to) {
         let name = contacts.name_of(&a).map(str::to_string);
         return Ok((a, None, name));
     }
@@ -1439,7 +1503,7 @@ fn pay_link(a: &ShieldedAddress) -> String {
 /// column shows instead of a bare hex `pk` when this wallet has a name for the recipient.
 fn contact_name_for(contacts: &Contacts, pk: &Word8) -> Option<String> {
     contacts.entries.iter().find_map(|(name, addr)| {
-        let a = ShieldedAddress::parse(addr).ok()?;
+        let a = ShieldedAddress::parse_any(addr).ok()?;
         (&a.pk == pk).then(|| name.clone())
     })
 }
@@ -1893,28 +1957,45 @@ async fn perp(
                 let (decimals, _) = wallet::asset_units(rpc, asset).await?;
                 wallet::parse_decimal(&amount, decimals)?
             };
-            let action = Action::PerpDeposit {
-                trading_key: pk.clone(),
+            let (w, path, mut store) = open_wallet(key)?;
+            let chain_id = rpc.chain_id().await?;
+            // Engine v2 fork: once the chain reports its upgrade, a deposit names the note it is
+            // paid back as when the engine cannot seat the account (to this wallet, like a
+            // withdrawal); before it, the plain form.
+            let (action, refund) = if state.upgraded() {
+                let time = u32::try_from(rpc.head().await?["height"].as_u64().context("head height")?)
+                    .context("chain height does not fit a note's time field")?;
+                let format = rpc.envelope_format(chain_id).await?;
+                let (action, note) = perps::refundable_deposit_action(&w, &pk, amount, asset, time, format)?;
+                (action, Some((time, note)))
+            } else {
+                (Action::PerpDeposit { trading_key: pk.clone() }, None)
             };
             let fee = match fee {
                 Some(f) => parse_amount(&f)?,
                 // The schedule floor plus the chain's `fees.prove_base`, as every default fee.
                 None => wallet::schedule_floor(rpc, &action).await?,
             };
-            let (w, path, mut store) = open_wallet(key)?;
-            let chain_id = rpc.chain_id().await?;
             let profile = profile_of(rpc).await?;
             eprintln!(
-                "depositing {amount} units of asset {asset} into account {}",
-                word8_to_hex(&account_id(&pk))
+                "depositing {amount} units of asset {asset} into account {}{}",
+                word8_to_hex(&account_id(&pk)),
+                if refund.is_some() { " (refundable: engine v2)" } else { "" }
             );
             let proving = proving_for(use_prover, cuda, cpu, key, max_prover_fee)?;
-            let s = perps::submit_perp_deposit(
-                rpc, &w, &mut store, &pk, amount, asset, fee, profile, &proving, chain_id, !no_wait,
+            let s = perps::submit_perp_deposit_action(
+                rpc, &w, &mut store, action, amount, asset, fee, profile, &proving, chain_id, !no_wait,
             )
             .await;
             store.save(&path)?;
             report(&s?, "perp deposit");
+            if let Some((time, note)) = refund {
+                println!(
+                    "refund (paid only if the engine cannot seat the account): time {time} r {} note {}",
+                    word8_to_hex(&note.r),
+                    word8_to_hex(&note.commitment())
+                );
+            }
         }
         PerpCmd::Order {
             trading_key,
@@ -2062,10 +2143,15 @@ async fn perp(
             tier,
             fri,
             no_submit,
+            out,
             no_wait,
             smallest,
             canonical,
+            cuda,
         } => {
+            // Before the RPC and the job: a `--cuda` the build cannot honour is refused first, with
+            // the message every other `--cuda` command gives.
+            let backend = backend_for(cuda, cpu)?;
             let job = perps::ProveJob::load(&job)?;
             let profile = match fri {
                 Some(f) => executor::ZkExecutor::profile_from_str(&f)
@@ -2073,6 +2159,26 @@ async fn perp(
                 None => profile_of(rpc).await?,
             };
             let chain_id = rpc.chain_id().await?;
+            if let Some(out) = out {
+                // Before the minutes of proving, not after.
+                if out.exists() {
+                    return Err(anyhow!("{} exists (--out never overwrites a file)", out.display()));
+                }
+                let (tx, tier, bytes) = perps::prove_state_proof(
+                    rpc, chain_id, &image, &job, tier, profile,
+                    match (canonical, smallest) {
+                        (true, _) => Some(true),
+                        (_, true) => Some(false),
+                        _ => None,
+                    },
+                    true,
+                    backend,
+                )
+                .await?;
+                perps::write_state_proof_tx(&out, &tx)?;
+                println!("tier {tier}\nproof {bytes} bytes\nwrote {} ({})", out.display(), tx.hash());
+                return Ok(());
+            }
             let (hash, tier, bytes) = perps::prove_and_submit_state_proof_shaped(
                 rpc, chain_id, &image, &job, tier, profile, !no_submit, !no_wait,
                 match (canonical, smallest) {
@@ -2080,6 +2186,7 @@ async fn perp(
                     (_, true) => Some(false),
                     _ => None,
                 },
+                backend,
             )
             .await?;
             println!("tier {tier}\nproof {bytes} bytes");
@@ -2088,6 +2195,33 @@ async fn perp(
                 (false, true) => println!("submitted {hash}"),
                 (false, false) => println!("committed {hash}"),
             }
+        }
+        PerpCmd::VerifyProof { file, job, keys_dir, fri } => {
+            let tx = perps::read_state_proof_tx(&file)?;
+            let job = perps::ProveJob::load(&job)?;
+            let profile = match fri {
+                Some(f) => executor::ZkExecutor::profile_from_str(&f).ok_or_else(|| anyhow!("--fri {f}: production or test"))?,
+                None => profile_of(rpc).await?,
+            };
+            let dir = match keys_dir {
+                Some(d) => d,
+                None => std::env::current_exe()
+                    .context("locating this binary for the key files (pass --keys-dir)")?
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from(".")),
+            };
+            let shape = perps::verify_state_proof_tx(rpc, &tx, &job, &dir, profile).await?;
+            println!("verified {} ({} bytes, tier {})", tx.hash(), match &tx.action {
+                Action::PerpStateProof { proof, .. } => proof.len(),
+                _ => 0,
+            }, shape.tier);
+        }
+        PerpCmd::SubmitProof { file, no_wait } => {
+            let tx = perps::read_state_proof_tx(&file)?;
+            let chain_id = rpc.chain_id().await?;
+            let hash = perps::submit_state_proof_tx(rpc, chain_id, tx, !no_wait).await?;
+            println!("{} {hash}", if no_wait { "submitted" } else { "committed" });
         }
         PerpCmd::GenesisRoot { state } => println!(
             "{}",
@@ -2171,8 +2305,19 @@ async fn run() -> Result<()> {
             w.save_new(&cli.key)?;
             println!("wrote {}\naddress: {}", cli.key.display(), w.address);
         }
-        Cmd::Address { uri, amount, asset, memo, qr, qr_png } => {
-            let a = Wallet::load(&cli.key)?.address;
+        Cmd::Address { uri, amount, asset, memo, qr, qr_png, kem } => {
+            let w = Wallet::load(&cli.key)?;
+            // The default is the `rand1` address, byte for byte what every release printed.
+            let a = match kem {
+                KemScheme::MlKem768 => w.address,
+                KemScheme::MlKem1024 | KemScheme::XWingMlKem1024 => {
+                    eprintln!(
+                        "note: a {kem} ({}…) address receives only on a chain past its KEM activation height; before it, payments to it are refused",
+                        kem.address_prefix()
+                    );
+                    randprotocol_zkvm::pq_kem::address_of(&w.vk, kem)
+                }
+            };
             // stdout is exactly the address (and the link/QR asked for), so `$(rand address)`
             // works in a script; the fingerprint is for the person reading, on stderr.
             println!("{a}");
@@ -2267,7 +2412,7 @@ async fn run() -> Result<()> {
             let mut c = Contacts::load(&cli.key)?;
             match op {
                 ContactsOp::Add { name, to, yes } => {
-                    let addr = match ShieldedAddress::parse(&to) {
+                    let addr = match ShieldedAddress::parse_any(&to) {
                         Ok(a) => a,
                         Err(_) => PaymentUri::parse(&to)
                             .map(|u| u.address)
@@ -2926,7 +3071,9 @@ async fn run() -> Result<()> {
             if no_envelope && (auditor.is_some() || print_call_key) {
                 anyhow::bail!("--no-envelope publishes no transcript, so there is no auditor and no call key");
             }
-            let auditor = auditor.as_deref().map(parse_address).transpose()?;
+            // A call-input envelope seals to its auditor under ML-KEM-768 only (`call_envelope.rs`,
+            // issue #217): a `rand2`/`rand3` auditor is refused here, before anything is proved.
+            let auditor = auditor.as_deref().map(parse_address_768).transpose()?;
             let (w, path, mut store) = open_wallet(&cli.key)?;
             let pid = Hash::from_hex(&program).context("invalid program id")?;
             // The code and the deploy-time public input, checked against the id before proving.
@@ -3834,13 +3981,17 @@ mod tests {
             tier,
             fri,
             no_submit,
+            out,
             no_wait,
             smallest,
             canonical,
+            cuda,
         }) = cli.cmd
         else {
             panic!("perp prove")
         };
+        assert!(!cuda, "the CPU unless asked (or a CUDA build that sees a GPU)");
+        assert_eq!(out, None, "nothing is written unless asked");
         assert!(!smallest && !canonical, "neither shape flag by default: the chain's pin decides");
         assert_eq!(
             (image, job),
@@ -3848,6 +3999,20 @@ mod tests {
         );
         assert_eq!((tier, fri.as_deref()), (None, Some("production")));
         assert!(!no_submit && !no_wait, "submits and waits by default");
+        // Proving ahead: `--out` writes the transaction instead of submitting it.
+        let ahead = parse(&["perp", "prove", "--image", "e.bin", "--job", "j.json", "--out", "p.tx"]).unwrap();
+        assert!(matches!(ahead.cmd, Cmd::Perp(PerpCmd::Prove { out: Some(ref o), no_submit: false, .. }) if o == Path::new("p.tx")));
+        assert!(parse(&["perp", "prove", "--image", "e.bin", "--job", "j.json", "--out", "p.tx", "--no-submit"]).is_err());
+        // `--cuda` on both paths: submitting, and proving ahead into a file.
+        let gpu = parse(&["perp", "prove", "--image", "e.bin", "--job", "j.json", "--cuda"]).unwrap();
+        assert!(matches!(gpu.cmd, Cmd::Perp(PerpCmd::Prove { cuda: true, out: None, .. })));
+        let gpu_ahead = parse(&["perp", "prove", "--image", "e.bin", "--job", "j.json", "--cuda", "--out", "p.tx"]).unwrap();
+        assert!(matches!(gpu_ahead.cmd, Cmd::Perp(PerpCmd::Prove { cuda: true, out: Some(ref o), .. }) if o == Path::new("p.tx")));
+        let verify = parse(&["perp", "verify-proof", "p.tx", "--job", "j.json"]).unwrap();
+        assert!(matches!(verify.cmd, Cmd::Perp(PerpCmd::VerifyProof { ref file, ref job, keys_dir: None, fri: None }) if file == Path::new("p.tx") && job == Path::new("j.json")));
+        assert!(parse(&["perp", "verify-proof", "p.tx"]).is_err(), "the job is required");
+        let submit = parse(&["perp", "submit-proof", "p.tx"]).unwrap();
+        assert!(matches!(submit.cmd, Cmd::Perp(PerpCmd::SubmitProof { ref file, no_wait: false }) if file == Path::new("p.tx")));
         let argv = [
             "perp",
             "order",
@@ -4577,6 +4742,41 @@ mod tests {
         assert!(resolve_recipient("carol", &c).is_err());
     }
 
+    /// Issue #217: `rand send`, a `randpay:` link and a contact all take a `rand2` (ML-KEM-1024)
+    /// or `rand3` (hybrid) address — the ledger decides at the KEM height whether the chain admits
+    /// it — while a call's auditor stays `rand1`-only, refused by name. `rand address --kem` reads
+    /// the three scheme names and defaults to ML-KEM-768.
+    #[test]
+    fn every_kem_schemes_address_is_a_recipient_and_address_kem_defaults_to_rand1() {
+        let vk = randprotocol_zkvm::notes::SpendKey([21; 8]).viewing_key();
+        let mut c = contacts::Contacts::default();
+        for (name, s) in ["k768", "k1024", "khybrid"].into_iter().zip(KemScheme::ALL) {
+            let a = randprotocol_zkvm::pq_kem::address_of(&vk, s);
+            assert_eq!(resolve_recipient(&a.to_string(), &c).unwrap().0, a, "{s}");
+            assert_eq!(resolve_recipient(&format!("randpay:{a}?amount=1"), &c).unwrap().0, a, "{s}");
+            assert_eq!(parse_address(&a.to_string()).unwrap(), a);
+            assert_eq!(parse_address_768(&a.to_string()).is_ok(), s == KemScheme::MlKem768, "{s}");
+            if s.is_tagged() {
+                let e = format!("{:#}", parse_address_768(&a.to_string()).unwrap_err());
+                assert!(e.contains("auditor must be a rand1"), "{e}");
+            }
+            c.add(name, &a).unwrap();
+            assert_eq!(resolve_recipient(name, &c).unwrap().0, a);
+        }
+        // A prefix that disagrees with its key is not an address, a link or a name.
+        let wrong = randprotocol_zkvm::pq_kem::address_of(&vk, KemScheme::XWingMlKem1024).to_string().replacen("rand3", "rand2", 1);
+        assert!(resolve_recipient(&wrong, &c).is_err());
+        assert_eq!(parse_kem_scheme("ml-kem-768"), Ok(KemScheme::MlKem768));
+        assert_eq!(parse_kem_scheme("ml-kem-1024"), Ok(KemScheme::MlKem1024));
+        assert_eq!(parse_kem_scheme("hybrid"), Ok(KemScheme::XWingMlKem1024));
+        assert_eq!(parse_kem_scheme("x25519-ml-kem-1024"), Ok(KemScheme::XWingMlKem1024));
+        assert!(parse_kem_scheme("ml-kem-512").is_err());
+        let Ok(Cli { cmd: Cmd::Address { kem, .. }, .. }) = Cli::try_parse_from(["rand", "address"]) else { panic!() };
+        assert_eq!(kem, KemScheme::MlKem768, "the default address is rand1");
+        let Ok(Cli { cmd: Cmd::Address { kem, .. }, .. }) = Cli::try_parse_from(["rand", "address", "--kem", "hybrid"]) else { panic!() };
+        assert_eq!(kem, KemScheme::XWingMlKem1024);
+    }
+
     /// Final review B2: the confirmation names a saved contact whichever way its address arrived —
     /// typed by name, pasted bare, or inside a `randpay:` link — and names nobody for an address
     /// that is not saved.
@@ -4588,6 +4788,38 @@ mod tests {
         assert_eq!(resolve_recipient(&a.to_string(), &c).unwrap().2.as_deref(), Some("bob"));
         assert_eq!(resolve_recipient(&format!("randpay:{a}?amount=2"), &c).unwrap().2.as_deref(), Some("bob"));
         assert_eq!(resolve_recipient(&stranger.to_string(), &c).unwrap().2, None);
+    }
+
+    /// `rand perp prove --cuda` on a build without the backend is refused with the message every
+    /// other `--cuda` command gives, before the job is read or the node asked anything (the job
+    /// path does not exist and the RPC port is closed). `--cuda --cpu` is refused on any build.
+    #[tokio::test]
+    async fn perp_prove_cuda_is_refused_before_any_work_on_a_build_without_it() {
+        let prove = |cuda: bool, out: Option<PathBuf>| PerpCmd::Prove {
+            image: "missing.image".into(),
+            job: "missing.json".into(),
+            tier: None,
+            fri: Some("test".into()),
+            no_submit: false,
+            out,
+            no_wait: false,
+            smallest: false,
+            canonical: false,
+            cuda,
+        };
+        let rpc = RpcClient::new("http://127.0.0.1:9".to_string());
+        for out in [None, Some(PathBuf::from("never-written.tx"))] {
+            let both = perp(&rpc, Path::new("k"), prove(true, out.clone()), false, true, "0").await.unwrap_err().to_string();
+            assert!(both.contains("--cuda and --cpu"), "{both}");
+            #[cfg(not(any(feature = "cuda", feature = "mock-cuda")))]
+            {
+                let e = perp(&rpc, Path::new("k"), prove(true, out.clone()), false, false, "0").await.unwrap_err().to_string();
+                assert!(e.contains("built without CUDA support; rebuild with --features cuda"), "{e}");
+            }
+            // Without `--cuda` the same call gets as far as the job file.
+            let e = perp(&rpc, Path::new("k"), prove(false, out), false, true, "0").await.unwrap_err();
+            assert!(format!("{e:#}").contains("missing.json"), "{e:#}");
+        }
     }
 
     /// [`merge_uri`]: a `--flag` and a link's own field agree if both are given, either alone if
@@ -4635,6 +4867,11 @@ mod tests {
         let e = backend_for(true, true).unwrap_err().to_string();
         assert!(e.contains("--cuda and --cpu"), "{e}");
         assert_eq!(backend_for(false, true).unwrap(), Backend::Cpu);
+        #[cfg(not(any(feature = "cuda", feature = "mock-cuda")))]
+        {
+            let e = backend_for(true, false).unwrap_err().to_string();
+            assert!(e.contains("built without CUDA support"), "{e}");
+        }
         // The global `--threads` and `--cpu` parse on every subcommand.
         let cli = Cli::try_parse_from(["rand", "--threads", "3", "--cpu", "address"]).unwrap();
         assert_eq!((cli.threads, cli.cpu), (Some(3), true));

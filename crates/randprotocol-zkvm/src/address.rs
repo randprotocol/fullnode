@@ -67,8 +67,22 @@ pub fn envelope_from_core(e: &Envelope) -> viewing::Envelope {
 /// Seals `note` to `to`, with a copy of `tx_key` wrapped under `sender`'s outgoing viewing key.
 /// `tx_key` must be fresh per envelope — see `viewing::TxKey`'s doc comment for why that
 /// obligation is the wallet's and cannot be enforced here.
+///
+/// Issue #217: an ML-KEM-1024 or X25519+ML-KEM-1024 address (a tagged `kem_ek`) is sealed by
+/// [`crate::pq_kem::seal_as`] in the same layout; an ML-KEM-768 one takes the vendored path, byte
+/// for byte as before.
 pub fn seal_note(sender: &ViewingKey, to: &ShieldedAddress, note: &Note, tx_key: &TxKey) -> Result<Envelope, String> {
+    if is_tagged(to) {
+        return crate::pq_kem::seal_as(randprotocol_core::notes::EnvelopeFormat::Legacy, sender, to, note, tx_key, "");
+    }
     Ok(envelope_to_core(&viewing::Envelope::seal(sender, &to_research(to)?, note, tx_key)))
+}
+
+/// Whether `to`'s `kem_ek` is a tagged scheme's encoding (issue #217) — routed to
+/// [`crate::pq_kem`]. Every 1 184-byte key, and every key no scheme reads, stays on the vendored
+/// path and its errors.
+fn is_tagged(to: &ShieldedAddress) -> bool {
+    to.kem_scheme().is_some_and(|s| s.is_tagged())
 }
 
 /// Seals `note` to `to` in the chain's envelope `format`, with `memo` (empty for none).
@@ -81,6 +95,9 @@ pub fn seal_note_as(
     memo: &str,
 ) -> Result<Envelope, String> {
     use randprotocol_core::notes::EnvelopeFormat;
+    if is_tagged(to) {
+        return crate::pq_kem::seal_as(format, sender, to, note, tx_key, memo);
+    }
     let to = to_research(to)?;
     match format {
         EnvelopeFormat::Legacy if !memo.is_empty() => Err("this chain carries no memo".into()),

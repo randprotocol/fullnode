@@ -932,6 +932,32 @@ impl BridgeState {
         }
     }
 
+    /// Level 3 (issue #214; review of #214): run by `Ledger::close_block` just before
+    /// [`Self::activate_due_rotations`], only from the chain's level-3 height. A due rotation that
+    /// would seat a key below level 3 (`PqPolicy::level3_scheme`) not already active in its role —
+    /// a PQ guardian not in the current set, a pause key other than the current one — is
+    /// **dropped**: the pending row is cleared, the current keys stay, no rotation nonce is spent.
+    /// Such a rotation was accepted before the height, when the rule did not bind; dropping it is
+    /// the only outcome that neither seats a legacy key after the height nor fails a block (a
+    /// finalisation that could fail would halt the chain). The holders see it as a pending key in
+    /// the legacy-key report beforehand, and resubmit with level-3 keys. Returns what it dropped.
+    pub fn drop_due_rotations_below_level3(&mut self, now_secs: u64) -> (bool, bool) {
+        let below = |k: &PublicKey| !k.scheme().is_some_and(crate::pq_policy::PqPolicy::level3_scheme);
+        let due_pq = self.pending_pq.as_ref().is_some_and(|p| {
+            p.effective_at_secs <= now_secs && p.keys.iter().any(|k| below(k) && !self.pq_guardians.contains(k))
+        });
+        if due_pq {
+            self.pending_pq = None;
+        }
+        let due_pause = self.pending_pause.as_ref().is_some_and(|p| {
+            p.effective_at_secs <= now_secs && below(&p.key) && self.pause_key.as_ref() != Some(&p.key)
+        });
+        if due_pause {
+            self.pending_pause = None;
+        }
+        (due_pq, due_pause)
+    }
+
     /// BRG-14: every pending rotation whose `effective_at_secs` is at or before `now_secs` takes
     /// effect — the PQ set is replaced, the pause key is replaced — and each spends one
     /// `rotation_nonce`, exactly as an immediate rotation does when it lands: the pool's stamp

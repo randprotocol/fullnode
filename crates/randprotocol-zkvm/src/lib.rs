@@ -40,6 +40,8 @@ pub mod evm;
 pub mod viewing;
 pub mod ledger;
 pub mod address;
+/// Node-local (not vendored): ML-KEM-1024 and X25519+ML-KEM-1024 addresses and envelopes (issue #217).
+pub mod pq_kem;
 pub mod call_envelope;
 pub mod executor;
 pub mod codec;

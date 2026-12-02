@@ -1,0 +1,36 @@
+# Roll record — v0.8.9, one host at a time (a node-only, same-chain roll; no genesis, no cut).
+#
+# Written by deploy/roll-fleet.sh as the roll ran (audit v14, PROC-751); not written by hand.
+# Every value on a host: line was read from that host by the gate at the time given. Names
+# only: the fleet's addresses are the operator's (the private configuration repository).
+
+release: v0.8.9
+tool: deploy/roll-fleet.sh (7c797926) calling deploy/update-droplet.sh per host
+binary: rand-node sha256 6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586; rand sha256 d02c74c5530810f86c1b76e2b8373df93adb634e0bf4819ddc46b143437c3f71
+authenticated: signed: SHA256SUMS sha256 06130a20f359509832507e5f702d2c0690532e077bce8b4a93f5a66ad2869570, /Users/dendisuhubdy/.rand-chain22/rel-v0.8.9/SHA256SUMS is signed by dendi@randprotocol (1 of the required 1)
+gate: height within 5 of the reference, at least 10 peers, service active, installed rand-node is the release's, reference past its height before the host was stopped; timeout 900 s, poll 10 s
+order: A B C D F LON1 SFO3 TOR1 BLR1 SYD1 ATL1 AMS3 NYC1 NYC2 SFO2 MKC1 MEM1 ARCHIVE E
+skipped: ARCHIVE2 (--skip; not contacted)
+started: 2026-11-29T05:44:04Z
+host: A started=2026-11-29T05:44:06Z updated=2026-11-29T05:44:49Z rejoined=2026-11-29T05:45:07Z polls=2 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=606674 peers=18 ref=E ref-height=606676 ref-height-before=606625
+host: B started=2026-11-29T05:45:08Z updated=2026-11-29T05:45:47Z rejoined=2026-11-29T05:47:18Z polls=7 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=606783 peers=23 ref=E ref-height=606784 ref-height-before=606677
+host: C started=2026-11-29T05:47:20Z updated=2026-11-29T05:48:51Z rejoined=2026-11-29T05:54:24Z polls=22 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=607132 peers=25 ref=E ref-height=607134 ref-height-before=606786
+host: D started=2026-11-29T05:54:25Z updated=2026-11-29T05:55:33Z rejoined=2026-11-29T05:56:22Z polls=4 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=607230 peers=24 ref=E ref-height=607232 ref-height-before=607135
+host: F started=2026-11-29T05:56:24Z updated=2026-11-29T05:57:56Z rejoined=2026-11-29T05:59:23Z polls=6 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=607380 peers=24 ref=E ref-height=607381 ref-height-before=607233
+host: LON1 started=2026-11-29T05:59:25Z updated=2026-11-29T06:00:14Z rejoined=2026-11-29T06:01:05Z polls=4 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=607461 peers=24 ref=E ref-height=607465 ref-height-before=607383
+host: SFO3 started=2026-11-29T06:01:06Z updated=2026-11-29T06:02:33Z rejoined=2026-11-29T06:03:49Z polls=5 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=607599 peers=25 ref=E ref-height=607603 ref-height-before=607466
+host: TOR1 started=2026-11-29T06:03:51Z updated=2026-11-29T06:05:12Z rejoined=2026-11-29T06:06:44Z polls=6 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=607745 peers=25 ref=E ref-height=607746 ref-height-before=607605
+host: BLR1 started=2026-11-29T06:06:46Z updated=2026-11-29T06:07:45Z rejoined=2026-11-29T06:08:56Z polls=5 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=607854 peers=25 ref=E ref-height=607856 ref-height-before=607747
+host: SYD1 started=2026-11-29T06:08:57Z updated=2026-11-29T06:10:19Z rejoined=2026-11-29T06:11:10Z polls=4 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=607968 peers=23 ref=E ref-height=607970 ref-height-before=607858
+host: ATL1 started=2026-11-29T06:11:11Z updated=2026-11-29T06:12:13Z rejoined=2026-11-29T06:13:23Z polls=5 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=608081 peers=22 ref=E ref-height=608083 ref-height-before=607971
+host: AMS3 started=2026-11-29T06:13:25Z updated=2026-11-29T06:14:18Z rejoined=2026-11-29T06:16:11Z polls=8 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=608218 peers=25 ref=E ref-height=608220 ref-height-before=608084
+host: NYC1 started=2026-11-29T06:16:12Z updated=2026-11-29T06:17:19Z rejoined=2026-11-29T06:21:11Z polls=15 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=608462 peers=25 ref=E ref-height=608462 ref-height-before=608221
+host: NYC2 started=2026-11-29T06:21:13Z updated=2026-11-29T06:22:13Z rejoined=2026-11-29T06:24:06Z polls=8 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=608606 peers=23 ref=E ref-height=608608 ref-height-before=608463
+host: SFO2 started=2026-11-29T06:24:08Z updated=2026-11-29T06:25:28Z rejoined=2026-11-29T06:26:38Z polls=5 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=608734 peers=25 ref=E ref-height=608736 ref-height-before=608609
+host: MKC1 started=2026-11-29T06:26:40Z updated=2026-11-29T06:27:54Z rejoined=2026-11-29T06:30:26Z polls=10 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=608920 peers=24 ref=E ref-height=608922 ref-height-before=608738
+host: MEM1 started=2026-11-29T06:30:27Z updated=2026-11-29T06:31:31Z rejoined=2026-11-29T06:33:55Z polls=10 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=609092 peers=25 ref=E ref-height=609094 ref-height-before=608923
+host: ARCHIVE started=2026-11-29T06:33:56Z updated=2026-11-29T06:34:39Z rejoined=NO polls=64 waited=907s last: active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=? peers=? ref=E ref-height=609856 ref-height-before=609095
+result: STOPPED — at ARCHIVE: not back in step after 907 s (active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=? peers=? ref=E ref-height=609856 ref-height-before=609095)
+rolled: 17 of 19
+not-rolled: E
+finished: 2026-11-29T06:49:46Z

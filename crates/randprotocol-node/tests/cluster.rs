@@ -902,6 +902,7 @@ async fn a_build_whose_bundle_guest_differs_from_genesis_refuses_to_start() {
         viewing_open: false,
         datadir: dir.path().to_path_buf(),
         seed: *ks[0].seed(),
+        scheme: ks[0].scheme(),
         listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
         bootstrap: vec![],
         rpc_addr: "127.0.0.1:0".parse().unwrap(),

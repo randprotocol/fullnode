@@ -735,6 +735,7 @@ pub(super) fn validate_aggregate(
     layout: AggregateLayout,
     covered: &[CoveredBundle],
     executor: &dyn ConfidentialExecutor,
+    kem: crate::pq_policy::KemGate,
 ) -> Result<ValidatedAggregate, TxError> {
     // The absolute gate (spec §9), first here as it is in `validate`.
     let Some(cfg) = ledger.aggregation() else { return Err(NOT_AGGREGATION) };
@@ -743,7 +744,7 @@ pub(super) fn validate_aggregate(
     if proof.len() > ledger.max_proof_bytes() {
         return Err(TxError::ProofTooLarge);
     }
-    ledger.check_note_envelope(envelope)?;
+    ledger.check_note_envelope(envelope, kem)?;
     if tx.encoded_len() > ledger.max_aggregate_bytes() {
         return Err(TxError::AggregateTooLarge { size: tx.encoded_len(), max: ledger.max_aggregate_bytes() });
     }
@@ -952,7 +953,8 @@ impl Ledger {
         if proof.len() > self.max_proof_bytes() {
             return Err(TxError::ProofTooLarge);
         }
-        self.check_note_envelope(envelope)?;
+        // Issue #217: a pre-screen of admission, so the KEM activation is the next block's.
+        self.check_note_envelope(envelope, self.kem_gate_for_admission())?;
         if tx.encoded_len() > self.max_aggregate_bytes() {
             return Err(TxError::AggregateTooLarge { size: tx.encoded_len(), max: self.max_aggregate_bytes() });
         }
@@ -999,18 +1001,43 @@ impl Ledger {
     /// The covered-carrying admission of an `Aggregate` (spec §4): `validate_inner`'s action
     /// arm names its refusal because the covered bundles' records live in node storage, so the
     /// node's workers assemble them (spec §3.2's coverability) and come here.
+    ///
+    /// Judged as block apply judges it, at this ledger's height ([`Ledger::kem_gate`]); the
+    /// node's admission on the tip's ledger uses [`Ledger::validate_aggregate_for_admission`].
     pub fn validate_aggregate(
         &self,
         tx: &Transaction,
         covered: &[CoveredBundle],
         executor: &dyn ConfidentialExecutor,
     ) -> Result<ValidatedAggregate, TxError> {
+        self.validate_aggregate_at(tx, covered, executor, self.kem_gate())
+    }
+
+    /// [`Ledger::validate_aggregate`] on the tip's ledger for an aggregate that would land in the
+    /// **next** block: the payout envelope's KEM activation (issue #217) is judged at
+    /// `height + 1`, as [`Ledger::validate_for_admission`] judges every other transaction's.
+    pub fn validate_aggregate_for_admission(
+        &self,
+        tx: &Transaction,
+        covered: &[CoveredBundle],
+        executor: &dyn ConfidentialExecutor,
+    ) -> Result<ValidatedAggregate, TxError> {
+        self.validate_aggregate_at(tx, covered, executor, self.kem_gate_for_admission())
+    }
+
+    fn validate_aggregate_at(
+        &self,
+        tx: &Transaction,
+        covered: &[CoveredBundle],
+        executor: &dyn ConfidentialExecutor,
+        kem: crate::pq_policy::KemGate,
+    ) -> Result<ValidatedAggregate, TxError> {
         let Action::Aggregate { covers, proof, aggregator, nonce, time, r, envelope, signature, payout_total, layout } = &tx.action
         else {
             return Err(NOT_AGGREGATION);
         };
         validate_aggregate(
-            self, tx, covers, aggregator, *nonce, *time, r, envelope, signature, proof, *payout_total, *layout, covered, executor,
+            self, tx, covers, aggregator, *nonce, *time, r, envelope, signature, proof, *payout_total, *layout, covered, executor, kem,
         )
     }
 

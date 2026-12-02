@@ -145,6 +145,7 @@ pub async fn start_one_validator_shaped(edit: impl FnOnce(&mut Genesis)) -> Test
         viewing_open: false,
         datadir: dir.path().to_path_buf(),
         seed: *key.seed(),
+        scheme: key.scheme(),
         listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
         bootstrap: vec![],
         rpc_addr: "127.0.0.1:0".parse().unwrap(),
@@ -245,6 +246,7 @@ async fn serve_genesis_seeded_with(
         viewing: Arc::new(RwLock::new(randprotocol_node::viewing::Registry::default())),
         admission: randprotocol_node::admission::AdmissionBudget::new(randprotocol_node::admission::AdmissionBudget::DEFAULT_MAX),
         scan_leaves: true,
+        perps_engine_v2: gs.ledger.perps_engine_v2().copied(),
     };
     let ws_conns = state.ws_conns.clone();
     let status = state.status.clone();

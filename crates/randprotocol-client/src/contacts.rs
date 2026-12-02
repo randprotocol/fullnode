@@ -45,8 +45,11 @@ impl Contacts {
     }
     pub fn add(&mut self, name: &str, a: &ShieldedAddress) -> Result<()> {
         let lower = name.to_ascii_lowercase();
-        if name.is_empty() || name.chars().count() > 64 || lower.starts_with("rand1") || lower.starts_with("randpay:") {
-            return Err(anyhow!("a contact name is 1-64 characters and cannot start with rand1 or randpay:"));
+        // Issue #217: no name may look like an address of any KEM scheme (`rand1` / `rand2` /
+        // `rand3`) or a link, so `rand send NAME` never has two readings.
+        let address_like = randprotocol_core::notes::ADDRESS_PREFIXES.iter().any(|p| lower.starts_with(p));
+        if name.is_empty() || name.chars().count() > 64 || address_like || lower.starts_with("randpay:") {
+            return Err(anyhow!("a contact name is 1-64 characters and cannot start with rand1, rand2, rand3 or randpay:"));
         }
         if self.entries.contains_key(name) { return Err(anyhow!("a contact named {name} exists")); }
         if let Some(other) = self.name_of(a) { return Err(anyhow!("this address is already saved as {other}")); }
@@ -57,7 +60,7 @@ impl Contacts {
         self.entries.remove(name).map(|_| ()).ok_or_else(|| anyhow!("no contact named {name}"))
     }
     pub fn get(&self, name: &str) -> Option<ShieldedAddress> {
-        self.entries.get(name).and_then(|s| ShieldedAddress::parse(s).ok())
+        self.entries.get(name).and_then(|s| ShieldedAddress::parse_any(s).ok())
     }
     pub fn name_of(&self, a: &ShieldedAddress) -> Option<&str> {
         let s = a.to_string();
@@ -74,7 +77,7 @@ mod tests {
     #[test]
     fn names_that_look_like_addresses_or_links_are_refused() {
         let mut c = Contacts::default();
-        for bad in ["", "rand1abc", "RAND1abc", "randpay:x", "RandPay:x", &"n".repeat(65)] {
+        for bad in ["", "rand1abc", "RAND1abc", "rand2abc", "Rand3x", "randpay:x", "RandPay:x", &"n".repeat(65)] {
             assert!(c.add(bad, &addr()).is_err(), "{bad:?}");
         }
         c.add("alice", &addr()).unwrap();
@@ -98,6 +101,25 @@ mod tests {
         #[cfg(unix)]
         { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600); }
         assert_eq!(Contacts::load(&key).unwrap().get("alice"), Some(a));
+    }
+    /// Issue #217: a contact may be a `rand2` (ML-KEM-1024) or `rand3` (hybrid) address, saved and
+    /// read back under its own prefix.
+    #[test]
+    fn a_contact_may_be_an_address_of_any_kem_scheme() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("w.key.json");
+        let vk = randprotocol_zkvm::notes::SpendKey([3; 8]).viewing_key();
+        let mut c = Contacts::default();
+        for (name, s) in ["a768", "a1024", "ahybrid"].into_iter().zip(randprotocol_core::kem::KemScheme::ALL) {
+            let a = randprotocol_zkvm::pq_kem::address_of(&vk, s);
+            c.add(name, &a).unwrap();
+            assert!(c.entries[name].starts_with(s.address_prefix()));
+        }
+        c.save(&key).unwrap();
+        let back = Contacts::load(&key).unwrap();
+        for (name, s) in ["a768", "a1024", "ahybrid"].into_iter().zip(randprotocol_core::kem::KemScheme::ALL) {
+            assert_eq!(back.get(name), Some(randprotocol_zkvm::pq_kem::address_of(&vk, s)), "{name}");
+        }
     }
     /// A stale `.json.tmp` left world-readable (a crash between write and rename, or a file
     /// someone else made) must not carry its mode into the contacts file.

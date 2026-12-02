@@ -1163,6 +1163,14 @@ same section, and sets `"faucet": true` at the top level:
   height the seven rules of `docs/staking.md`, "Hardening fork", bind for chain 22's genesis hash
   only. **It is a flag day** like the open mint's: every host on v0.8.9 before the height. A host
   still on v0.8.8 there computes another state root at the first faucet mint, and forks off.
+- **Chain 22's perps engine-v2 height (v0.8.10)**: `perps::CHAIN_22_ENGINE_V2_HEIGHT` in
+  `crates/randprotocol-core/src/ledger/perps.rs`, the same kind of build constant. v0.8.10 sets it
+  to **1 000 000** (2026-11-29; the head was about 620 000 at 2026-11-29 10:00Z, about 0.866
+  blocks/s, so around 2026-12-04 12:00Z, after the hardening height). From that height
+  withdrawals drain, the exchange upgrades to engine V2 and deposits become refundable
+  (`docs/perps.md`, "Engine v2 fork"; `docs/releases/v0.8.10.md`). **A flag day**: every host on
+  v0.8.10 before the height; run `deploy/check-perps-v2-preflight.sh` first. A host past the
+  height cannot go back to v0.8.9 on the same datadir.
 
 Like the rest of the section: `rand-node genesis` never writes them, the cut script splices them
 in, and `rand-node init` on the finished file prints the hash that matters. Chain 14 has no

@@ -89,7 +89,9 @@ impl PaymentUri {
             return Err(UriError::Scheme);
         }
         let (addr, query) = rest.split_once('?').unwrap_or((rest, ""));
-        let address = ShieldedAddress::parse(addr).map_err(|e| UriError::Address(e.to_string()))?;
+        // Any KEM scheme's address (`rand1` / `rand2` / `rand3`, issue #217): whether the chain
+        // admits a tagged one yet is the ledger's rule at send time, not the link's.
+        let address = ShieldedAddress::parse_any(addr).map_err(|e| UriError::Address(e.to_string()))?;
         let mut uri = PaymentUri { address, amount: None, asset: None, memo: None };
         for pair in query.split('&').filter(|p| !p.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));

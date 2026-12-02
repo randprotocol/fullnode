@@ -151,6 +151,24 @@ fn with_ledger_patch<R>(patch: fn(&mut crate::ledger::Ledger), f: impl FnOnce() 
     r
 }
 
+/// The scheme policy of a fixture genesis and the scheme of fixture key `i`.
+type PqFixture = (crate::pq_policy::PqPolicy, fn(usize) -> crate::crypto::SigScheme);
+
+thread_local! {
+    /// Crypto agility (issue #213): the scheme policy the fixture genesis is built with and the
+    /// scheme of fixture key `i`. `None`, the default, is this build's policy and Dilithium2
+    /// keys — every other test's fixture byte for byte.
+    static PQ_FIXTURE: std::cell::Cell<Option<PqFixture>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn with_pq<R>(policy: crate::pq_policy::PqPolicy, scheme: fn(usize) -> crate::crypto::SigScheme, f: impl FnOnce() -> R) -> R {
+    PQ_FIXTURE.with(|p| p.set(Some((policy, scheme))));
+    let r = f();
+    PQ_FIXTURE.with(|p| p.set(None));
+    r
+}
+
 fn with_domain<R>(version: u32, f: impl FnOnce() -> R) -> R {
     DOMAIN_VERSION.with(|d| d.set(version));
     let r = f();
@@ -159,7 +177,13 @@ fn with_domain<R>(version: u32, f: impl FnOnce() -> R) -> R {
 }
 
 fn build_with(n: u8, validators: u8, epoch_blocks: u64, all_signers: bool, bridged: bool) -> Sim {
-    let keys: Vec<Keypair> = (1..=n).map(|i| Keypair::from_seed([i; 32]).unwrap()).collect();
+    let pq = PQ_FIXTURE.with(|p| p.get());
+    let keys: Vec<Keypair> = (1..=n)
+        .map(|i| match pq {
+            Some((_, scheme)) => Keypair::from_seed_with(scheme(i as usize - 1), [i; 32]).unwrap(),
+            None => Keypair::from_seed([i; 32]).unwrap(),
+        })
+        .collect();
     let beacon = BEACON.with(|b| b.borrow().clone());
     // A beacon needs the reference-block window, which needs bounded block time (a bridge).
     let bridged = bridged || beacon.is_some();
@@ -261,7 +285,10 @@ fn build_with(n: u8, validators: u8, epoch_blocks: u64, all_signers: bool, bridg
             Some(std::sync::Arc::new(TestSeeds(std::sync::Mutex::new(if held { vec![beacon_seed(&keys[i], i, b.links[i])] } else { Vec::new() }))))
         })
         .collect();
-    let mut gs = genesis.build(&StubExecutor).unwrap();
+    let mut gs = match pq {
+        Some((policy, _)) => genesis.build_with_policy(&StubExecutor, policy).unwrap(),
+        None => genesis.build(&StubExecutor).unwrap(),
+    };
     if let Some(patch) = LEDGER_PATCH.with(|p| p.get()) {
         patch(&mut gs.ledger);
     }
@@ -272,7 +299,7 @@ fn build_with(n: u8, validators: u8, epoch_blocks: u64, all_signers: bool, bridg
     let mut addr_to_idx = BTreeMap::new();
     for (i, k) in keys.iter().enumerate() {
         let signer = if all_signers || i < validators as usize {
-            Some(Keypair::from_seed(*k.seed()).unwrap())
+            Some(Keypair::from_seed_with(k.scheme(), *k.seed()).unwrap())
         } else {
             None
         };
@@ -4455,5 +4482,291 @@ fn four_validators_cross_the_hardening_height_and_agree_on_every_state_root() {
                 }
             }
         })
+    });
+}
+
+// ── The perps engine-v2 fork (monorepo #103 #104 #105 #107 #110): four replicas across it ──────
+
+/// The height the engine-v2 fork activates at in the simulation below.
+const ENGINE_V2_H: u64 = 5;
+
+/// The fixture ledger with a perps market and the engine-v2 fork scheduled at [`ENGINE_V2_H`].
+fn engine_v2_fixture(l: &mut crate::ledger::Ledger) {
+    l.set_perps(Some(crate::ledger::perps::Perps::from_config(&crate::ledger::perps::tests::sample_config())));
+    l.set_perps_engine_v2(Some(crate::ledger::perps::EngineV2Fork {
+        fork_height: ENGINE_V2_H,
+        hc: crate::ledger::perps::ENGINE_V2_HC,
+        program_log_height: crate::ledger::perps::ENGINE_V2_PROGRAM_LOG_HEIGHT,
+        heartbeat_move_bps: crate::ledger::perps::ENGINE_V2_HEARTBEAT_MOVE_BPS,
+        heartbeat_min_heights: crate::ledger::perps::ENGINE_V2_HEARTBEAT_MIN_HEIGHTS,
+    }));
+}
+
+/// The trader in the simulation below.
+fn engine_v2_trader() -> Keypair {
+    Keypair::from_seed([77; 32]).unwrap()
+}
+
+/// What is offered to the block on top of `tip`: two oracle submissions, a plain deposit and a
+/// refundable one by the same trader, and (from the fork height on) its withdrawal request.
+fn engine_v2_candidates(keys: &[Keypair], tip: &crate::ledger::Ledger) -> Vec<Transaction> {
+    use crate::types::Action as TxAction;
+    let h = tip.height() + 1;
+    let n = h as u32;
+    let turn = |i: u64| &keys[(i % keys.len() as u64) as usize];
+    let trader = engine_v2_trader();
+    let sign = |unsigned: TxAction, key: &Keypair| {
+        let message = Transaction::perp_sign_message(tip.binding_domain(), 1, &unsigned).expect("a signed perp action");
+        let sig = key.sign(message.as_bytes());
+        let mut a = unsigned;
+        match &mut a {
+            TxAction::PerpOracle { signature, .. } | TxAction::PerpWithdraw { signature, .. } => *signature = sig,
+            _ => unreachable!(),
+        }
+        Transaction { chain_id: 1, bundle: None, action: a }
+    };
+    let oracle = |key: &Keypair, price: u64| {
+        let prices = vec![crate::ledger::perps::PerpPrice { market: 0, price }];
+        sign(TxAction::PerpOracle { validator: key.public_key().clone(), prices, nonce: h, signature: crate::crypto::Signature::empty() }, key)
+    };
+    let recipient = crate::notes::ShieldedAddress { pk: [4; 8], kem_ek: vec![6; crate::notes::KEM_EK_BYTES] };
+    let deposit = |action: TxAction, seed: u32| {
+        let mut b = crate::Bundle {
+            anchor: tip.root(),
+            nullifiers: crate::notes::pad4([[seed; 8], [seed + 1; 8]]),
+            commitments: crate::notes::pad4([[seed + 2; 8], [seed + 3; 8]]),
+            fee: crate::gas::fee_floor(&action),
+            burn_a: 0,
+            burn_r: 1_000_000,
+            burn_asset: 0,
+            time: tip.height() as u32,
+            envelopes: [env(), env(), env(), env()],
+            proof: vec![],
+            auth_commit: [0; 8],
+            auth_proof: Vec::new(),
+        };
+        let d = StubExecutor.bundle_digest(&b.digest_input());
+        b.proof = StubExecutor::make_bundle_proof(&tip.hc_bundle(), &d, &[0; 8]);
+        StubExecutor::bound(Transaction::shielded(1, b, action))
+    };
+    let plain = deposit(TxAction::PerpDeposit { trading_key: trader.public_key().clone() }, 60_000 + 10 * n);
+    let refundable = deposit(
+        TxAction::PerpDepositRefundable {
+            // A fresh key each block: a key holds at most one pending refund (H1), and nothing
+            // here proves a window.
+            trading_key: Keypair::from_seed([100 + n as u8; 32]).unwrap().public_key().clone(),
+            recipient: recipient.clone(),
+            r: [1_000 + n; 8],
+            time: tip.height() as u32,
+            envelope: env(),
+        },
+        70_000 + 10 * n,
+    );
+    let mut out = vec![oracle(turn(h), 100 + h), oracle(turn(h + 1), 200 + h), plain, refundable];
+    if h >= ENGINE_V2_H {
+        out.push(sign(
+            TxAction::PerpWithdraw {
+                account: crate::ledger::perps::account_id(trader.public_key()),
+                nonce: 1,
+                amount: 5,
+                recipient,
+                r: [9; 8],
+                time: tip.height() as u32,
+                envelope: env(),
+                signature: crate::crypto::Signature::empty(),
+            },
+            &trader,
+        ));
+    }
+    out
+}
+
+/// Four validators cross the engine-v2 fork height. Every block is offered both deposit forms,
+/// and from the height on a withdrawal request. Every replica commits the same chain, each
+/// replays from genesis to the header's state roots, and the roots agree on all four. The fork
+/// is visible in the chain: below the upgrade every block carries the plain deposit and none the
+/// refundable one, from the upgrade block (H + 1: nothing was pending at H) the reverse; block H
+/// (the drain) carries no withdrawal, the upgrade block does; the upgrade is recorded once. A
+/// replica without the fork follows the chain to H − 1 and refuses block H on the state root.
+#[test]
+fn four_validators_cross_the_engine_v2_fork_and_agree_on_every_state_root() {
+    with_ledger_patch(engine_v2_fixture, || {
+        let mut sim = setup(4, 4);
+        let want = ENGINE_V2_H + 4;
+        for _ in 0..120 {
+            if sim.committed.iter().all(|c| c.len() as u64 >= want) {
+                break;
+            }
+            let txs = match (0..sim.nodes.len()).find(|i| sim.pending_propose[*i].is_some()) {
+                Some(i) => {
+                    let tip = sim.nodes[i].tip_ledger().clone();
+                    engine_v2_candidates(&sim.keys, &tip)
+                }
+                None => Vec::new(),
+            };
+            sim.step(txs);
+        }
+        sim.assert_consistent();
+        assert!(sim.committed.iter().all(|c| c.len() as u64 >= want), "every replica committed past the height");
+        let has = |b: &Block, f: fn(&crate::types::Action) -> bool| b.transactions.iter().any(|t| f(&t.action));
+        let plain = |a: &crate::types::Action| matches!(a, crate::types::Action::PerpDeposit { .. });
+        let refundable = |a: &crate::types::Action| matches!(a, crate::types::Action::PerpDepositRefundable { .. });
+        let withdraw = |a: &crate::types::Action| matches!(a, crate::types::Action::PerpWithdraw { .. });
+        let upgrade = ENGINE_V2_H + 1;
+        let mut roots: Vec<BTreeMap<u64, Hash>> = Vec::new();
+        for (i, chain) in sim.committed.iter().enumerate() {
+            let mut l = sim.gs.ledger.clone();
+            let mut by_height = BTreeMap::new();
+            let mut upgrades = 0;
+            for cb in chain {
+                let h = cb.block.height();
+                l.apply_block(&cb.block, &StubExecutor).unwrap_or_else(|e| panic!("replica {i}: block {h} does not replay: {e}"));
+                assert_eq!(l.state_root(), cb.block.header.state_root, "replica {i}, block {h}");
+                by_height.insert(h, l.state_root());
+                let p = l.perps().unwrap();
+                assert_eq!(p.engine_v2_state().is_some(), h >= ENGINE_V2_H, "block {h}: the fork's state from H");
+                assert_eq!(has(&cb.block, plain), h < upgrade, "block {h}: the plain deposit until the upgrade");
+                assert_eq!(has(&cb.block, refundable), h >= upgrade, "block {h}: the refundable deposit from it");
+                if h <= ENGINE_V2_H {
+                    assert!(!has(&cb.block, withdraw), "block {h}: no withdrawal in the drain");
+                }
+                if h == upgrade {
+                    assert!(has(&cb.block, withdraw), "the upgrade block takes the withdrawal");
+                }
+                if let Some(words) = p.last_block_words().map(|(_, w)| w.to_vec()) {
+                    if words.first() == Some(&6) {
+                        upgrades += 1;
+                        assert_eq!(h, upgrade, "the Upgrade opens the upgrade block");
+                    }
+                }
+            }
+            assert_eq!(upgrades, 1, "replica {i}: the Upgrade recorded once");
+            assert_eq!(l.perps().unwrap().upgraded_height(), Some(upgrade));
+            assert_eq!(sim.nodes[i].committed_ledger().state_root(), l.state_root(), "replica {i}'s own committed state is the replay's");
+            roots.push(by_height);
+        }
+        for h in 1..=want {
+            for (i, r) in roots.iter().enumerate() {
+                assert_eq!(r[&h], roots[0][&h], "replica {i} at height {h}");
+            }
+        }
+        // A replica on a build without the fork: the same chain, up to and not including H.
+        let mut old = sim.gs.ledger.clone();
+        old.set_perps_engine_v2(None);
+        for cb in &sim.committed[0] {
+            let h = cb.block.height();
+            let applied = old.apply_block(&cb.block, &StubExecutor);
+            if h < ENGINE_V2_H {
+                applied.unwrap_or_else(|e| panic!("below the height the old rules agree: block {h}: {e}"));
+            } else {
+                assert!(matches!(applied, Err(crate::ledger::BlockError::StateRootMismatch { .. })), "block {h}: {applied:?}");
+                break;
+            }
+        }
+    });
+}
+
+// ── crypto agility (issue #213) ─────────────────────────────────────────────────────────────
+
+/// Validators 0 and 1 hold Dilithium2 keys, 2 and 3 ML-DSA-65 keys.
+fn mixed_schemes(i: usize) -> crate::crypto::SigScheme {
+    if i < 2 {
+        crate::crypto::SigScheme::Dilithium2
+    } else {
+        crate::crypto::SigScheme::MlDsa65
+    }
+}
+
+/// A devnet activated at genesis: a validator set of two Dilithium2 and two ML-DSA-65 keys
+/// proposes, votes and commits, every certificate's votes are of both schemes, and each verifies
+/// as a whole against the set — and a faucet mint signed by an ML-DSA-65 validator applies.
+#[test]
+fn a_mixed_dilithium2_and_ml_dsa_65_set_forms_valid_qcs_when_activated() {
+    use crate::crypto::SigScheme;
+    with_pq(crate::pq_policy::PqPolicy::with_activation(Some(0)), mixed_schemes, || {
+        let mut sim = setup(4, 4);
+        let schemes: Vec<_> = sim.keys.iter().map(|k| k.public_key().scheme().unwrap()).collect();
+        assert_eq!(schemes, [SigScheme::Dilithium2, SigScheme::Dilithium2, SigScheme::MlDsa65, SigScheme::MlDsa65]);
+        let tx = mint(&Keypair::from_seed_with(SigScheme::MlDsa65, *sim.keys[2].seed()).unwrap(), 5);
+        sim.step(vec![tx.clone()]);
+        for _ in 0..8 {
+            sim.step(vec![]);
+        }
+        sim.assert_consistent();
+        assert!(sim.committed[0].len() >= 4, "committed {}", sim.committed[0].len());
+        let domain = sim.domain();
+        let mut mixed = 0;
+        for cb in &sim.committed[0] {
+            assert!(cb.qc.verify(&domain, &sim.gs.validators), "every certificate verifies");
+            let qc_schemes: std::collections::BTreeSet<_> = cb.qc.votes.iter().filter_map(|v| v.signature.scheme()).collect();
+            if qc_schemes.len() == 2 {
+                mixed += 1;
+            }
+        }
+        assert!(mixed > 0, "a quorum of 3 of 4 holds both schemes");
+        assert!(
+            sim.committed[0].iter().any(|cb| cb.block.transactions.iter().any(|t| t.hash() == tx.hash())),
+            "the ML-DSA-65 validator's mint is committed"
+        );
+    });
+}
+
+/// A replica holds every consensus message to the scheme policy before its signature: under an
+/// unscheduled policy an ML-DSA-65 key's vote and new-view are refused (`BadVote`,
+/// `BadNewView`), and the gossip precheck rejects them, even from a key whose signature verifies.
+#[test]
+fn an_ml_dsa_vote_is_refused_before_activation() {
+    use crate::crypto::SigScheme;
+    let mut sim = setup(4, 4);
+    for _ in 0..2 {
+        sim.step(vec![]);
+    }
+    let hs = &mut sim.nodes[0];
+    let pq = Keypair::from_seed_with(SigScheme::MlDsa65, [1; 32]).unwrap();
+    let qc = hs.high_qc().clone();
+    let vote = crate::types::Vote::sign(&sim.gs.signing_domain(), qc.view + 1, qc.block_hash, &pq);
+    assert!(vote.verify(&sim.gs.signing_domain()), "the signature itself is good");
+    assert_eq!(
+        hs.precheck_gossip(&ConsensusMessage::Vote(vote.clone())),
+        GossipPrecheck::Reject("vote with a malformed key or signature")
+    );
+    let nv = NewView::sign(&sim.gs.signing_domain(), hs.view() + 1, qc, &pq);
+    assert!(matches!(hs.precheck_gossip(&ConsensusMessage::NewView(nv)), GossipPrecheck::Reject(_)));
+    assert!(!hs.validator_scheme_allowed(&vote.voter, &vote.signature));
+    let legacy = &sim.keys[1];
+    let ok = crate::types::Vote::sign(&sim.gs.signing_domain(), 9, Hash([1; 32]), legacy);
+    assert!(hs.validator_scheme_allowed(&ok.voter, &ok.signature));
+}
+
+/// Ledger validity holds every transaction to the policy at the block's height, ahead of any
+/// signature work: a faucet mint by an ML-DSA-65 validator of the activated fixture is refused
+/// `SchemeNotAllowed` by the same ledger under an unscheduled policy and in the block before a
+/// scheduled height, and admitted from the height on.
+#[test]
+fn ledger_validity_applies_the_scheme_policy_at_the_block_height() {
+    use crate::crypto::SigScheme;
+    use crate::pq_policy::{KeyRole, PqPolicy, PqPolicyError};
+    with_pq(PqPolicy::with_activation(Some(0)), mixed_schemes, || {
+        let sim = setup(4, 4);
+        let minter = Keypair::from_seed_with(SigScheme::MlDsa65, *sim.keys[3].seed()).unwrap();
+        let tx = mint(&minter, 7);
+        let mut l = sim.gs.ledger.clone();
+        l.set_height(1);
+        assert_eq!(l.validate(&tx, &StubExecutor), Ok(()), "active from genesis");
+        let refused = |l: &crate::ledger::Ledger| match l.validate(&tx, &StubExecutor) {
+            Err(crate::ledger::TxError::SchemeNotAllowed(PqPolicyError::NotAllowed { role, scheme, .. })) => (role, scheme),
+            other => panic!("{other:?}"),
+        };
+        l.set_pq_policy(PqPolicy::with_activation(None));
+        assert_eq!(refused(&l), (KeyRole::Validator, SigScheme::MlDsa65));
+        l.set_pq_policy(PqPolicy::with_activation(Some(5)));
+        l.set_height(4);
+        assert_eq!(refused(&l), (KeyRole::Validator, SigScheme::MlDsa65));
+        l.set_height(5);
+        assert_eq!(l.validate(&tx, &StubExecutor), Ok(()), "the block at the height");
+        // The Dilithium2 validators' mints are valid under every policy.
+        let legacy = mint(&Keypair::from_seed(*sim.keys[0].seed()).unwrap(), 8);
+        l.set_pq_policy(PqPolicy::with_activation(None));
+        assert_eq!(l.validate(&legacy, &StubExecutor), Ok(()));
     });
 }

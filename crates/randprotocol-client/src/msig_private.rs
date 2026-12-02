@@ -16,7 +16,7 @@
 
 use crate::wallet::{self, AuthWitness, DummySender, NoteStore, Plan, Prepared, Proving, Spend, Wallet};
 use crate::RpcClient;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use randprotocol_core::ledger::multisig::Account;
 use randprotocol_core::notes::{word8_from_hex, word8_to_hex, ShieldedAddress, Word8};
 use randprotocol_core::{Action, BindingDomain, Hash, Keypair, PublicKey, Signature, Transaction};
@@ -303,6 +303,11 @@ pub fn sign(
     expect_to: &[randprotocol_msig::ExpectedRecipient],
     max_fee: Option<u64>,
 ) -> Result<(Share, Vec<String>)> {
+    // The msauth guest verifies Dilithium2 only (issue #213/#214): the pure signer re-derives a
+    // Dilithium2 key from the seed, so a key file of another scheme would sign as an unrelated key.
+    if !key.scheme().is_legacy() {
+        bail!("a private multisig signer key is Dilithium2; this key file is {}", key.scheme());
+    }
     // The policy's JSON carries `msk`: wiped when dropped.
     let (proposal, policy) = (json(proposal), zeroize::Zeroizing::new(json(&policy.pure())));
     let shown = pure::check_proposal_expecting_addresses(&proposal, &policy, expect_to)?.lines();
@@ -529,6 +534,11 @@ mod tests {
         assert_eq!(share.to_string().parse::<Share>().unwrap().index, 2, "index:hex round-trips");
         // A key outside the policy is refused.
         assert!(sign(&prop, &p, &Keypair::from_seed([9; 32]).unwrap(), &[], Some(randprotocol_msig::DEFAULT_MAX_FEE)).is_err());
+        // Issue #214: an ML-DSA key file with a policy signer's seed is refused by name, never
+        // signed with as the Dilithium2 key that seed also derives.
+        let pq = Keypair::from_seed_with(randprotocol_core::crypto::SigScheme::MlDsa65, *k[2].seed()).unwrap();
+        let e = sign(&prop, &p, &pq, &[], Some(randprotocol_msig::DEFAULT_MAX_FEE)).unwrap_err().to_string();
+        assert!(e.contains("is Dilithium2; this key file is ml-dsa-65"), "{e}");
         // A tampered transaction (its binding moves) is refused.
         let mut bad = prop.clone();
         let mut tx = Transaction::decode(&hex::decode(&bad.tx).unwrap()).unwrap();
@@ -573,7 +583,7 @@ mod tests {
         let b = tx.bundle.as_ref().unwrap();
         for (slot, env) in b.envelopes.iter().enumerate() {
             let env = randprotocol_zkvm::address::envelope_from_core(env);
-            assert!(env.open_as_sender_with(b.commitments[slot], &w.scan_key).is_some(), "slot {slot} opens as sender");
+            assert!(env.open_as_sender_with(b.commitments[slot], w.scan_key()).is_some(), "slot {slot} opens as sender");
         }
         // Audit v14, VK-751: each output's creator field is the account's own `pk` — the bundle
         // is the account's spend, built over the account's `nk` — so under the account's viewing
@@ -581,7 +591,7 @@ mod tests {
         // change is the account's own, and the dummies are skipped as dummies.
         let found: Vec<crate::wallet::Found> = b.commitments.iter().zip(&b.envelopes).map(|(cm, e)| crate::wallet::classify(&w, *cm, e)).collect();
         for (slot, (cm, e)) in b.commitments.iter().zip(&b.envelopes).enumerate() {
-            let (_, note) = randprotocol_zkvm::address::envelope_from_core(e).open_as_sender_with(*cm, &w.scan_key).unwrap();
+            let (_, note) = randprotocol_zkvm::address::envelope_from_core(e).open_as_sender_with(*cm, w.scan_key()).unwrap();
             assert_eq!(note.from, w.vk.pk(), "slot {slot}: created by the account");
         }
         assert_eq!(found.iter().filter(|f| matches!(f, crate::wallet::Found::Sent(n, _) if n.pk != w.vk.pk() && n.amount > 0)).count(), 1, "{found:?}");
@@ -730,7 +740,7 @@ pub(crate) mod tests_support {
         let mut tx = Transaction::decode(&hex::decode(tx_hex).unwrap()).unwrap();
         let b = tx.bundle.as_mut().unwrap();
         let (_, note) = randprotocol_zkvm::address::envelope_from_core(&b.envelopes[3])
-            .open_as_sender_with(b.commitments[3], &account.scan_key)
+            .open_as_sender_with(b.commitments[3], account.scan_key())
             .expect("slot 3 opens before the edit");
         assert_eq!(note.pk, account.vk.pk(), "slot 3 is the change, the account's own");
         let throwaway = randprotocol_zkvm::notes::SpendKey::random().viewing_key();

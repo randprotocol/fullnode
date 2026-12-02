@@ -663,6 +663,33 @@ quorum of fresh oracle stake behind a price (`docs/perps.md`). `max_block_inputs
 inputs one block records and `min_deposit` (a decimal string, `"0"` for no floor) the smallest
 deposit. This is what `perp-prover` and the trading site poll. On the public listener.
 
+**Engine v2 fork** (`docs/perps.md`, "Engine v2 fork"). On a chain that runs the fork, and only
+there, five more fields follow (every other chain's answer is unchanged):
+
+```json
+{ "engine_v2": { "hc": "<64 hex>", "fork_height": 940000, "program_log_height": 14,
+                 "heartbeat_move_bps": 62, "heartbeat_min_heights": 10 },
+  "upgraded_height": 940012,
+  "withdrawals_paused": false,
+  "marks": [{ "market": 0, "mark": "64250000000", "priced": true }],
+  "pending_refunds": 0 }
+```
+
+`engine_v2.hc` is the V2 image's commitment: a state proof whose `to_height` is at or above
+`fork_height` is verified against it (and `program_log_height` is its pinned program height);
+below it, against `engine_hc`. `upgraded_height` is the block that records the `Upgrade` input,
+`null` until the ledger fixes it. It is reported from the close of the block before the upgrade
+block: once block `h − 1` is closed, the head answers `upgraded_height: h` although `h` is not yet
+a block (its first input will be the `Upgrade`). From `h` on a
+deposit must be `PerpDepositRefundable` (tag 48) and a plain `PerpDeposit` is refused.
+`withdrawals_paused` is `true` while the next block is in the drain (at or past `fork_height`,
+no upgrade yet), when withdrawal requests are refused `UpgradePending`. `marks` is the engine's
+applied mark per market as the ledger mirrors it (the median before the upgrade, the circuit
+breaker's mark after it; `"0"` / `false` before the fork height), a decimal string. `pending_refunds` is the count of refundable deposits no
+state proof has covered yet; together with `pending_withdrawals` they share the cap of 8, of which
+refunds take at most 4, and an account has at most one refund pending (`docs/perps.md`, the
+pending rule).
+
 ### `rand_getPerpAccount`
 Params: `[account]`, the id as 64 hex (with or without `0x`). Result, one trading account:
 
@@ -1869,6 +1896,31 @@ Errors: `-32602` for `to` below `from`, or a range of more than 64 views. The co
 before any allocation, so `[0, u64::MAX]` is refused on the count rather than an attempt to
 collect the range first.
 
+### `rand_getPqLegacyKeys`
+Params: `[]`. Operator listener only (not in the public allow-list). Result, at the tip (issue
+#214, [`docs/pq-schemes.md`](pq-schemes.md#level-3-issue-214)):
+```json
+{ "height": 912345, "agility_height": null, "level3_height": null, "level3_active": false,
+  "hybrid_height": null, "hybrid_active": false,
+  "custody_accounts": ["51d02a90…439a"],
+  "keys": [ { "role": "Validator", "holder": "2nRdFC…", "scheme": "dilithium2", "needs": "level3", "pending": false },
+            { "role": "Guardian", "holder": "guardian 0", "scheme": "dilithium2", "needs": "level3", "pending": false },
+            { "role": "PauseKey", "holder": "pause key", "scheme": "dilithium2", "needs": "level3", "pending": false },
+            { "role": "CustodySigner", "holder": "51d02a90…439a signer 0", "scheme": "dilithium2", "needs": "level3", "pending": false },
+            { "role": "Guardian", "holder": "pending guardian 0", "scheme": "dilithium2", "needs": "level3", "pending": true } ] }
+```
+`keys` lists every key still holding a level-3 role with a scheme below ML-DSA-65 (`dilithium2`,
+`ml-dsa-44`, or `unknown` for bytes of no scheme): registered validators with stake bonded or
+unbonding, the current PQ guardians and pause key, and the current signers of each custody account
+that exists — then, with `"pending": true`, the keys of PQ-set and pause-key rotations accepted
+and not yet in effect. Nothing refuses the active ones; from `level3_height` only *new* keys in
+these roles must be ML-DSA-65 or ML-DSA-87, and a pending rotation that comes due at or after it
+with a key below level 3 is dropped, not seated. The heights are `null` while unscheduled (every
+chain today). `needs` is `"level3"` for those. Once `hybrid_height` is scheduled (issue #216,
+[`docs/pq-schemes.md`](pq-schemes.md#custody-hybrid-issue-216)), every guardian, pause and
+custody key that is not `hybrid-ml-dsa-65-slh-dsa-128s` is listed as well, with
+`"needs": "hybrid"`; `hybrid_active` is whether the tip is at or past it.
+
 ### `rand_getMempoolInfo`
 Params: `[]`. Result:
 ```json
@@ -2191,6 +2243,26 @@ inputs, fetches the anchor and the witnesses, proves the bundle, seals all four 
 the proof's published digest against the one it computed before it submits anything.
 
 ## Changelog
+
+### v0.8.10 — chain 22's perps engine-v2 fork at block 1 000 000 (monorepo #103, #104, #105, #107, #110)
+
+- `rand_getPerps` adds `engine_v2`, `upgraded_height`, `withdrawals_paused`, `marks` and
+  `pending_refunds` on a chain that runs the fork (chain 22, from v0.8.10: present from the
+  release on, with `fork_height` 1 000 000); absent everywhere else.
+- New transaction `PerpDepositRefundable` (action tag 48): `rand_sendTransaction` and
+  `rand_getTransaction` (`kind: "perp_deposit_refundable"`, with `trading_key`, `account`,
+  `recipient`, `time`; the envelope is not rendered).
+- New refusals, all non-permanent: `UpgradePending` (a withdrawal request in the drain),
+  `RefundableDepositRequired` (a plain deposit after the upgrade), `RefundableDepositEarly` (a
+  refundable deposit before it, or on a chain without the fork), `TooManyRefunds` (4 refunds
+  already pending), `RefundPending` (the account already has one pending).
+
+### Unreleased — `rand_getPqLegacyKeys` (issue #214)
+
+- New operator-side method `rand_getPqLegacyKeys`: the legacy keys still holding validator, PQ
+  guardian, pause-key or custody-signer roles, with the scheme policy's heights. Keys, signatures
+  and addresses in every other answer may be the tagged ML-DSA encoding once a chain activates it
+  (`docs/pq-schemes.md`); nothing changes on chain 22 while the heights are unset.
 
 ### v0.8.9 — chain 22's hardening fork at block 900 000; `rand_mint` answers direct loopback callers only; `bridge_attest` renders its source and sequence (monorepo #93, #94, #98, #100, #97)
 

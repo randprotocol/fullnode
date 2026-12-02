@@ -9,7 +9,7 @@ members = ["crates/randprotocol-core", "crates/randprotocol-zkvm", "crates/randp
 exclude = ["vendor/circuits/evm-core", "vendor/circuits/sbpf-core", "vendor/circuits/dilithium-core"]
 
 [workspace.package]
-version = "0.8.9"
+version = "0.8.10"
 edition = "2021"
 license = "GPL-3.0-only"
 authors = ["RandProtocol Contributors"]
@@ -31,6 +31,11 @@ rand = "0.8"
 zeroize = "1"
 k256 = { version = "0.14", features = ["ecdsa"] }
 sha3 = "0.10"
+# FIPS 205 SLH-DSA for the custody hybrid (issue #216): RustCrypto's crate, pinned exactly (a
+# release candidate: every 0.2 release so far is one; 0.1.0 predates the context API). Its
+# dependencies (sha2/sha3 0.11, digest 0.11, hybrid-array 0.4, signature 3, pkcs8 0.11) are the
+# RustCrypto generation k256 0.14 already brought in, so it adds no other crate.
+slh-dsa = { version = "=0.2.0-rc.5", default-features = false, features = ["alloc", "zeroize"] }
 
 # serialization
 serde = { version = "1.0", features = ["derive"] }

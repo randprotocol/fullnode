@@ -61,3 +61,25 @@ fn the_chain22_files_regenerate_byte_for_byte() {
         assert_eq!(blob, std::fs::read(keys_dir().join(&name)).unwrap(), "{name}");
     }
 }
+
+/// Engine v2 fork: the pinned keys are shape-only, so the four chain-22 files serve the V2 image
+/// as they serve V1. A key is built from the profile and the shape alone (`perp_vk::blob` takes
+/// no program and no hc; the verifier checks `hc` against the proof's public values, M3.4), and
+/// the shape names the program only by its log height — 14 for both images. So the chain-22
+/// shapes, file names and pins are exactly the V2 image's, and no new key is needed.
+#[test]
+fn the_chain22_keys_are_shape_only_and_cover_the_engine_v2_image() {
+    let blob: fn(FriProfile, &randprotocol_core::confidential::ProofShape) -> Result<Vec<u8>, String> = perp_vk::blob;
+    let _ = blob;
+    assert_eq!(
+        randprotocol_core::ledger::perps::ENGINE_V2_PROGRAM_LOG_HEIGHT,
+        perp_vk::CHAIN22_ENGINE_PROGRAM_LOG_HEIGHT,
+        "the V2 image has the pinned program height"
+    );
+    let v2_shapes = randprotocol_core::ledger::perps::canonical_state_proof_shapes(
+        perp_vk::CHAIN22_MAX_TIER,
+        randprotocol_core::ledger::perps::ENGINE_V2_PROGRAM_LOG_HEIGHT,
+        perp_vk::CHAIN22_MAX_WINDOW_BLOCKS,
+    );
+    assert_eq!(v2_shapes, perp_vk::chain22_shapes(), "the V2 image's canonical shapes are the pinned ones");
+}

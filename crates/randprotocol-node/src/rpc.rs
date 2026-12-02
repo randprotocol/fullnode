@@ -51,7 +51,10 @@ const MAX_BATCH: usize = 20;
 
 /// The longest string any RPC parameter may offer as a shielded address (spec ruling 3). See
 /// `parse_shielded` for why this is checked before the address is parsed rather than after.
-const MAX_ADDRESS_CHARS: usize = 2000;
+///
+/// Issue #217: 2 400, up from 2 000, so the hybrid address fits — 2 236 characters for 32 + 1 601
+/// bytes (ML-KEM-1024: 2 192; ML-KEM-768: 1 666).
+const MAX_ADDRESS_CHARS: usize = 2400;
 
 /// The most receipts one `rand_getReceipts` page may return; an out-of-range `limit` is clamped
 /// to it rather than refused.
@@ -518,6 +521,8 @@ pub enum NodeCommand {
     /// The leader of each view in `views`, under the current validator set, for
     /// `rand_getProposer`. `epoch` is the tip's epoch, the same for every view in the answer.
     Proposer { views: Vec<u64>, reply: oneshot::Sender<(u64, Vec<randprotocol_core::Address>)> },
+    /// Issue #214: the legacy keys holding level-3 roles at the tip (`rand_getPqLegacyKeys`).
+    PqLegacyKeys { reply: oneshot::Sender<randprotocol_core::pq_policy::LegacyKeyReport> },
 }
 
 /// The most hashes one `rand_getTransactionStatus` call may ask about.
@@ -692,6 +697,9 @@ pub struct RpcState {
     /// default so those wallets keep working; `--disable-scan-leaves` turns it off, and the plan
     /// is to flip the default at the next minor (`docs/rpc.md`, `rand_getScanLeaves`).
     pub scan_leaves: bool,
+    /// The perps engine-v2 fork this chain runs (`perps::ENGINE_V2_ACTIVATIONS` or the genesis
+    /// section's), for `rand_getPerps.engine_v2`; `None` on every chain without one.
+    pub perps_engine_v2: Option<randprotocol_core::ledger::perps::EngineV2Fork>,
 }
 
 impl RpcState {
@@ -1764,7 +1772,9 @@ fn parse_hash(params: &Value, idx: usize) -> Result<Hash, RpcError> {
 /// string before it ever looks at the decoded length, and base58 decoding is quadratic in the
 /// input. This runs on a tokio worker shared with the node loop, so an unbounded parameter would
 /// let one request stall consensus. A real address is `rand1` plus ~1663 base58 characters
-/// (32-byte `pk` + a 1184-byte ML-KEM-768 encapsulation key), so 2000 is generous.
+/// (32-byte `pk` + a 1184-byte ML-KEM-768 encapsulation key), and 2 236 for the largest KEM
+/// scheme's (issue #217), so 2 400 is enough. Every KEM scheme's address parses
+/// (`ShieldedAddress::parse_any`); whether the chain admits it yet is the ledger's rule.
 fn parse_shielded(params: &Value, idx: usize) -> Result<ShieldedAddress, RpcError> {
     let s: String = param(params, idx, "address")?;
     if s.len() > MAX_ADDRESS_CHARS {
@@ -1773,7 +1783,7 @@ fn parse_shielded(params: &Value, idx: usize) -> Result<ShieldedAddress, RpcErro
             s.len()
         )));
     }
-    ShieldedAddress::parse(&s).map_err(|e| RpcError::invalid_params(format!("address: {e}")))
+    ShieldedAddress::parse_any(&s).map_err(|e| RpcError::invalid_params(format!("address: {e}")))
 }
 
 /// #152: a hex body, with or without `0x` — `rand_sendTransaction`'s transaction, 5.8 MB of hex for a
@@ -2804,6 +2814,12 @@ fn tx_json_with(
             "kind": "perp_deposit", "trading_key": trading_key.to_hex(),
             "account": word8_to_hex(&randprotocol_core::ledger::perps::account_id(trading_key)),
         }),
+        // Engine v2 fork: the deposit, and where its refund would be paid (a withdrawal's fields).
+        Action::PerpDepositRefundable { trading_key, recipient, time, .. } => json!({
+            "kind": "perp_deposit_refundable", "trading_key": trading_key.to_hex(),
+            "account": word8_to_hex(&randprotocol_core::ledger::perps::account_id(trading_key)),
+            "recipient": recipient.to_string(), "time": time,
+        }),
         // The order as signed, nested under `body`: its own `kind` (0 limit, 1 market) would
         // collide with the action's. Price and size are u64 amounts, so decimal strings.
         Action::PerpOrder { account, body, .. } => json!({
@@ -3495,7 +3511,8 @@ async fn dispatch(st: &RpcState, req: &Request) -> Result<Value, RpcError> {
             let storage = st.storage.clone();
             let (pending_heights, pending_more) = blocking(st, move || storage.perp_pending_heights(shown)).await?;
             let c = &p.config;
-            Ok(json!({
+            let fork = st.perps_engine_v2;
+            let mut out = json!({
                 "enabled": true,
                 "collateral_asset": c.collateral_asset,
                 "max_tier": c.max_tier,
@@ -3535,7 +3552,38 @@ async fn dispatch(st: &RpcState, req: &Request) -> Result<Value, RpcError> {
                 "collateral_in": p.collateral_in.to_string(),
                 "collateral_out": p.collateral_out.to_string(),
                 "collateral_held": p.collateral_held().to_string(),
-            }))
+            });
+            // Engine v2 fork (durian.market engine-v2 contract §9), only on a chain that runs one
+            // — every other chain's answer is unchanged: the V2 pin and its height (a window with
+            // `to_height` at or above it is proved by the V2 image), the block that records the
+            // `Upgrade` (from the close of the block before it; null during the drain), whether
+            // the next block takes withdrawal requests, the engine's applied mark per market as
+            // the ledger mirrors it, and the refundable deposits waiting on a proof.
+            if let (Some(f), Value::Object(o)) = (fork, &mut out) {
+                o.insert(
+                    "engine_v2".into(),
+                    json!({
+                        "hc": word8_to_hex(&f.hc),
+                        "fork_height": f.fork_height,
+                        "program_log_height": f.program_log_height,
+                        "heartbeat_move_bps": f.heartbeat_move_bps,
+                        "heartbeat_min_heights": f.heartbeat_min_heights,
+                    }),
+                );
+                o.insert("upgraded_height".into(), json!(p.upgraded_height()));
+                o.insert("withdrawals_paused".into(), json!(head.saturating_add(1) >= f.fork_height && !p.upgraded()));
+                let marks: Vec<Value> = c
+                    .markets
+                    .iter()
+                    .map(|m| {
+                        let a = p.engine_v2_state().and_then(|v| v.marks.get(&m.id)).copied().unwrap_or_default();
+                        json!({ "market": m.id, "mark": a.mark.to_string(), "priced": a.priced })
+                    })
+                    .collect();
+                o.insert("marks".into(), json!(marks));
+                o.insert("pending_refunds".into(), json!(p.refunds().count()));
+            }
+            Ok(out)
         }
         // One trading account by id (`[hex64]`): its key, its nonce window and the withdrawals
         // it has pending; `null` for an id the exchange does not hold — and on a chain without
@@ -4397,6 +4445,17 @@ async fn dispatch(st: &RpcState, req: &Request) -> Result<Value, RpcError> {
         }
         // `[view]` or `[from, to]` (inclusive): the leader of each view under the current
         // validator set, which only the node loop's replica derives.
+        // Issue #214 (`docs/pq-schemes.md`): the keys still holding a validator, PQ guardian,
+        // pause-key or custody-signer role with a scheme below level 3 (Dilithium2, ML-DSA-44), at
+        // the tip, beside the policy's heights. All of it is public state already (the register,
+        // the bridge state, the multisig rows); operator-side, like the rest of the node's own
+        // reports.
+        "rand_getPqLegacyKeys" => {
+            let (reply, rx) = oneshot::channel();
+            st.node.send(NodeCommand::PqLegacyKeys { reply }).await.map_err(|_| RpcError::internal("node loop closed"))?;
+            let report = rx.await.map_err(|_| RpcError::internal("node loop dropped reply"))?;
+            Ok(serde_json::to_value(report).map_err(RpcError::internal)?)
+        }
         "rand_getProposer" => {
             let from: u64 = param(p, 0, "view")?;
             let to: u64 = match p.get(1) {
@@ -4764,6 +4823,7 @@ pub(crate) mod tests {
     /// with the node and storage tests that read a fixture chain over the RPC.
     pub(crate) fn state_over(storage: Arc<crate::storage::Storage>, gs: &GenesisState) -> RpcState {
         let limits = ChainLimits::of(&gs.ledger);
+        let pq_report = gs.ledger.pq_legacy_keys();
         let (tx, mut rx) = mpsc::channel(4);
         let info = EpochInfo {
             epoch: 0,
@@ -4813,6 +4873,9 @@ pub(crate) mod tests {
                     NodeCommand::Proposer { views, reply } => {
                         let _ = reply.send((3, views.iter().map(|v| randprotocol_core::Address([*v as u8; 32])).collect()));
                     }
+                    NodeCommand::PqLegacyKeys { reply } => {
+                        let _ = reply.send(pq_report.clone());
+                    }
                     _ => {}
                 }
             }
@@ -4838,6 +4901,7 @@ pub(crate) mod tests {
             viewing: Arc::new(RwLock::new(crate::viewing::Registry::default())),
             admission: crate::admission::AdmissionBudget::new(crate::admission::AdmissionBudget::DEFAULT_MAX),
             scan_leaves: true,
+            perps_engine_v2: gs.ledger.perps_engine_v2().copied(),
         }
     }
 
@@ -5733,6 +5797,12 @@ pub(crate) mod tests {
         let good = randprotocol_zkvm::address::address_of(&randprotocol_zkvm::notes::SpendKey([7; 8]).viewing_key()).to_string();
         assert!(good.len() < MAX_ADDRESS_CHARS, "a real address is {} characters", good.len());
         assert!(ShieldedAddress::parse(&good).is_ok());
+        // Issue #217: every KEM scheme's address fits under the cap and parses.
+        for s in randprotocol_core::kem::KemScheme::ALL {
+            let a = randprotocol_zkvm::pq_kem::address_of(&randprotocol_zkvm::notes::SpendKey([7; 8]).viewing_key(), s).to_string();
+            assert!(a.len() < MAX_ADDRESS_CHARS, "a {s} address is {} characters", a.len());
+            assert_eq!(ShieldedAddress::parse_any(&a).unwrap().kem_scheme(), Some(s));
+        }
     }
 
     #[tokio::test]
@@ -6778,6 +6848,25 @@ pub(crate) mod tests {
     /// node loop's stub); a range wider than `MAX_PROPOSER_VIEWS` is refused, without ever
     /// allocating the range first — `[0, u64::MAX]` must answer promptly rather than try to
     /// build a 2^64-entry `Vec`.
+    /// Issue #214: `rand_getPqLegacyKeys` serves the tip ledger's level-3 report — under this
+    /// build's policy no heights, no custody account on a test chain, and the genesis validators'
+    /// Dilithium2 keys listed as legacy.
+    #[tokio::test]
+    async fn get_pq_legacy_keys_serves_the_level3_report() {
+        let gs = genesis_with(7, vec![alloc_note(20, 1_000)]);
+        let (_d, st) = state_for(&gs);
+        let v = ok(&st, "rand_getPqLegacyKeys", json!([])).await;
+        assert_eq!((v["agility_height"].clone(), v["level3_height"].clone(), v["level3_active"].clone()), (Value::Null, Value::Null, json!(false)));
+        assert_eq!(v["custody_accounts"], json!([]));
+        let keys = v["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), gs.validators.len());
+        assert!(keys.iter().all(|k| k["role"] == "Validator" && k["scheme"] == "dilithium2"), "{keys:?}");
+        // Issue #216: the custody-hybrid fields, unscheduled; every listed key needs level 3.
+        assert_eq!((v["hybrid_height"].clone(), v["hybrid_active"].clone()), (Value::Null, json!(false)));
+        assert!(keys.iter().all(|k| k["needs"] == "level3"), "{keys:?}");
+        assert!(!PUBLIC_METHODS.contains(&"rand_getPqLegacyKeys"), "operator-side");
+    }
+
     #[tokio::test]
     async fn get_proposer_maps_views_under_the_current_set() {
         let gs = genesis_with(7, vec![alloc_note(20, 1_000)]);
@@ -10390,7 +10479,7 @@ pub(crate) mod tests {
         // passed happily through v0.2, v0.3 and v0.4 while the field reported 0.1.0 (audit v3,
         // PROC-3). The workspace version is bumped with each tag, and this is what notices when it
         // is not.
-        assert_eq!(v["version"], "0.8.9", "bump the workspace version in Cargo.toml with the tag");
+        assert_eq!(v["version"], "0.8.10", "bump the workspace version in Cargo.toml with the tag");
         // The full 40-hex commit, `-dirty` when tracked files differed at build time, or
         // "unknown" when neither git nor a `.git-rev` could say — never a short or stale form.
         let sha = v["git_sha"].as_str().unwrap();

@@ -340,7 +340,7 @@ pub fn fee_floor(action: &Action) -> u64 {
         Action::None => BUNDLE_BASE,
         // RPL-3: a deposit rides the bundle whose burn funds the account, so it pays the plain
         // base; the five other perp actions are bundle-less and have nothing to pay from.
-        Action::PerpDeposit { .. } => BUNDLE_BASE,
+        Action::PerpDeposit { .. } | Action::PerpDepositRefundable { .. } => BUNDLE_BASE,
         Action::PerpOrder { .. }
         | Action::PerpCancel { .. }
         | Action::PerpWithdraw { .. }

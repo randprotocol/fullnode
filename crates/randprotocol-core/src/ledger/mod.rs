@@ -264,6 +264,17 @@ pub enum TxError {
     /// its user which upgrade it is waiting for rather than "invalid transaction".
     #[error("{0}")]
     UnsupportedAction(&'static str),
+    /// Crypto agility (issue #213): a key or signature of a scheme its role may not use at this
+    /// height ([`crate::pq_policy::check_transaction`]).
+    #[error("{0}")]
+    SchemeNotAllowed(#[from] crate::pq_policy::PqPolicyError),
+    /// KEM agility (issue #217): an address or envelope of a KEM scheme the chain admits only
+    /// from its KEM activation height (the chain's [`crate::pq_policy::PQ_KEM_ACTIVATIONS`] row),
+    /// refused below a scheduled one — where its bytes would pass once the height is reached.
+    /// Never a cached (permanent) verdict; with no height scheduled the value keeps `main`'s
+    /// error instead ([`crate::pq_policy::KemGate::Never`]).
+    #[error("a {0} address or envelope is not admitted before the KEM activation height")]
+    KemNotAllowed(crate::kem::KemScheme),
     #[error("invalid proof: {0}")]
     InvalidProof(ConfidentialError),
     #[error("the bundle's digest is not what its proof published")]
@@ -850,6 +861,23 @@ pub struct Ledger {
     /// restored by `reload_ledger`, outside the state root and equality. `None` on every chain
     /// whose height is not set; chain 22's is block 900 000 (v0.8.9).
     hardening_from: Option<u64>,
+    /// The perps engine-v2 fork (`perps::ENGINE_V2_ACTIVATIONS`, else a genesis
+    /// `perps.engine_v2`; monorepo #103, #104, #105, #107, #110): its height, the V2 image's pin
+    /// and the heartbeat values. `hardening_from`'s twin — set by `Genesis::build` once the
+    /// genesis hash exists, restored by `reload_ledger`, outside the state root and equality.
+    /// `None` on every chain without one; chain 22's is block 1 000 000 (v0.8.10).
+    perps_engine_v2: Option<perps::EngineV2Fork>,
+    /// Crypto agility (issue #213): the scheme policy — which signature scheme each key role may
+    /// use from which height ([`crate::pq_policy`]). `hardening_from`'s twin: this build's row
+    /// for the genesis hash ([`crate::pq_policy::PQ_AGILITY_ACTIVATIONS`]), set by `Genesis::build`, restored by
+    /// `reload_ledger`, outside the state root and equality. Unscheduled on every chain today:
+    /// Dilithium2 only.
+    pq_policy: crate::pq_policy::PqPolicy,
+    /// Issue #214: the custody multisig accounts whose signer sets level 3 holds
+    /// ([`crate::pq_policy::custody_accounts`], this build's table by genesis hash). `pq_policy`'s
+    /// twin: set by `Genesis::build`, restored by `reload_ledger`, outside the state root and
+    /// equality. Read only from the level-3 height, which is unscheduled everywhere.
+    custody_accounts: Vec<[u8; 32]>,
     /// Issue #168: genesis `program_state.reference_block_window` — how many closed blocks an
     /// `InvokeAt` may name as its reference block; 0, chain 21 and every chain cut before the
     /// field, is off. A parameter like `refuse_panicked_invokes`: outside the state root and
@@ -925,6 +953,33 @@ pub struct Ledger {
 /// `Ledger::from_parts` cannot know them, so a rebuilt ledger would never compare equal to the
 /// one it was rebuilt from. A node audits its stored copy of them separately, by replay
 /// (`Storage::verify_chain`).
+/// What level 3 (issue #214) asks the state: keys already holding a role are never new.
+impl crate::pq_policy::KeysInState for Ledger {
+    /// Only an active key holds a role (`pq_policy::KeysInState`): a validator row with bonded
+    /// stake, a current PQ guardian, the current pause key — never a pending rotation's key, never
+    /// a fully unbonded row.
+    fn holds(&self, role: crate::pq_policy::Level3Role, key: &crate::crypto::PublicKey) -> bool {
+        use crate::pq_policy::Level3Role;
+        match role {
+            Level3Role::Validator => self.validators().get(&key.address()).is_some_and(|v| v.public_key == *key && v.stake > 0),
+            Level3Role::Guardian => self.bridge().is_some_and(|b| b.pq_guardians.contains(key)),
+            Level3Role::PauseKey => self.bridge().is_some_and(|b| b.pause_key.as_ref() == Some(key)),
+            // Asked per account, through `custody_signers`.
+            Level3Role::CustodySigner => false,
+        }
+    }
+
+    fn validator_key(&self, validator: &Address) -> Option<crate::crypto::PublicKey> {
+        self.validators().get(validator).map(|v| v.public_key.clone())
+    }
+
+    fn custody_signers(&self, account: &[u8; 32]) -> Option<Vec<crate::crypto::PublicKey>> {
+        self.custody_accounts
+            .contains(account)
+            .then(|| self.multisig().and_then(|r| r.get(account)).map(|a| a.signers.clone()).unwrap_or_default())
+    }
+}
+
 impl PartialEq for Ledger {
     fn eq(&self, o: &Ledger) -> bool {
         self.chain_id == o.chain_id
@@ -1049,6 +1104,9 @@ impl Ledger {
             refuse_panicked_invokes: false,
             open_mint_from: None,
             hardening_from: None,
+            perps_engine_v2: None,
+            pq_policy: crate::pq_policy::PqPolicy::unscheduled(),
+            custody_accounts: Vec::new(),
             reference_block_window: 0,
             block_facts: VecDeque::new(),
             proof_window_blocks: None,
@@ -1129,6 +1187,9 @@ impl Ledger {
             refuse_panicked_invokes: false,
             open_mint_from: None,
             hardening_from: None,
+            perps_engine_v2: None,
+            pq_policy: crate::pq_policy::PqPolicy::unscheduled(),
+            custody_accounts: Vec::new(),
             reference_block_window: 0,
             block_facts: VecDeque::new(),
             proof_window_blocks: None,
@@ -2071,6 +2132,87 @@ impl Ledger {
         self.hardening_from = height;
     }
 
+    /// The perps engine-v2 fork this ledger runs with (`perps::ENGINE_V2_ACTIVATIONS`, or the
+    /// genesis section's), `None` on a chain without one or with its height unset.
+    pub fn perps_engine_v2(&self) -> Option<&perps::EngineV2Fork> {
+        self.perps_engine_v2.as_ref()
+    }
+
+    /// Set by `Genesis::build` from `perps::engine_v2_activation` of the genesis hash (else the
+    /// section's `engine_v2`), and by `reload_ledger` on every restart; the tests' hook.
+    pub fn set_perps_engine_v2(&mut self, fork: Option<perps::EngineV2Fork>) {
+        self.perps_engine_v2 = fork;
+    }
+
+    /// The scheme policy this ledger runs with (issue #213, [`crate::pq_policy`]).
+    pub fn pq_policy(&self) -> crate::pq_policy::PqPolicy {
+        self.pq_policy
+    }
+
+    /// Set by `Genesis::build` from [`crate::pq_policy::PqPolicy::for_genesis`], and by
+    /// `reload_ledger` on every restart; a devnet or a test sets its own activation.
+    pub fn set_pq_policy(&mut self, policy: crate::pq_policy::PqPolicy) {
+        self.pq_policy = policy;
+    }
+
+    /// The custody multisig accounts level 3 holds (issue #214).
+    pub fn custody_accounts(&self) -> &[[u8; 32]] {
+        &self.custody_accounts
+    }
+
+    /// Set by `Genesis::build` from [`crate::pq_policy::custody_accounts`] of the genesis hash, and
+    /// by `reload_ledger` on every restart; a devnet or a test lists its own.
+    pub fn set_custody_accounts(&mut self, accounts: Vec<[u8; 32]>) {
+        self.custody_accounts = accounts;
+    }
+
+    /// The keys still holding a level-3 role with a scheme below level 3, at the tip (issue
+    /// #214): registered validators with stake (bonded or unbonding), the current PQ guardians and
+    /// pause key, the current signers of every custody account — then, marked `pending`, the keys
+    /// of the PQ-set and pause-key rotations accepted and not yet in effect. Nothing refuses the
+    /// active ones; the node logs them and serves them (`rand_getPqLegacyKeys`).
+    pub fn pq_legacy_keys(&self) -> crate::pq_policy::LegacyKeyReport {
+        use crate::pq_policy::Level3Role;
+        let mut roles: Vec<(Level3Role, String, crate::crypto::PublicKey)> = Vec::new();
+        for (addr, v) in self.validators() {
+            if v.stake > 0 || !v.pending.is_empty() {
+                roles.push((Level3Role::Validator, addr.to_base58(), v.public_key.clone()));
+            }
+        }
+        if let Some(b) = self.bridge() {
+            for (i, k) in b.pq_guardians.iter().enumerate() {
+                roles.push((Level3Role::Guardian, format!("guardian {i}"), k.clone()));
+            }
+            if let Some(k) = &b.pause_key {
+                roles.push((Level3Role::PauseKey, "pause key".to_string(), k.clone()));
+            }
+        }
+        if let Some(reg) = self.multisig() {
+            for id in &self.custody_accounts {
+                if let Some(a) = reg.get(id) {
+                    for (i, k) in a.signers.iter().enumerate() {
+                        roles.push((Level3Role::CustodySigner, format!("{} signer {i}", hex::encode(id)), k.clone()));
+                    }
+                }
+            }
+        }
+        // And the keys of rotations accepted and not yet in effect, marked pending: from the
+        // level-3 height such a rotation is dropped when due if it would seat one of them
+        // (`BridgeState::drop_due_rotations_below_level3`).
+        let mut pending: Vec<(Level3Role, String, crate::crypto::PublicKey)> = Vec::new();
+        if let Some(b) = self.bridge() {
+            if let Some(p) = &b.pending_pq {
+                for (i, k) in p.keys.iter().enumerate() {
+                    pending.push((Level3Role::Guardian, format!("pending guardian {i}"), k.clone()));
+                }
+            }
+            if let Some(p) = &b.pending_pause {
+                pending.push((Level3Role::PauseKey, "pending pause key".to_string(), p.key.clone()));
+            }
+        }
+        crate::pq_policy::LegacyKeyReport::new(&self.pq_policy, self.height, &self.custody_accounts, roles).with_pending(pending)
+    }
+
     /// Whether the block being applied (`height`) is at or past the hardening fork's height
     /// (monorepo #93, #94, #98, #100; the rules are listed at `staking::HARDENING_ACTIVATIONS`).
     /// `false` on every chain without an activation, where nothing the fork adds is read.
@@ -2342,12 +2484,62 @@ impl Ledger {
 
     /// The note-envelope rule: exactly `envelope_bytes` when the genesis sets it, else at most
     /// `MAX_ENVELOPE_BYTES` (today's rule, byte for byte).
-    fn check_note_envelope(&self, e: &Envelope) -> Result<(), TxError> {
-        match self.envelope_bytes {
-            Some(want) if e.len() != want => Err(TxError::EnvelopeSize { expected: want, got: e.len() }),
-            None if e.len() > MAX_ENVELOPE_BYTES => Err(TxError::EnvelopeTooLarge),
+    ///
+    /// Issue #217: from the KEM activation ([`crate::pq_policy::PQ_KEM_ACTIVATIONS`]) an envelope
+    /// whose `kem_ct` is an ML-KEM-1024 or hybrid ciphertext ([`crate::kem::KemScheme::of_ct`])
+    /// is allowed exactly that scheme's longer ciphertext on top of either bound
+    /// ([`crate::kem::KemScheme::envelope_overhead`]); the wrapped keys and the body are the
+    /// same. Before it, and for every other `kem_ct`, nothing about the rule moves.
+    ///
+    /// `kem` is where the block the envelope would land in stands against the KEM activation
+    /// (`validate_inner`'s `pq_height`: the block's own at apply, the next block's at admission).
+    fn check_note_envelope(&self, e: &Envelope, kem: crate::pq_policy::KemGate) -> Result<(), TxError> {
+        let tagged = crate::kem::KemScheme::of_ct(&e.kem_ct).filter(|s| s.is_tagged());
+        let allowed = tagged.filter(|_| kem.is_active());
+        let sized = |extra: usize| match self.envelope_bytes {
+            Some(want) if e.len() != want + extra => {
+                Err(TxError::EnvelopeSize { expected: want + extra, got: e.len() })
+            }
+            None if e.len() > MAX_ENVELOPE_BYTES + extra => Err(TxError::EnvelopeTooLarge),
             _ => Ok(()),
+        };
+        let r = sized(allowed.map_or(0, |s| s.envelope_overhead()));
+        match (r, tagged) {
+            // Refused only because a scheduled height has not come: say so (a verdict the
+            // height changes, so the node does not cache it). Anything the allowance would not
+            // save keeps its size error, and so does every tagged envelope on a build with no
+            // KEM height (`KemGate::Never`, chain 22): it can never be admitted, so it is the
+            // permanent size verdict `main` gave it, byte for byte.
+            (Err(_), Some(s))
+                if allowed.is_none()
+                    && kem == crate::pq_policy::KemGate::Scheduled
+                    && sized(s.envelope_overhead()).is_ok() =>
+            {
+                Err(TxError::KemNotAllowed(s))
+            }
+            (r, _) => r,
         }
+    }
+
+    /// Whether the block at this ledger's height admits the ML-KEM-1024 schemes' addresses and
+    /// envelopes ([`crate::pq_policy::PqPolicy::kem_active`], issue #217) — `false` on every
+    /// chain whose [`crate::pq_policy::PQ_KEM_ACTIVATIONS`] row is unset or absent.
+    pub fn kem_active(&self) -> bool {
+        self.pq_policy.kem_active(self.height)
+    }
+
+    /// Where the block at this ledger's height stands against the KEM activation
+    /// ([`crate::pq_policy::KemGate`]) — what block apply judges a KEM length rule by. `Never`
+    /// on every chain whose [`crate::pq_policy::PQ_KEM_ACTIVATIONS`] row is unset or absent.
+    pub fn kem_gate(&self) -> crate::pq_policy::KemGate {
+        self.pq_policy.kem_gate(self.height)
+    }
+
+    /// [`Self::kem_gate`] for the **next** block, on the tip's ledger: what admission judges a
+    /// KEM length rule by ([`Self::validate_for_admission`], issue #213's tip + 1) — the pool's
+    /// re-checks and the faucet's pre-check included.
+    pub fn kem_gate_for_admission(&self) -> crate::pq_policy::KemGate {
+        self.pq_policy.kem_gate(self.height.saturating_add(1))
     }
 
     /// The aggregator register (spec §2.1): every row that has ever registered, keyed by
@@ -2598,7 +2790,8 @@ impl Ledger {
             Action::TokenBurn { .. }
             | Action::BridgeBurn { .. }
             | Action::Invoke { .. } | Action::InvokeAt { .. }
-            | Action::PerpDeposit { .. } => {}
+            | Action::PerpDeposit { .. }
+            | Action::PerpDepositRefundable { .. } => {}
             // Multisig: a create and a deposit may set all three, like an `Invoke`; the module's
             // own rules decide what the burn funds (`multisig::validate`, after its gate).
             Action::CreateMultisig { .. } | Action::MultisigDeposit { .. } => {}
@@ -2805,8 +2998,26 @@ impl Ledger {
 
     /// Check a transaction against the current state without applying it. This is admission's
     /// full check — every proof verifies, as it does at apply.
+    ///
+    /// Every height-dependent rule is judged at [`Self::height`], the block being applied — what
+    /// block apply sees. Admission, which runs on the tip's ledger, uses
+    /// [`Self::validate_for_admission`].
     pub fn validate(&self, tx: &Transaction, executor: &dyn ConfidentialExecutor) -> Result<(), TxError> {
-        self.validate_inner(tx, executor).map(|_| ())
+        self.validate_inner(tx, executor, self.height).map(|_| ())
+    }
+
+    /// [`Self::validate`] on the tip's ledger for a transaction that would be included in the
+    /// **next** block: the scheme policy (issue #213, [`crate::pq_policy::check_transaction`]
+    /// and the `SlashEquivocation` cap it sizes) and the KEM activation (issue #217,
+    /// [`Self::kem_gate_for_admission`]: note envelopes and recipient keys) are judged at
+    /// `height + 1`, the height the
+    /// transaction can land at — the height `HotStuff` judges votes and new-views at and the
+    /// node judges peer bindings at, and the height the next proposal's trial apply uses. So a
+    /// transaction offered in the block before an activation that is valid in the activation
+    /// block is admitted, not ignored for one block. Every other rule is judged as
+    /// [`Self::validate`] judges it (the hardening fork's at the tip, `AGENTS.md`).
+    pub fn validate_for_admission(&self, tx: &Transaction, executor: &dyn ConfidentialExecutor) -> Result<(), TxError> {
+        self.validate_inner(tx, executor, self.height.saturating_add(1)).map(|_| ())
     }
 
     /// Spec §7, in order: cheap before expensive. Returns what it verified so `apply_tx`
@@ -2817,7 +3028,10 @@ impl Ledger {
     /// B5 verified set). A proof admission already verified costs a node no second verify at
     /// apply: its executor is `randprotocol-node`'s `CachingExecutor`, which answers the same
     /// arguments from admission's verdict.
-    fn validate_inner(&self, tx: &Transaction, executor: &dyn ConfidentialExecutor) -> Result<Verified, TxError> {
+    ///
+    /// `pq_height` is the height the scheme policy and the KEM activation are judged at: the
+    /// block's own at apply, the next block's at admission ([`Self::validate_for_admission`]).
+    fn validate_inner(&self, tx: &Transaction, executor: &dyn ConfidentialExecutor, pq_height: u64) -> Result<Verified, TxError> {
         // RPL-3: the `perps` gate comes before any other check of a state proof — every size cap
         // included — so a chain without the section refuses each one as `Disabled`, whatever it
         // carries. (Its other rules are `perps::validate`'s, at step 7.)
@@ -2834,6 +3048,18 @@ impl Ledger {
         if encoded_len > self.max_block_bytes {
             return Err(TxError::TransactionTooLarge { size: encoded_len, max: self.max_block_bytes });
         }
+        // Crypto agility (issue #213): every key and signature the transaction carries must be of
+        // a scheme its role may use at this height — before any signature or proof work. Under
+        // an unscheduled policy this refuses only what a verify or a length rule below refused
+        // anyway (every key in state is Dilithium2), so no chain-22 verdict moves.
+        crate::pq_policy::check_transaction(&self.pq_policy, tx, pq_height)?;
+        // Level 3 (issue #214): from its height a key entering the validator, guardian, pause-key
+        // or custody-signer role must be ML-DSA-65 or -87; a key already in state is not new.
+        // Lookups only, and nothing at all is read below the height (unscheduled on every chain).
+        crate::pq_policy::check_new_keys(&self.pq_policy, tx, pq_height, self)?;
+        // Issue #217: the KEM activation is judged at the same height — every rule below that
+        // reads a KEM key or ciphertext's length takes this gate, not the ledger's own height.
+        let kem = self.pq_policy.kem_gate(pq_height);
         // HB-3: room in the commitment tree for every leaf this transaction may append — a
         // bundle's four, plus the one note the ledger derives for a withdraw, an attestation, a
         // mint, a claim or an aggregate payout ([`MAX_LEAVES_PER_TX`]) — before anything is
@@ -2844,7 +3070,7 @@ impl Ledger {
         }
         if let Some(b) = &tx.bundle {
             for e in &b.envelopes {
-                self.check_note_envelope(e)?;
+                self.check_note_envelope(e, kem)?;
             }
             // The split-authorisation auth proof is a proof like any other.
             if b.proof.len() > self.max_proof_bytes || b.auth_proof.len() > self.max_proof_bytes {
@@ -2876,8 +3102,8 @@ impl Ledger {
             | Action::TokenMint { envelope, .. }
             // Genesis vesting: a claim's and a revoke's note envelopes, like a withdraw's.
             | Action::ClaimVested { envelope, .. }
-            | Action::RevokeVesting { envelope, .. } => self.check_note_envelope(envelope)?,
-            Action::RegisterToken { initial: Some(m), .. } => self.check_note_envelope(&m.envelope)?,
+            | Action::RevokeVesting { envelope, .. } => self.check_note_envelope(envelope, kem)?,
+            Action::RegisterToken { initial: Some(m), .. } => self.check_note_envelope(&m.envelope, kem)?,
             // RPL-2: every note a transition pays out carries a note envelope. The count is
             // capped first, so a transaction cannot buy unbounded envelope checks.
             Action::Invoke { transition, .. } | Action::InvokeAt { transition, .. } => {
@@ -2886,7 +3112,7 @@ impl Ledger {
                     return Err(program_state::ProgramStateError::TooManyPayouts(payouts).into());
                 }
                 for p in transition.payouts() {
-                    self.check_note_envelope(&p.envelope)?;
+                    self.check_note_envelope(&p.envelope, kem)?;
                 }
             }
             // Multisig: the payout count is capped first (bounded envelope checks), then every
@@ -2899,7 +3125,7 @@ impl Ledger {
                     return Err(multisig::MultisigError::TooManyPayouts(pays.len()).into());
                 }
                 for p in pays {
-                    self.check_note_envelope(&p.envelope)?;
+                    self.check_note_envelope(&p.envelope, kem)?;
                 }
             }
             _ => {}
@@ -2928,8 +3154,11 @@ impl Ledger {
             }
             // Audit v6, STAKE-1: two headers with their certificates, and no more (a byte length,
             // before either signature is looked at).
-            Action::SlashEquivocation { .. } if encoded_len > staking::MAX_EVIDENCE_BYTES => {
-                return Err(StakingError::EvidenceTooLarge { size: encoded_len, max: staking::MAX_EVIDENCE_BYTES }.into())
+            // Issue #213: from the crypto-agility height the cap is sized for ML-DSA-87 votes
+            // (`staking::max_evidence_bytes`); below it, 1 MiB as ever.
+            Action::SlashEquivocation { .. } if encoded_len > staking::max_evidence_bytes(self.pq_policy.is_active(pq_height)) => {
+                let max = staking::max_evidence_bytes(self.pq_policy.is_active(pq_height));
+                return Err(StakingError::EvidenceTooLarge { size: encoded_len, max }.into())
             }
             _ => {}
         }
@@ -3112,7 +3341,7 @@ impl Ledger {
                     return Err(TxError::ConfidentialDisabled);
                 }
                 call_envelope::validate(input_envelope, self.max_call_envelope_bytes)?;
-                program_state::validate(self, tx, a, executor)?;
+                program_state::validate(self, tx, a, executor, kem)?;
                 let min = gas::BUNDLE_BASE.saturating_add(program_state::cell_fee_of(self, a)).saturating_add(self.prove_base());
                 if tx.fee() < min {
                     return Err(TxError::FeeTooLow { min, fee: tx.fee() });
@@ -3124,7 +3353,7 @@ impl Ledger {
             a @ (Action::CreateMultisig { .. }
             | Action::MultisigDeposit { .. }
             | Action::MultisigPay { .. }
-            | Action::MultisigRotate { .. }) => multisig::validate(self, tx, a, executor)?,
+            | Action::MultisigRotate { .. }) => multisig::validate(self, tx, a, executor, kem)?,
             // The RAND price vote: gated on `fees.usd_subsidy`, which the module checks first.
             Action::SetRandPrice { price_micros_per_rand, nonce, votes } => {
                 rand_price::check_set_price(self, *price_micros_per_rand, *nonce, votes)?
@@ -3150,7 +3379,7 @@ impl Ledger {
             | Action::RevokeVesting { .. }
             | Action::BondVested { .. }
             | Action::UnbondVested { .. }) => {
-                vesting::validate(self, tx, a, executor)?;
+                vesting::validate(self, tx, a, executor, kem)?;
             }
             a @ (Action::BridgeAttest { .. } | Action::BridgeBurn { .. }) => {
                 verified.attestation = bridge_notes::validate(self, tx, a, executor)?;
@@ -3167,7 +3396,7 @@ impl Ledger {
             | Action::TokenMint { .. }
             | Action::SetAuthority { .. }
             | Action::TokenBurn { .. }) => {
-                tokens::validate(self, tx, a, executor)?;
+                tokens::validate(self, tx, a, executor, kem)?;
             }
             // Bridge hardening B1/B4: the pause and its lifting, and listing after genesis — gated
             // on the `bridge` section. Bridge rules v2: the two rotations, gated on `rules_v2`.
@@ -3195,12 +3424,13 @@ impl Ledger {
             // A deposit's bundle proof is the common path's, after this; a state proof's STARK
             // is step 10's, over the segment returned here.
             a @ (Action::PerpDeposit { .. }
+            | Action::PerpDepositRefundable { .. }
             | Action::PerpOrder { .. }
             | Action::PerpCancel { .. }
             | Action::PerpWithdraw { .. }
             | Action::PerpOracle { .. }
             | Action::PerpStateProof { .. }) => {
-                perp_segment = perps::validate(self, tx, a, executor)?;
+                perp_segment = perps::validate(self, tx, a, executor, kem)?;
             }
         }
         // 7b. under genesis `hardening_v6`, the canonical-proof rules (INT-5, VERIFIER-1/-2): a
@@ -3308,7 +3538,7 @@ impl Ledger {
         proposer: &Address,
         executor: &dyn ConfidentialExecutor,
     ) -> Result<Option<CallReceiptData>, ApplyFailure> {
-        let verified = self.validate_inner(tx, executor).map_err(ApplyFailure::Refused)?;
+        let verified = self.validate_inner(tx, executor, self.height).map_err(ApplyFailure::Refused)?;
         let split = match &tx.bundle {
             Some(b) => Some(self.bundle_fee_split(tx, b, proposer, verified.call.as_ref()).map_err(ApplyFailure::Refused)?),
             None => None,
@@ -3597,6 +3827,7 @@ impl Ledger {
             // advance the proved root and pay the withdrawals). Every refusal was decided by
             // `validate_inner`.
             a @ (Action::PerpDeposit { .. }
+            | Action::PerpDepositRefundable { .. }
             | Action::PerpOrder { .. }
             | Action::PerpCancel { .. }
             | Action::PerpWithdraw { .. }
@@ -3916,7 +4147,14 @@ impl Ledger {
         // run this on the same timestamp, so the root both compute already carries the new set,
         // and the next block's attestations verify under it. A no-op without `bridge.rotation`.
         let now = self.now_secs();
+        // Level 3 (issue #214): from its height a due rotation that would seat a key below level
+        // 3 not already active in its role is dropped instead (the current keys stay; nothing
+        // fails, so no block is refused for it). Unscheduled on every chain: never read.
+        let level3 = self.pq_policy.level3_active(height);
         if let Some(bridge) = self.bridge.as_mut() {
+            if level3 {
+                bridge.drop_due_rotations_below_level3(now);
+            }
             bridge.activate_due_rotations(now);
         }
         if self.perps.is_some() {
@@ -5457,6 +5695,131 @@ pub(crate) mod tests {
         );
     }
 
+    /// Issue #217: an ML-KEM-1024 or hybrid envelope (a tagged `kem_ct`) is held to today's
+    /// rules — byte for byte, error for error — until the KEM activation, and from it gets
+    /// exactly its scheme's longer ciphertext on top of either bound. A `kem_ct` that is no
+    /// scheme's ciphertext never gets the allowance.
+    #[test]
+    fn a_tagged_kem_envelope_is_admitted_only_from_the_kem_height() {
+        use crate::kem::KemScheme;
+        use crate::notes::MEMO_ENVELOPE_BYTES as W;
+        use crate::pq_policy::PqPolicy;
+        let env = |s: KemScheme, total: usize| {
+            let kem_ct = s.encode(&vec![9; s.raw_ct_len()]);
+            let body = total - kem_ct.len() - 120;
+            Envelope { kem_ct, to_receiver: vec![1; 60], to_sender: vec![2; 60], body: vec![3; body] }
+        };
+        let tx = |l: &Ledger, n: u32, e: &Envelope| {
+            let mut b = bundle(l, [[n; 8], [n + 1; 8]], [[n + 2; 8], [n + 3; 8]], gas::BUNDLE_BASE);
+            for slot in b.envelopes.iter_mut() {
+                *slot = e.clone();
+            }
+            StubExecutor::bound(Transaction::shielded(7, b, Action::None))
+        };
+        for exact in [Some(W), None] {
+            let mut l = ledger();
+            l.set_envelope_bytes(exact);
+            l.set_height(10);
+            let bound = exact.unwrap_or(MAX_ENVELOPE_BYTES);
+            let refused = |got: usize| match exact {
+                Some(w) => Err(TxError::EnvelopeSize { expected: w, got }),
+                None => Err(TxError::EnvelopeTooLarge),
+            };
+            let mut n = 600;
+            for (policy, active) in [
+                (PqPolicy::unscheduled(), false),
+                (PqPolicy::unscheduled().with_kem_activation(Some(11)), false),
+                (PqPolicy::unscheduled().with_kem_activation(Some(10)), true),
+                (PqPolicy::unscheduled().with_kem_activation(Some(0)), true),
+            ] {
+                l.set_pq_policy(policy);
+                assert_eq!(l.kem_active(), active);
+                let scheduled = l.kem_gate() == crate::pq_policy::KemGate::Scheduled;
+                for s in [KemScheme::MlKem1024, KemScheme::XWingMlKem1024] {
+                    n += 10;
+                    let full = env(s, bound + s.envelope_overhead());
+                    let r = l.validate(&tx(&l, n, &full), &StubExecutor);
+                    if active {
+                        assert_eq!(r, Ok(()), "{s} {exact:?}");
+                        // One byte over its own bound is refused, naming that bound.
+                        let mut over = full.clone();
+                        over.body.push(0);
+                        let r = l.validate(&tx(&l, n + 5, &over), &StubExecutor);
+                        match exact {
+                            Some(w) => assert_eq!(r, Err(TxError::EnvelopeSize { expected: w + s.envelope_overhead(), got: over.len() })),
+                            None => assert_eq!(r, Err(TxError::EnvelopeTooLarge)),
+                        }
+                    } else if scheduled {
+                        assert_eq!(r, Err(TxError::KemNotAllowed(s)), "{s} {exact:?} before the height");
+                        // Admission judges the next block (tip + 1, as the scheme policy is
+                        // judged): the activation at 11 is that block, so the pool admits it.
+                        let ok = l.validate_for_admission(&tx(&l, n, &full), &StubExecutor);
+                        assert_eq!(ok, Ok(()), "{s} {exact:?} admitted for the activation block");
+                    } else {
+                        // No KEM height on this build (chain 22): `main`'s size verdict, byte for
+                        // byte — a permanent one, since nothing can ever admit these bytes.
+                        assert_eq!(r, refused(full.len()), "{s} {exact:?} with no height");
+                        let at_admission = l.validate_for_admission(&tx(&l, n, &full), &StubExecutor);
+                        assert_eq!(at_admission, refused(full.len()), "{s} {exact:?} with no height, at admission");
+                    }
+                    if !active {
+                        // Not saved by the height either way: the size error, as before.
+                        let mut over = full.clone();
+                        over.body.push(0);
+                        assert_eq!(l.validate(&tx(&l, n + 5, &over), &StubExecutor), refused(over.len()));
+                    }
+                    // ML-KEM-768 is untouched either way.
+                    let legacy = env(KemScheme::MlKem768, bound);
+                    assert_eq!(l.validate(&tx(&l, n + 7, &legacy), &StubExecutor), Ok(()));
+                }
+                // A tagged length under an unknown tag is no scheme's: no allowance.
+                let mut junk = env(KemScheme::MlKem1024, bound + 481);
+                junk.kem_ct[0] = 0x07;
+                n += 10;
+                assert_eq!(l.validate(&tx(&l, n, &junk), &StubExecutor), refused(junk.len()));
+            }
+        }
+    }
+
+    /// Issue #217: a mint recipient (`TokenMint`, payouts) may be an ML-KEM-1024 or hybrid
+    /// address only from the KEM activation; ML-KEM-768 at every height, and before it every
+    /// refusal keeps its error.
+    #[test]
+    fn a_tagged_kem_recipient_is_an_address_only_from_the_kem_height() {
+        use crate::kem::KemScheme;
+        use crate::ledger::tokens::{check_recipient, check_recipient_under, TokenError};
+        use crate::pq_policy::KemGate;
+        for s in KemScheme::ALL {
+            let a = crate::notes::ShieldedAddress { pk: [1; 8], kem_ek: s.encode(&vec![0; s.raw_ek_len()]) };
+            assert_eq!(check_recipient_under(&a, KemGate::Active), Ok(()), "{s}");
+            let before = check_recipient_under(&a, KemGate::Scheduled);
+            let never = check_recipient_under(&a, KemGate::Never);
+            if s.is_tagged() {
+                assert_eq!(before, Err(TxError::KemNotAllowed(s)));
+                // No KEM height on this build: `main`'s permanent verdict, unchanged.
+                assert_eq!(
+                    never,
+                    Err(TxError::Token(TokenError::BadRecipientKey { expected: crate::notes::KEM_EK_BYTES, got: s.ek_len() }))
+                );
+                assert_eq!(
+                    check_recipient(&a),
+                    Err(TokenError::BadRecipientKey { expected: crate::notes::KEM_EK_BYTES, got: s.ek_len() }),
+                    "the legacy-only rule (validator payouts' twin) is unchanged"
+                );
+            } else {
+                assert_eq!(before, Ok(()));
+                assert_eq!(never, Ok(()));
+            }
+        }
+        let short = crate::notes::ShieldedAddress { pk: [1; 8], kem_ek: vec![6; 32] };
+        assert_eq!(
+            check_recipient_under(&short, KemGate::Scheduled),
+            Err(TxError::Token(TokenError::BadRecipientKey { expected: crate::notes::KEM_EK_BYTES, got: 32 }))
+        );
+        let junk = crate::notes::ShieldedAddress { pk: [1; 8], kem_ek: vec![7; 1569] };
+        assert!(check_recipient_under(&junk, KemGate::Active).is_err(), "an unknown tag is no address");
+    }
+
     /// The one rule of the call-input envelope the chain does enforce, through a real ledger.
     #[test]
     fn a_call_envelope_passes_when_absent_or_small_and_is_capped() {
@@ -6648,6 +7011,7 @@ pub(crate) mod tests {
             engine_program_log_height: 0,
             max_pending_digests: 0,
             state_proof_keys: Vec::new(),
+            engine_v2: None,
             markets: vec![perps::MarketSpec {
                 id: 0,
                 symbol: "X-PERP".into(),

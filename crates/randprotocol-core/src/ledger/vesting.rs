@@ -15,7 +15,7 @@
 
 use super::{staking, Ledger, TxError};
 use crate::confidential::ConfidentialExecutor;
-use crate::crypto::{merkle_root, Address, Hash, PublicKey, Signature, PUBLIC_KEY_LEN};
+use crate::crypto::{merkle_root, Address, Hash, KeyLayout, PublicKey, Signature};
 use crate::gas;
 use crate::notes::{Envelope, ShieldedAddress, Word8, KEM_EK_BYTES};
 use crate::types::actions::{
@@ -138,7 +138,7 @@ impl VestingConfig {
             if e.start_ms.checked_add(e.cliff_ms).and_then(|c| c.checked_add(e.linear_ms)).is_none() {
                 return Err(format!("entry {id}: start + cliff + linear overflows"));
             }
-            if e.beneficiary.as_bytes().len() != PUBLIC_KEY_LEN {
+            if e.beneficiary.scheme().is_none() {
                 return Err(format!("entry {id}: beneficiary key is not a Dilithium2 public key"));
             }
             // Audit v6, STAKE-3: a revocable entry names who may revoke (a threshold of distinct
@@ -152,7 +152,7 @@ impl VestingConfig {
                     return Err(format!("entry {id}: {} revokers, at most {MAX_REVOKERS}", e.revokers.len()));
                 }
                 for (i, r) in e.revokers.iter().enumerate() {
-                    if r.as_bytes().len() != PUBLIC_KEY_LEN {
+                    if r.scheme().is_none() {
                         return Err(format!("entry {id}: revoker key {i} is not a Dilithium2 public key"));
                     }
                     if r == &e.beneficiary {
@@ -302,17 +302,23 @@ impl Entry {
     }
 
     fn leaf(&self) -> Hash {
-        let mut b = Vec::with_capacity(32 + 1 + (1 + self.revokers.len()) * PUBLIC_KEY_LEN + 32 + KEM_EK_BYTES + 8 * 12);
+        // Issue #213: the beneficiary and revokers are written back to back, then more fields.
+        // Every key 1 312 bytes (chain 22): exactly as before, under `rand-vesting-leaf-2`. Any
+        // other key: each key as `u32 BE length ‖ bytes` under `rand-vesting-leaf-3`
+        // ([`crate::crypto::KeyLayout`]), so a key's bytes cannot be read as the next field's.
+        let layout = KeyLayout::of(std::iter::once(&self.beneficiary).chain(&self.revokers));
+        let keys: usize = std::iter::once(&self.beneficiary).chain(&self.revokers).map(|k| layout.len_of(k)).sum();
+        let mut b = Vec::with_capacity(32 + 1 + keys + 32 + KEM_EK_BYTES + 8 * 12);
         b.extend_from_slice(&self.id);
         b.push(self.class.byte());
-        b.extend_from_slice(self.beneficiary.as_bytes());
+        layout.put(&mut b, &self.beneficiary);
         // Audit v6, STAKE-3: who may revoke and where a revoke pays are the entry's terms, so
         // they are in its leaf — the count, the threshold, each key in list order (a revoke
         // names its signers by position), then the treasury behind a presence byte.
         b.push(self.revokers.len() as u8);
         b.push(self.threshold);
         for r in &self.revokers {
-            b.extend_from_slice(r.as_bytes());
+            layout.put(&mut b, r);
         }
         match &self.treasury {
             Some(t) => {
@@ -349,7 +355,7 @@ impl Entry {
         b.extend_from_slice(&self.revoke_nonce.to_be_bytes());
         // `-2` since audit v6 (STAKE-3, STAKE-4): the leaf's layout moved, and no chain ever
         // committed to a `-1` leaf (no genesis has carried a `vesting` section).
-        Hash::digest_domain(b"rand-vesting-leaf-2", &b)
+        Hash::digest_domain(layout.domain(b"rand-vesting-leaf-2", b"rand-vesting-leaf-3"), &b)
     }
 }
 
@@ -524,11 +530,20 @@ fn check_nonce(e: &Entry, nonce: u64) -> Result<(), VestingError> {
 }
 
 /// A recipient nobody can seal a note to is not an address (the register's payout rule).
-fn check_to(to: &ShieldedAddress) -> Result<(), VestingError> {
-    if to.kem_ek.len() != KEM_EK_BYTES {
-        return Err(VestingError::BadRecipient);
+///
+/// Issue #217: from the KEM activation an ML-KEM-1024 or hybrid address is one too (the entry's
+/// state bytes length-prefix the key, so a longer one is unambiguous there).
+/// While an activation is scheduled and not reached such a key is [`TxError::KemNotAllowed`] (not
+/// a cached verdict); with none on this build (`KemGate::Never`, chain 22) it is `BadRecipient`,
+/// as on `main`, like every other wrong key.
+fn check_to(to: &ShieldedAddress, kem: crate::pq_policy::KemGate) -> Result<(), TxError> {
+    use crate::pq_policy::KemGate;
+    match (to.kem_scheme(), kem) {
+        _ if to.kem_ek.len() == KEM_EK_BYTES => Ok(()),
+        (Some(_), KemGate::Active) => Ok(()),
+        (Some(s), KemGate::Scheduled) => Err(TxError::KemNotAllowed(s)),
+        (Some(_), KemGate::Never) | (None, _) => Err(VestingError::BadRecipient.into()),
     }
-    Ok(())
 }
 
 fn net(amount: u64) -> Result<u64, VestingError> {
@@ -571,11 +586,12 @@ fn check_claim(
     envelope: &Envelope,
     signature: &Signature,
     chain_id: u64,
+    kem: crate::pq_policy::KemGate,
 ) -> Result<(), TxError> {
     let e = entry(ledger, id)?;
     check_nonce(e, nonce)?;
     net(amount)?;
-    check_to(to)?;
+    check_to(to, kem)?;
     let available = claimable(e, ledger.timestamp_ms(), ledger.epoch());
     if amount > available {
         return Err(VestingError::NotYetVested { available, want: amount }.into());
@@ -636,13 +652,14 @@ fn check_revoke(
     envelope: &Envelope,
     signatures: &[RevokerSignature],
     chain_id: u64,
+    kem: crate::pq_policy::KemGate,
 ) -> Result<(), TxError> {
     let e = entry(ledger, id)?;
     if !e.is_revocable() {
         return Err(VestingError::NotRevocable.into());
     }
     net(amount)?;
-    check_to(to)?;
+    check_to(to, kem)?;
     if e.treasury.as_ref() != Some(to) {
         return Err(VestingError::NotTheTreasury.into());
     }
@@ -744,15 +761,16 @@ pub(super) fn validate(
     tx: &Transaction,
     action: &Action,
     executor: &dyn ConfidentialExecutor,
+    kem: crate::pq_policy::KemGate,
 ) -> Result<(), TxError> {
     ledger.vesting().ok_or(NOT_VESTING)?;
     let chain_id = tx.chain_id;
     match action {
         Action::ClaimVested { entry, amount, nonce, to, time, r, envelope, signature } => {
-            check_claim(ledger, entry, *amount, *nonce, to, *time, r, envelope, signature, chain_id)?;
+            check_claim(ledger, entry, *amount, *nonce, to, *time, r, envelope, signature, chain_id, kem)?;
         }
         Action::RevokeVesting { entry, unvested, nonce, to, time, r, envelope, signatures } => {
-            check_revoke(ledger, entry, *unvested, *nonce, to, *time, r, envelope, signatures, chain_id)?;
+            check_revoke(ledger, entry, *unvested, *nonce, to, *time, r, envelope, signatures, chain_id, kem)?;
         }
         Action::BondVested { entry, validator, amount, registration, nonce, signature } => {
             return check_bond(ledger, entry, validator, *amount, registration.as_ref(), *nonce, signature, chain_id);
@@ -783,7 +801,8 @@ pub(super) fn apply(
     proposer: &Address,
     executor: &dyn ConfidentialExecutor,
 ) -> Result<(), TxError> {
-    validate(ledger, tx, action, executor)?;
+    // At apply, the KEM activation is the block's own height (`Ledger::kem_gate`).
+    validate(ledger, tx, action, executor, ledger.kem_gate())?;
     let now = ledger.timestamp_ms();
     let epoch = ledger.epoch();
     match action {
@@ -856,6 +875,30 @@ mod tests {
 
     fn treasury() -> ShieldedAddress {
         ShieldedAddress { pk: [9; 8], kem_ek: vec![9; KEM_EK_BYTES] }
+    }
+
+    /// Issue #217 review: a claim to an ML-KEM-1024 or hybrid address is admitted from the KEM
+    /// height, refused as `KemNotAllowed` while one is scheduled and not reached, and with none on
+    /// this build (chain 22) refused as `BadRecipient` — `main`'s permanent verdict.
+    #[test]
+    fn a_tagged_kem_claim_recipient_follows_the_kem_gate() {
+        use crate::kem::KemScheme;
+        use crate::pq_policy::KemGate;
+        for s in KemScheme::ALL {
+            let to = ShieldedAddress { pk: [2; 8], kem_ek: s.encode(&vec![0; s.raw_ek_len()]) };
+            assert_eq!(check_to(&to, KemGate::Active), Ok(()), "{s}");
+            if s.is_tagged() {
+                assert_eq!(check_to(&to, KemGate::Scheduled), Err(TxError::KemNotAllowed(s)));
+                assert_eq!(check_to(&to, KemGate::Never), Err(TxError::Vesting(VestingError::BadRecipient)));
+            } else {
+                assert_eq!(check_to(&to, KemGate::Scheduled), Ok(()));
+                assert_eq!(check_to(&to, KemGate::Never), Ok(()));
+            }
+        }
+        let junk = ShieldedAddress { pk: [2; 8], kem_ek: vec![7; 40] };
+        for g in [KemGate::Active, KemGate::Scheduled, KemGate::Never] {
+            assert_eq!(check_to(&junk, g), Err(TxError::Vesting(VestingError::BadRecipient)));
+        }
     }
 
     fn cfg(id: u8, amount: u64, start: u64, cliff: u64, linear: u64) -> VestingEntryConfig {
@@ -1045,6 +1088,23 @@ mod tests {
             m(&mut x);
             assert_ne!(x.root(), base, "mutation {i} must move the root");
         }
+        // Known-answer vector: the legacy (all 1 312-byte keys) leaf layout, `rand-vesting-leaf-2`,
+        // byte for byte what it was before the key layout (issue #213) existed.
+        assert_eq!(base.to_hex(), "ccbccf993dc7e29acf99d62db221ec86e9aef2930b03c00257fe2f9b41211968");
+    }
+
+    /// Issue #213: revoker lists with the same bytes back to back, split differently, are two
+    /// leaves (each key behind its `u32` length under `rand-vesting-leaf-3`).
+    #[test]
+    fn revoker_lists_split_differently_are_two_leaves() {
+        let (a, b) = crate::crypto::split_collision_pair();
+        let leaf = |revokers: Vec<PublicKey>| {
+            let mut e = entry(10, 0, 0, 5);
+            e.revokers = revokers;
+            e.leaf()
+        };
+        assert_ne!(leaf(a.clone()), leaf(b));
+        assert_ne!(leaf(a), leaf(vec![key(2)]));
     }
 
     #[test]

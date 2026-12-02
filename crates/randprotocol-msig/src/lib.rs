@@ -55,6 +55,7 @@ pub const PROPOSAL_VERSION: u32 = 1;
 pub const PK_BYTES: usize = 1312;
 /// A Dilithium2 signature.
 pub const SIG_BYTES: usize = 2420;
+const _: () = assert!(PK_BYTES == randprotocol_core::crypto::PUBLIC_KEY_LEN && SIG_BYTES == randprotocol_core::crypto::SIGNATURE_LEN);
 
 const CHECKED: &str = "a checked policy (Policy::check)";
 
@@ -215,7 +216,7 @@ pub fn owner_fingerprint_of(addr: &ShieldedAddress) -> String {
 
 /// [`owner_fingerprint_of`] a pasted `rand1…` address, parsed as the wallet parses one.
 pub fn owner_fingerprint_of_text(addr: &str) -> Result<String, MsigError> {
-    let a = ShieldedAddress::parse(addr.trim()).map_err(|e| invalid(format!("not a shielded address: {e}")))?;
+    let a = ShieldedAddress::parse_any(addr.trim()).map_err(|e| invalid(format!("not a shielded address: {e}")))?;
     Ok(owner_fingerprint_of(&a))
 }
 
@@ -246,7 +247,8 @@ impl ExpectedRecipient {
             Some((a, amt)) => (a.trim(), Some(parse_amount(amt).map_err(|e| format!("has a malformed amount {amt:?}: {e}"))?)),
             None => (text, None),
         };
-        let address = ShieldedAddress::parse(addr).map_err(|e| format!("is not a shielded address: {e}"))?;
+        // Any KEM scheme's address (`rand1` / `rand2` / `rand3`, issue #217).
+        let address = ShieldedAddress::parse_any(addr).map_err(|e| format!("is not a shielded address: {e}"))?;
         Ok(ExpectedRecipient { address, amount })
     }
 }
@@ -310,6 +312,18 @@ impl Policy {
             .enumerate()
             .map(|(i, s)| {
                 let b = hex::decode(s).map_err(|_| invalid(format!("signer {i} is not hex")))?;
+                // The scheme policy's `MsAuthSigner` role (issue #213): the msauth guest verifies
+                // round-3 Dilithium2 only, so a key of any scheme that role is not allowed on any
+                // chain at any height (the most permissive policy: active from block 0) is named
+                // for what it is before the length refuses it.
+                if let Some(scheme) = randprotocol_core::crypto::SigScheme::of_public_key(&b) {
+                    use randprotocol_core::pq_policy::{KeyRole, PqPolicy};
+                    if !PqPolicy::with_activation(Some(0)).allowed(KeyRole::MsAuthSigner, scheme, u64::MAX) {
+                        return Err(invalid(format!(
+                            "signer {i} is a {scheme} key; a private multisig signer is Dilithium2 only (the msauth guest verifies no other scheme)"
+                        )));
+                    }
+                }
                 let n = b.len();
                 b.try_into().map_err(|_| invalid(format!("signer {i} is {n} bytes, a Dilithium2 key is {PK_BYTES}")))
             })

@@ -608,6 +608,9 @@ pub const FRI_PROFILES: [&str; 2] = ["production", "test"];
 pub enum GenesisError {
     #[error("no validators")]
     NoValidators,
+    /// Crypto agility (issue #213): a seeded key of a scheme its role may not use at height 0.
+    #[error("{0}")]
+    SchemeNotAllowed(#[from] crate::pq_policy::PqPolicyError),
     #[error("validator {0} has zero stake")]
     ZeroStake(Address),
     #[error("validator {addr} stake {stake} is below the minimum {min}")]
@@ -930,10 +933,24 @@ impl Genesis {
     /// listing, and metadata that passes [`crate::ledger::tokens::check_metadata`]). [`Self::build`]
     /// calls this first; a caller that only wants to know whether a genesis file is well-formed,
     /// without paying for a ledger, can call it directly.
+    ///
+    /// Genesis keys are held to the scheme policy (issue #213) at height 0 under an
+    /// **unscheduled** policy — Dilithium2 only: a chain's activation row is keyed by its genesis
+    /// hash, which does not exist before the file is built, so no row can admit a tagged genesis
+    /// key. A devnet that wants one builds with [`Self::build_with_policy`].
     pub fn validate(&self) -> Result<(), GenesisError> {
+        self.validate_with_policy(&crate::pq_policy::PqPolicy::unscheduled())
+    }
+
+    /// [`Self::validate`] under the scheme policy `policy` (issue #213) instead of this build's —
+    /// a devnet's or a test's.
+    pub fn validate_with_policy(&self, policy: &crate::pq_policy::PqPolicy) -> Result<(), GenesisError> {
         if self.validators.is_empty() {
             return Err(GenesisError::NoValidators);
         }
+        // Crypto agility (issue #213): every key the file seeds is of a scheme its role may use
+        // at the genesis block — Dilithium2 only unless the policy is active at height 0.
+        crate::pq_policy::check_genesis(policy, self)?;
         if !FRI_PROFILES.contains(&self.fri_profile.as_str()) {
             return Err(GenesisError::BadFriProfile(self.fri_profile.clone()));
         }
@@ -1274,8 +1291,31 @@ impl Genesis {
         Ok(())
     }
 
+    /// Build the genesis state. The ledger's scheme policy (issue #213) is this build's row for
+    /// the genesis hash ([`crate::pq_policy::PqPolicy::for_genesis`],
+    /// `pq_policy::PQ_AGILITY_ACTIVATIONS`), unscheduled for a chain without one; the file itself
+    /// is validated as [`Self::validate`] does.
     pub fn build(&self, executor: &dyn ConfidentialExecutor) -> Result<GenesisState, GenesisError> {
-        self.validate()?;
+        self.build_inner(executor, None)
+    }
+
+    /// [`Self::build`] under the scheme policy `policy` (issue #213) instead of this build's row
+    /// for the genesis hash: the file is validated under it and the ledger runs with it. A devnet
+    /// that activates a second scheme, and the tests that model one.
+    pub fn build_with_policy(
+        &self,
+        executor: &dyn ConfidentialExecutor,
+        policy: crate::pq_policy::PqPolicy,
+    ) -> Result<GenesisState, GenesisError> {
+        self.build_inner(executor, Some(policy))
+    }
+
+    fn build_inner(
+        &self,
+        executor: &dyn ConfidentialExecutor,
+        policy: Option<crate::pq_policy::PqPolicy>,
+    ) -> Result<GenesisState, GenesisError> {
+        self.validate_with_policy(&policy.unwrap_or(crate::pq_policy::PqPolicy::unscheduled()))?;
         // The register (spec §8) is what genesis actually seeds; the validator set for epoch 0
         // is derived from it at the `ValidatorSet` boundary, where the stake widens again.
         let mut register: BTreeMap<Address, ValidatorEntry> = BTreeMap::new();
@@ -1538,6 +1578,19 @@ impl Genesis {
         // The genesis block is unsigned and has a self-referential placeholder justify; its hash
         // commits to chain id, validators, the chain switches, the bundle guest and every note.
         let proposer = validators.iter().next().expect("non-empty").public_key.clone();
+        // Issue #213: the vesting and multisig sections below write public keys back to back, a
+        // layout that is unambiguous only while every key is 1 312 bytes. When any of their keys
+        // is not (a scheme-tagged key, allowed at genesis only under a policy active at block 0),
+        // every key of both sections is written `u32 BE length ‖ bytes` and the whole commit is
+        // hashed under `rand-genesis-3` instead of `rand-genesis-2` ([`crate::crypto::KeyLayout`]).
+        // Every legacy file hashes exactly as before.
+        let key_layout = crate::crypto::KeyLayout::of(
+            self.vesting
+                .iter()
+                .flat_map(|v| v.entries.iter())
+                .flat_map(|e| std::iter::once(&e.beneficiary).chain(&e.revokers))
+                .chain(self.multisig.iter().flat_map(|m| m.accounts.iter()).flat_map(|a| a.signers.iter())),
+        );
         let mut commit = Vec::new();
         commit.extend_from_slice(&self.chain_id.to_be_bytes());
         commit.extend_from_slice(&bincode::serialize(&validators).expect("serializes"));
@@ -1722,7 +1775,7 @@ impl Genesis {
                 commit.extend_from_slice(&e.id);
                 commit.extend_from_slice(e.class.as_str().as_bytes());
                 commit.push(0);
-                commit.extend_from_slice(e.beneficiary.as_bytes());
+                key_layout.put(&mut commit, &e.beneficiary);
                 // Audit v6, STAKE-3: the revokers' count (0 = irrevocable, and then nothing
                 // more), the threshold, each key in file order — a revoke names its signers by
                 // position, so the order is a term — and the treasury's two fields. `validate`
@@ -1732,7 +1785,7 @@ impl Genesis {
                 if !e.revokers.is_empty() {
                     commit.push(e.threshold.unwrap_or(0));
                     for r in &e.revokers {
-                        commit.extend_from_slice(r.as_bytes());
+                        key_layout.put(&mut commit, r);
                     }
                     if let Some(t) = e.treasury_address() {
                         commit.extend_from_slice(&word8_to_bytes(&t.pk));
@@ -1880,7 +1933,7 @@ impl Genesis {
                 commit.extend_from_slice(&a.salt);
                 commit.push(a.threshold);
                 commit.push(a.signers.len() as u8);
-                for k in &a.signers { commit.extend_from_slice(k.as_bytes()); }
+                for k in &a.signers { key_layout.put(&mut commit, k); }
                 commit.extend_from_slice(&a.balance.to_be_bytes());
             }
             // `max_accounts` (audit v10, MSA-4): tagged and present-only, after the accounts, so
@@ -1930,7 +1983,7 @@ impl Genesis {
         }
         #[cfg(test)]
         tests::LAST_GENESIS_COMMIT.with(|c| *c.borrow_mut() = commit.clone());
-        let genesis_binding = Hash::digest_domain(b"rand-genesis-2", &commit);
+        let genesis_binding = Hash::digest_domain(key_layout.domain(b"rand-genesis-2", b"rand-genesis-3"), &commit);
         let header = BlockHeader {
             height: 0,
             view: 0,
@@ -1956,6 +2009,23 @@ impl Genesis {
         // And the hardening fork's height (monorepo #93, #94, #98, #100), the same way: this
         // build's table by genesis hash, `None` while the chain's height is not chosen.
         ledger.set_hardening_from(crate::ledger::staking::hardening_activation(&block.hash().to_hex()));
+        // And the perps engine-v2 fork: this build's table by genesis hash first (a running
+        // chain's), else the section's own `engine_v2` (a chain cut with the fork, which its hash
+        // already binds). Only under the section — the fork is the exchange's.
+        let engine_v2 = ledger.perps().and_then(|p| {
+            crate::ledger::perps::engine_v2_activation(&block.hash().to_hex()).or(p.config.engine_v2)
+        });
+        ledger.set_perps_engine_v2(engine_v2);
+        // And the scheme policy (issue #213): the caller's, or this build's rows for the genesis
+        // hash (`pq_policy::PQ_AGILITY_ACTIVATIONS`, `PQ_LEVEL3_ACTIVATIONS`), unscheduled without.
+        let policy = policy.unwrap_or_else(|| crate::pq_policy::PqPolicy::for_genesis(&block.hash().to_hex()));
+        ledger.set_pq_policy(policy);
+        // Issue #214: the custody multisig accounts level 3 holds, this build's table by genesis
+        // hash (`pq_policy::CUSTODY_ACCOUNTS`) — known only now — and their genesis signers held
+        // to level 3 when the policy is at it from block 0.
+        let custody = crate::pq_policy::custody_accounts(&block.hash().to_hex());
+        crate::pq_policy::check_genesis_custody(&policy, self, &custody)?;
+        ledger.set_custody_accounts(custody);
         Ok(GenesisState {
             chain_id: self.chain_id,
             faucet: self.faucet,
@@ -2020,7 +2090,7 @@ fn check_bridge(cfg: &BridgeConfig) -> Result<(), GenesisError> {
         ));
     }
     if let Some((i, k)) =
-        cfg.pq_guardians.iter().enumerate().find(|(_, k)| k.as_bytes().len() != crate::bridge::PQ_PUBLIC_KEY_LEN)
+        cfg.pq_guardians.iter().enumerate().find(|(_, k)| k.scheme().is_none())
     {
         return bad(format!(
             "pq_guardians[{i}] is {} bytes, not a Dilithium2 public key's {}",
@@ -2039,7 +2109,7 @@ fn check_bridge(cfg: &BridgeConfig) -> Result<(), GenesisError> {
     let Some(pause_key) = &cfg.pause_key else {
         return bad("no pause_key: a bridged chain needs the key that can pause minting".into());
     };
-    if pause_key.as_bytes().len() != crate::bridge::PQ_PUBLIC_KEY_LEN {
+    if pause_key.scheme().is_none() {
         return bad(format!(
             "pause_key is {} bytes, not a Dilithium2 public key's {}",
             pause_key.as_bytes().len(),
@@ -4859,6 +4929,7 @@ mod tests {
             engine_program_log_height: 0,
             max_pending_digests: 0,
             state_proof_keys: Vec::new(),
+            engine_v2: None,
             markets: vec![MarketSpec {
                 id: 0,
                 symbol: "BTC-PERP".into(),
@@ -6372,5 +6443,187 @@ mod tests {
         let mut upper = g.clone();
         upper.hc_auth_multisig = Some(word8_to_hex(&[23; 8]).to_uppercase());
         assert_eq!(build(&upper).hash(), with.hash());
+    }
+
+    /// Crypto agility (issue #213): a genesis may seed only keys its role may use at height 0 —
+    /// an ML-DSA-65 validator or pause key is refused under this build's (unscheduled) policy and
+    /// under one activating later, and builds under one active from block 0, whose ledger then
+    /// runs with that policy. The policy is outside the genesis hash, like the hardening height.
+    #[test]
+    fn genesis_keys_are_held_to_the_scheme_policy_at_height_0() {
+        use crate::crypto::SigScheme;
+        use crate::pq_policy::{KeyRole, PqPolicy, PqPolicyError};
+        let pq = |seed: u8| Keypair::from_seed_with(SigScheme::MlDsa65, [seed; 32]).unwrap().public_key().clone();
+        let mut g = genesis(3);
+        g.validators[2].public_key = pq(3);
+        let later = PqPolicy::with_activation(Some(1));
+        for policy in [PqPolicy::unscheduled(), later] {
+            match g.build_with_policy(&StubExecutor, policy) {
+                Err(GenesisError::SchemeNotAllowed(PqPolicyError::NotAllowed { role, scheme, height, .. })) => {
+                    assert_eq!((role, scheme, height), (KeyRole::Validator, SigScheme::MlDsa65, 0));
+                }
+                other => panic!("{policy:?}: {:?}", other.map(|s| s.hash())),
+            }
+        }
+        assert!(matches!(g.validate(), Err(GenesisError::SchemeNotAllowed(_))), "validate holds genesis keys to Dilithium2");
+        let active = PqPolicy::with_activation(Some(0));
+        let built = g.build_with_policy(&StubExecutor, active).unwrap();
+        assert_eq!(built.ledger.pq_policy(), active);
+        assert_eq!(build(&genesis(3)).ledger.pq_policy(), PqPolicy::unscheduled(), "a chain with no row is unscheduled");
+
+        let mut bridged = genesis(1);
+        bridged.faucet = false;
+        bridged.bridge = Some(bridge_cfg());
+        bridged.tokens = Some(TokensConfig {
+            registration_fee: MIN_REGISTRATION_FEE,
+            tokens: vec![],
+            mint_cap_per_day: 1,
+            max_tokens: None,
+            burn_registration_fee: None,
+            bound_note_value: None,
+            incremental_root: None,
+        });
+        bridged.bridge.as_mut().unwrap().pause_key = Some(pq(0x7f));
+        assert!(matches!(
+            bridged.validate(),
+            Err(GenesisError::SchemeNotAllowed(PqPolicyError::NotAllowed { role: KeyRole::PauseKey, .. }))
+        ));
+        assert!(bridged.validate_with_policy(&active).is_ok(), "{:?}", bridged.validate_with_policy(&active));
+    }
+
+    /// Issue #213, the key layout of the genesis commit: a multisig section (or vesting) holding a
+    /// key that is not 1 312 bytes writes every such key behind a `u32` length and is hashed under
+    /// `rand-genesis-3`, so two signer lists with the same bytes back to back are two chains; a
+    /// legacy file is still `rand-genesis-2` over the same bytes as before.
+    #[test]
+    fn genesis_key_lists_split_differently_are_two_chains() {
+        use crate::pq_policy::PqPolicy;
+        let active = PqPolicy::with_activation(Some(0));
+        let (a, b) = crate::crypto::split_collision_pair();
+        let with = |signers: Vec<PublicKey>| {
+            let mut g = genesis(3);
+            g.multisig = Some(crate::ledger::multisig::MultisigConfig {
+                create_fee: 0,
+                accounts: vec![crate::ledger::multisig::MultisigAccountConfig { salt: [9; 32], signers, threshold: 1, balance: 0 }],
+                max_accounts: None,
+            });
+            g
+        };
+        let ga = with(a.clone()).build_with_policy(&StubExecutor, active).unwrap();
+        let ca = last_genesis_commit();
+        let gb = with(b.clone()).build_with_policy(&StubExecutor, active).unwrap();
+        let cb = last_genesis_commit();
+        assert_ne!(ga.hash(), gb.hash());
+        assert_ne!(ca, cb);
+        assert_eq!(ga.block.header.parent, Hash::digest_domain(b"rand-genesis-3", &ca));
+        let mut lp = Vec::new();
+        for k in &a {
+            lp.extend_from_slice(&(k.as_bytes().len() as u32).to_be_bytes());
+            lp.extend_from_slice(k.as_bytes());
+        }
+        assert!(ca.windows(lp.len()).any(|w| w == lp.as_slice()), "every signer behind its length");
+        // A legacy signer list: `rand-genesis-2`, the keys back to back.
+        let legacy: Vec<PublicKey> = (0..6u8).map(|i| Keypair::from_seed([0x40 + i; 32]).unwrap().public_key().clone()).collect();
+        let gl = build(&with(legacy.clone()));
+        let cl = last_genesis_commit();
+        assert_eq!(gl.block.header.parent, Hash::digest_domain(b"rand-genesis-2", &cl));
+        let raw: Vec<u8> = legacy.iter().flat_map(|k| k.as_bytes().to_vec()).collect();
+        assert!(cl.windows(raw.len()).any(|w| w == raw.as_slice()), "legacy keys back to back, as before");
+    }
+
+    /// Level 3 (issue #214) at genesis: under a policy at level 3 from block 0 a legacy validator
+    /// is refused and an ML-DSA-65 one builds; a custody account's signers are held to it once
+    /// the genesis hash names the account, and no other account is.
+    #[test]
+    fn genesis_keys_are_held_to_level3_when_it_starts_at_block_0() {
+        use crate::crypto::SigScheme;
+        use crate::pq_policy::{Level3Role, PqPolicy, PqPolicyError};
+        let policy = PqPolicy::with_activation(Some(0)).with_level3(Some(0));
+        let g = genesis(3);
+        assert!(matches!(
+            g.validate_with_policy(&policy),
+            Err(GenesisError::SchemeNotAllowed(PqPolicyError::BelowLevel3 { role: Level3Role::Validator, scheme: SigScheme::Dilithium2, height: 0 }))
+        ));
+        assert!(g.validate_with_policy(&PqPolicy::with_activation(Some(0)).with_level3(Some(1))).is_ok(), "level 3 from block 1");
+        let mut pq = genesis(3);
+        for (i, v) in pq.validators.iter_mut().enumerate() {
+            v.public_key = Keypair::from_seed_with(SigScheme::MlDsa65, [0x30 + i as u8; 32]).unwrap().public_key().clone();
+        }
+        assert!(pq.validate_with_policy(&policy).is_ok());
+        let account = crate::ledger::multisig::MultisigAccountConfig {
+            salt: [9; 32],
+            signers: (0..6u8).map(|i| Keypair::from_seed([0x40 + i; 32]).unwrap().public_key().clone()).collect(),
+            threshold: 5,
+            balance: 0,
+        };
+        let id = account.id(pq.chain_id);
+        pq.multisig = Some(crate::ledger::multisig::MultisigConfig { create_fee: 0, accounts: vec![account], max_accounts: None });
+        assert_eq!(crate::pq_policy::check_genesis_custody(&policy, &pq, &[[0; 32]]), Ok(()), "not a custody account");
+        assert!(matches!(
+            crate::pq_policy::check_genesis_custody(&policy, &pq, &[id]),
+            Err(PqPolicyError::BelowLevel3 { role: Level3Role::CustodySigner, .. })
+        ));
+        let built = pq.build_with_policy(&StubExecutor, policy).unwrap();
+        assert!(built.ledger.custody_accounts().is_empty(), "no table row for a test genesis");
+    }
+
+    /// Level 3 (issue #214) on a running ledger: the treasury, a 5-of-6 custody account of
+    /// Dilithium2 signers, keeps working past the height — its five legacy signers rotate one
+    /// signer out for an ML-DSA-65 key — while a rotation bringing in a new legacy signer is
+    /// refused from the height (and taken in the block before it). An account that is not custody
+    /// is not held. Nothing is read without a level-3 height.
+    #[test]
+    fn level3_holds_new_custody_signers_and_the_legacy_treasury_keeps_signing() {
+        use crate::crypto::SigScheme;
+        use crate::pq_policy::{Level3Role, PqPolicy, PqPolicyError};
+        use crate::ledger::{Ledger, TxError};
+        use crate::types::actions::{multisig_rotate_message, SignerSignature};
+        use crate::types::{Action, Transaction};
+        const H: u64 = 10;
+        let signers: Vec<Keypair> = (0..6u8).map(|i| Keypair::from_seed([0x40 + i; 32]).unwrap()).collect();
+        let account = crate::ledger::multisig::MultisigAccountConfig {
+            salt: [9; 32],
+            signers: signers.iter().map(|k| k.public_key().clone()).collect(),
+            threshold: 5,
+            balance: 0,
+        };
+        let mut g = genesis(3);
+        let id = account.id(g.chain_id);
+        g.multisig = Some(crate::ledger::multisig::MultisigConfig { create_fee: 0, accounts: vec![account], max_accounts: None });
+        let ledger = |level3: Option<u64>, custody: bool, height: u64| {
+            let mut l = g.build_with_policy(&StubExecutor, PqPolicy::with_activation(Some(0)).with_level3(level3)).unwrap().ledger;
+            l.set_custody_accounts(if custody { vec![id] } else { vec![] });
+            l.set_height(height);
+            l
+        };
+        let rotate = |l: &Ledger, sixth: PublicKey| {
+            let mut set: Vec<PublicKey> = signers[..5].iter().map(|k| k.public_key().clone()).collect();
+            set.push(sixth);
+            let msg = multisig_rotate_message(&l.signing_domain().genesis, l.chain_id(), &id, 0, &set, 5);
+            let signatures = (0..5u8).map(|i| SignerSignature { index: i, signature: signers[i as usize].sign(msg.as_bytes()) }).collect();
+            Transaction { chain_id: l.chain_id(), bundle: None, action: Action::MultisigRotate { account: id, nonce: 0, signers: set, threshold: 5, signatures } }
+        };
+        let legacy = Keypair::from_seed([0x50; 32]).unwrap().public_key().clone();
+        let level3 = Keypair::from_seed_with(SigScheme::MlDsa65, [0x50; 32]).unwrap().public_key().clone();
+
+        let at = ledger(Some(H), true, H);
+        assert_eq!(at.validate(&rotate(&at, level3.clone()), &StubExecutor), Ok(()), "five legacy signers rotate in an ML-DSA-65 sixth");
+        assert_eq!(
+            at.validate(&rotate(&at, legacy.clone()), &StubExecutor),
+            Err(TxError::SchemeNotAllowed(PqPolicyError::BelowLevel3 { role: Level3Role::CustodySigner, scheme: SigScheme::Dilithium2, height: H }))
+        );
+        let before = ledger(Some(H), true, H - 1);
+        assert_eq!(before.validate(&rotate(&before, legacy.clone()), &StubExecutor), Ok(()), "the block before the height");
+        let other = ledger(Some(H), false, H);
+        assert_eq!(other.validate(&rotate(&other, legacy.clone()), &StubExecutor), Ok(()), "not a custody account");
+        let unscheduled = ledger(None, true, u64::MAX - 1);
+        assert_eq!(unscheduled.validate(&rotate(&unscheduled, legacy), &StubExecutor), Ok(()), "no level-3 height");
+
+        // The report: three legacy validators and the six legacy treasury signers.
+        let r = at.pq_legacy_keys();
+        assert!(r.level3_active);
+        assert_eq!(r.keys.iter().filter(|k| k.role == Level3Role::Validator).count(), 3);
+        assert_eq!(r.keys.iter().filter(|k| k.role == Level3Role::CustodySigner).count(), 6);
+        assert!(r.keys[3..].iter().all(|k| k.holder.starts_with(&hex::encode(id))));
     }
 }

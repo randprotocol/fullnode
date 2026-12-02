@@ -6,6 +6,159 @@ invariants, and known traps.
 
 ## Project memory (state as of 2026-11-08)
 
+### v0.8.10: the perps engine-v2 fork, chain 22 block 1 000 000 (monorepo #103 #104 #105 #107 #110; PR #210, release branch `release/v0.8.10`; not tagged, signed or rolled as of this writing)
+
+The hardening fork's pattern again: `ledger::perps::ENGINE_V2_ACTIVATIONS` (by genesis hash) →
+`Ledger::perps_engine_v2` (set by `Genesis::build`, else the genesis `perps.engine_v2`; restored by
+`reload_ledger`; outside the root and equality) → `perps::fork_of` / `in_drain` /
+`engine_for_window`. **Chain 22's height is `CHAIN_22_ENGINE_V2_HEIGHT = Some(1_000_000)`**, set by v0.8.10 (about
+2026-12-04 12:00Z; after the hardening fork at 900 000; release notes `docs/releases/v0.8.10.md`)
+(perps.rs, beside
+`ENGINE_V2_HC`, `ENGINE_V2_PROGRAM_LOG_HEIGHT` 14, `ENGINE_V2_HEARTBEAT_MOVE_BPS` 62,
+`ENGINE_V2_HEARTBEAT_MIN_HEIGHTS` 10). Setting it is a flag day; the test
+`the_activation_table_sets_chain_22_at_block_1_000_000_and_pins_the_contract_constants` and the
+node's `chain_22_forks_engine_v2_at_1_000_000_hardening_at_900_000_and_open_mint_at_140_000` pin
+the table and must move with it. Contract: durian.market `docs/perp-engine-v2-node-interface.md`.
+
+- New consensus state `Perps::v2` (`EngineV2State`) exists **only from the first close at or past
+  the height**; the perps root wraps it (`rand-perps-2`) and the row gets trailer
+  `rand-perps-ext-4` only then. That, not the height, keeps pre-fork roots and rows byte-identical
+  (and v0.8.9 able to read every pre-fork row). Do not create it earlier.
+- The upgrade is fixed at the close of a block (`upgrade = (height + 1, pool)`), so the upgrade
+  block is at least `F + 1` (the contract allows `F`); its `Upgrade` words are prefixed at that
+  block's close and count toward `max_block_inputs` via `check_block_room`.
+- The pool validates at the tip; the drain and the deposit form are state rules, so a
+  withdrawal pooled at tip F − 1 is left out of block F by the trial apply and stays pooled
+  (`UpgradePending` is not permanent); a plain deposit is pruned once the upgrade is fixed.
+- Keys are shape-only (`perp_vk::blob(profile, shape)`), so the four chain-22 key files serve V2.
+- Tests: `ledger::perps::tests::engine_v2::*`, `consensus::tests::four_validators_cross_the_engine_v2_fork_*`,
+  `storage` `the_engine_v2_fork_and_its_state_survive_a_restart_and_replay`, mempool
+  `across_the_engine_v2_upgrade_*`, `rpc_contract` `perps_reads_under_the_engine_v2_fork`,
+  zkvm `perps_vectors` (contract vector) and `perp_vk` (shape-only).
+- Prover pay (monorepo #109) is not in the fork: fees must be deducted by the engine or the pool
+  invariant breaks.
+
+### Crypto agility, issue #213 (2026-12-01, branch `feat/pq-agility`, not merged; nothing activates)
+
+`PublicKey` / `Signature` are scheme-tagged (`crypto::SigScheme`; `docs/pq-schemes.md`). An
+exactly 1 312 / 2 420-byte value is legacy round-3 Dilithium2 (id `0x01`, never tagged). Every
+other scheme is `id ‖ raw`: ML-DSA-44/65/87 are `0x02`/`0x03`/`0x04`, FIPS 204 pure mode,
+`ctx = "randprotocol"`, deterministic. `0x20` is the custody hybrid (issue #216, below). A signature
+verifies only under its own scheme. The role policy is `pq_policy` (`KeyRole`, `PqPolicy`,
+`check_transaction`, `check_genesis`), behind an activation keyed by genesis hash:
+**`pq_policy::PQ_AGILITY_ACTIVATIONS`**, chain 22's row **`CHAIN_22_PQ_AGILITY_HEIGHT = None`**,
+every chain without a row unscheduled (the `HARDENING_ACTIVATIONS` shape). It is held in
+`Ledger::pq_policy` (`PqPolicy::for_genesis` in `Genesis::build`, or the caller's in
+`build_with_policy`; restored by `reload_ledger`; outside the root and equality). Genesis keys are
+validated under `PqPolicy::unscheduled()` (no hash exists yet). Tests use
+`PqPolicy::with_activation`.
+
+- With the height unset, nothing consensus-visible moves. The policy refuses only tagged keys and
+  signatures, which a length rule or a verify refused anyway. Bytes that belong to no scheme are
+  left to their old rule, with their old error. **Exception kept on purpose:** a `PerpDeposit`
+  trading key (unsigned, any bytes accepted on chain 22) is checked only from activation.
+- The length rules (`check_signers`, `check_public_key`, `check_admit`, vesting, bridge
+  rotations, possession, PQ rule 3, `genesis::check_bridge`) now accept any scheme's encoding.
+  The policy, which runs first in `validate_inner` and at the head of `Mempool::precheck`, is
+  what keeps tagged keys out before activation.
+- **Fixed-layout preimages with key lists** (`multisig::account_id`, the multisig and vesting
+  leaves, the genesis commit's vesting/multisig sections, `bridge::gov` `M_rotate_pq`) go through
+  `crypto::KeyLayout`: all keys 1 312 bytes → raw, back to back, old tag (chain 22 byte for byte);
+  any other key → every key `u32 len ‖ bytes` under a same-length tag differing in its last byte
+  (`…id-2`, `…leaf-2`, `rand-vesting-leaf-3`, `rand-genesis-3`, `…rotate-pq-3/-4`). A new site
+  that writes keys by hand must use it. `M_rotate_pause` and the perps account leaf need nothing
+  (key last). Table in `docs/pq-schemes.md`, "Key lists in hashed and signed bytes".
+- `SlashEquivocation`'s cap is `staking::max_evidence_bytes(pq_active)`: 1 MiB, or 2 MiB from
+  the height.
+- **Admission height and peer scoring.** Block apply judges the policy at the block's height
+  (`Ledger::validate`, the ledger's own height). Admission judges it at the tip's next height —
+  `Mempool::precheck` and `Ledger::validate_for_admission` (mempool `insert`, the verify worker)
+  — as HotStuff judges votes and the node judges peer bindings. `PqPolicyError::NotAllowed` has
+  `never` (the policy allows the scheme for the role at no height); `admission::is_permanent`
+  caches exactly those, so on chain 22 a tagged key or signature is a cached `Reject`, as the
+  length/verify verdict on the same bytes was before the policy. Waiting for a scheduled height
+  is `Ignore`, uncached.
+
+### Level 3 for custody roles, issue #214 (2026-12-01, branch `feat/pq-mldsa65` on `feat/pq-agility`, not merged; nothing activates)
+
+**`pq_policy::PQ_LEVEL3_ACTIVATIONS`** (by genesis hash; chain 22's row
+**`CHAIN_22_PQ_LEVEL3_HEIGHT = None`**), a set row at or after the same genesis's agility row
+(compile-time check over both tables), in `PqPolicy` (`for_genesis`, `with_level3`). From it a key
+that *enters* the validator, PQ guardian or pause-key role, or the signer set of a custody multisig
+account, must be ML-DSA-65/87. The rule is `pq_policy::check_new_keys` (exhaustive over `Action`),
+called in `validate_inner` after `check_transaction` (at the same `pq_height`), with `Ledger` as
+its `KeysInState`. A key already **active** in its role is never refused. `docs/pq-schemes.md`
+"Level 3" is the prose and holds the measured numbers.
+
+- **Active only** (review of #214): `KeysInState::holds` counts a validator row with stake > 0,
+  the current guardians and the current pause key — never a pending rotation's key, never a
+  stake-0 row (a top-up `Bond` of one brings its key back in: `validator_key`). A rotation
+  accepted before the height that comes due at/after it with a key below level 3 not already
+  active is **dropped** in `close_block` (`BridgeState::drop_due_rotations_below_level3`, before
+  `activate_due_rotations`; no nonce spent, never a block failure). Rotations come due by time,
+  so the rule cannot run at submission. The report lists pending keys with `pending: true`.
+
+- **Custody accounts** are not marked anywhere on chain. `pq_policy::CUSTODY_ACCOUNTS` (by genesis
+  hash) lists them, and chain 22's row is the 5-of-6 treasury `51d02a90…439a`. The list goes into
+  `Ledger::custody_accounts` (outside the root, set by `Genesis::build`, restored by
+  `reload_ledger`). A new custody account (bridge admin) needs its id added to the row.
+- **Report:** `Ledger::pq_legacy_keys` feeds the startup warning (silent while unscheduled),
+  `rand_getPqLegacyKeys` (`NodeCommand::PqLegacyKeys`, operator-only) and `rand-node pq-legacy-keys`.
+- **Key files:** a non-Dilithium2 file has `"scheme"` and is checked against its `public_key`. A
+  Dilithium2 file has no field and is byte-identical. `NodeConfig` gained `scheme`, and the node
+  builds its key with `NodeConfig::keypair()`; never `Keypair::from_seed(cfg.seed)`. The wallet's
+  `load_authority_key` follows the file. The msauth signer refuses a non-Dilithium2 file.
+- `rand-node bench sig` measures sign/verify and QC sizes per scheme.
+
+### Custody hybrid ML-DSA-65 + SLH-DSA-SHA2-128s, issue #216 (2026-12-01, branch `feat/pq-hybrid-custody`, not merged; nothing activates)
+
+Scheme `0x20` (`SigScheme::HybridMlDsa65SlhDsa128s`): key `0x20 ‖ ML-DSA-65 pk ‖ SLH-DSA pk`, sig
+`0x20 ‖ ML-DSA-65 sig ‖ SLH-DSA sig`, both halves must verify; crate `slh-dsa =0.2.0-rc.5`
+(exact pin; a bump is a supply-chain review). **`pq_policy::PQ_CUSTODY_HYBRID_ACTIVATIONS`** (by genesis hash; chain 22's row
+**`CHAIN_22_PQ_CUSTODY_HYBRID_HEIGHT = None`**), a set row at or after the level-3 row (compile-time check), `PqPolicy::with_hybrid`. `docs/pq-schemes.md` "Custody
+hybrid" is the prose and holds the measured numbers.
+
+- The hybrid is allowed only for `Guardian`, `PauseKey`, `MultisigSigner` (from activation).
+  Never a validator: `staking::evidence_bound` counts `MAX_LATTICE_*`, not `MAX_*` (the 11 KB
+  signature would not fit). Don't widen it to validators without redoing that bound and the QC
+  sizes.
+- `PublicKey::verify` on a hybrid goes through `crypto::hybrid_verdicts` (positive verdicts only,
+  bounded FIFO). `verify_uncached` is for benches and tests that must time or count real work.
+- `bridge::pq`: a hybrid co-signature is over `rand-bridge-pq-cosign-2`; rule 4 scheme-checks the
+  whole list before any verify. `pq_cosign` follows the key's scheme.
+- `pq_policy::hybrid_signatures` (the same exhaustive walk as `check_transaction`) feeds
+  `admission::transaction_cost`; legacy cost is exactly 1.0.
+
+### KEM agility, issue #217 (2026-12-01, branch `feat/pq-mlkem1024` on `feat/pq-hybrid-custody`; not merged; nothing activates)
+
+`core::kem::KemScheme`: ML-KEM-768 is untagged (1 184 / 1 088 bytes). ML-KEM-1024 is `0x02 ‖ raw`
+and X25519 + ML-KEM-1024 is `0x03 ‖ raw` (an X-Wing-style SHA3-256 combiner). The new schemes'
+code is the node-local `zkvm/src/pq_kem.rs`. The vendored `viewing.rs` is untouched, and
+`deploy/sync-zkvm.sh` excludes the new file. No guest reads KEM bytes. The rules that read them
+(`Ledger::check_note_envelope`, `tokens::check_recipient_under`, `vesting::check_to`) admit
+tagged values only from the chain's KEM height, keyed by genesis hash:
+**`pq_policy::PQ_KEM_ACTIVATIONS`**, chain 22's row **`CHAIN_22_PQ_KEM_HEIGHT = None`**, every
+chain without a row unscheduled (a compile-time check holds each KEM row at or after its chain's
+`PQ_AGILITY_ACTIVATIONS` row). `PqPolicy::for_genesis` reads it; `PqPolicy::kem_gate` →
+`KemGate::{Active, Scheduled, Never}`, judged at the block's height at apply and at tip + 1 at
+admission (`Ledger::kem_gate_for_admission`: `validate_for_admission`, the pool's perps
+re-checks, aggregate admission, the faucet). While a height is scheduled and not reached they refuse
+them as `TxError::KemNotAllowed`, which is not cached; with **no** height (`Never`, chain 22)
+they return `main`'s permanent errors (`EnvelopeSize`/`EnvelopeTooLarge`,
+`Token(BadRecipientKey)`, `Vesting(BadRecipient)`: Reject + cached), so chain-22 admission is
+unchanged. Address text: **`rand1` = ML-KEM-768 (unchanged), `rand2` = ML-KEM-1024, `rand3` =
+hybrid**; `parse_any` refuses a prefix that disagrees with the key (`PrefixMismatch`).
+`ShieldedAddress::parse` stays `rand1`/768-only and byte-identical, because genesis and state read
+through it. `parse_any` reads every scheme. Wallet (`rand`): **default `rand1` at every height**
+(user's decision, 2026-12-02); `rand address --kem ml-kem-1024|hybrid` on request; sending,
+contacts, `randpay:` links accept `rand2`/`rand3`; `wallet::classify` scans through
+`pq_kem::ScanKeys` (all three); `pq_kem::ScanHead` parses scan heads of every scheme; a call
+auditor stays `rand1`. QR memo budget beside `amount=1`: `rand2` 116 / 38 bytes, `rand3` 66 / 22
+(ASCII / percent-encoded). The hybrid's X25519 secret is a `StaticSecret` (wiped on drop);
+`KemSecret`/`ScanKeys` are not `Clone`. Validator and aggregator
+payouts and the bridge fee recipient stay 768 at every height, because of fixed-width preimages.
+The scan cap `MAX_SCAN_ROWS` is a cost budget (`viewing::leaf_cost`).
+
 ### v0.8.9: the hardening fork, chain 22 block 900 000 (monorepo #93, #94, #98, #100; 2026-11-29, branch `fix/atk-consensus-hardening`, PR #206; not tagged, signed or rolled as of this writing)
 
 Seven rule changes behind ONE activation height, the open-mint fork's twin:

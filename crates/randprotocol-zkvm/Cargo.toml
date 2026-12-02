@@ -51,6 +51,14 @@ chacha20 = { version = "=0.10.2", default-features = false }
 # and both sides are this one implementation.
 ml-kem = "=0.3.2"
 chacha20poly1305 = "=0.11.0"
+# Issue #217 (node-local `src/pq_kem.rs`): the X25519 half of the X25519+ML-KEM-1024 hybrid and
+# its SHA3-256 combiner. Both exact versions are already in the lock (`x25519-dalek` through
+# libp2p-noise, `sha3` 0.11 through `ml-kem` itself), so no new crate enters the tree. `sha3` is
+# renamed because the dev-dependencies below pin the 0.10 line for the dilithium oracle.
+# `static_secrets`: the hybrid's long-lived X25519 secret is a `StaticSecret` (`ZeroizeOnDrop`).
+x25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize", "static_secrets"] }
+zeroize = { workspace = true }
+sha3-kem = { package = "sha3", version = "=0.11.0", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 postcard = { version = "1", features = ["alloc"] }

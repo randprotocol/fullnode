@@ -58,6 +58,8 @@ pub(crate) const SYNC_GIVE_UP: Duration = network::SYNC_REQUEST_TIMEOUT;
 pub struct NodeConfig {
     pub datadir: PathBuf,
     pub seed: [u8; 32],
+    /// The key file's signature scheme (issue #214): the node's key is `seed` under it.
+    pub scheme: randprotocol_core::crypto::SigScheme,
     pub listen: Vec<Multiaddr>,
     pub bootstrap: Vec<Multiaddr>,
     pub rpc_addr: SocketAddr,
@@ -104,6 +106,13 @@ pub struct NodeConfig {
     /// CON-601: where the pinned perps state-proof key files are read from (consulted only on a
     /// chain whose genesis lists `perps.state_proof_keys`).
     pub perps_keys: crate::perps_key::PerpsKeyOptions,
+}
+
+impl NodeConfig {
+    /// The node's key: `seed` under the key file's scheme (issue #214).
+    pub fn keypair(&self) -> Result<Keypair, randprotocol_core::crypto::CryptoError> {
+        Keypair::from_seed_with(self.scheme, self.seed)
+    }
 }
 
 /// Handles returned by `Node::start` so tests and the CLI can observe the node.
@@ -281,6 +290,18 @@ pub fn reload_ledger_from(
     // And the hardening fork's height (`staking::HARDENING_ACTIVATIONS`, the same table shape):
     // a node that came back without it would apply, from that height, what its peers refuse.
     ledger.set_hardening_from(gs.ledger.hardening_from());
+    // And the perps engine-v2 fork (`perps::ENGINE_V2_ACTIVATIONS`, else the genesis section's):
+    // a node that came back without it would, from the fork height, take the withdrawals its
+    // peers refuse, verify V2 windows against the V1 image and never record the `Upgrade` — a
+    // fork at the height.
+    ledger.set_perps_engine_v2(gs.ledger.perps_engine_v2().copied());
+    // And the scheme policy (issue #213; `pq_policy::PQ_AGILITY_ACTIVATIONS`, by genesis hash): a node that came back
+    // without it would refuse, from the activation height, every ML-DSA key its peers admit.
+    ledger.set_pq_policy(gs.ledger.pq_policy());
+    // And level 3's custody accounts (issue #214; `pq_policy::CUSTODY_ACCOUNTS`, keyed by the
+    // genesis hash): a node that came back without them would admit, from the level-3 height, a
+    // legacy custody signer its peers refuse.
+    ledger.set_custody_accounts(gs.ledger.custody_accounts().to_vec());
     // And the proof window (issue #118; genesis `proof_window_blocks`), with the anchor rows past
     // the 256 `load_ledger` reads: a node that came back at 256 would refuse every bundle whose
     // anchor or `time` is older than that and inside the genesis window — applied by its peers,
@@ -936,12 +957,12 @@ fn validate_for_pool_with(
     assemble: impl FnOnce(u64, &[Hash]) -> Result<Vec<randprotocol_core::types::CoveredBundle>, randprotocol_core::TxError>,
 ) -> Result<(), randprotocol_core::TxError> {
     let randprotocol_core::types::Action::Aggregate { covers, .. } = &tx.action else {
-        return ledger.validate(tx, executor);
+        return ledger.validate_for_admission(tx, executor);
     };
     ledger.preflight_aggregate(tx)?;
     let window = ledger.aggregation().expect("preflight checked the gate").window;
     let covered = assemble(window, covers)?;
-    ledger.validate_aggregate(tx, &covered, executor).map(|_| ())
+    ledger.validate_aggregate_for_admission(tx, &covered, executor).map(|_| ())
 }
 
 /// The covered-bundle records an aggregate's admission needs (spec §3.2), assembled from the
@@ -2711,6 +2732,35 @@ pub async fn start(cfg: NodeConfig) -> Result<NodeHandle> {
     start_with(cfg, RpcOptions::default(), NetOptions::default()).await
 }
 
+/// The startup warning lines for level 3 (issue #214): nothing while the level-3 height is
+/// unscheduled; otherwise one line saying how many legacy keys hold level-3 roles (before or
+/// past the height) and one per key.
+pub fn pq_legacy_key_warnings(r: &randprotocol_core::pq_policy::LegacyKeyReport) -> Vec<String> {
+    let Some(level3) = r.level3_height else { return Vec::new() };
+    let (hybrid, legacy): (Vec<_>, Vec<_>) = r.keys.iter().partition(|k| k.needs == "hybrid");
+    let mut out = Vec::new();
+    if !legacy.is_empty() {
+        let when = if r.level3_active { format!("past the level-3 height {level3}") } else { format!("before the level-3 height {level3}") };
+        out.push(format!(
+            "pq level 3: {} legacy key(s) still hold validator/guardian/pause/custody roles at height {} ({when}); new keys in these roles must be ml-dsa-65 or ml-dsa-87 — rotate these (`rand-node pq-legacy-keys`)",
+            legacy.len(),
+            r.height
+        ));
+        out.extend(legacy.iter().map(|k| format!("pq level 3: legacy {:?} key {} ({}){}", k.role, k.holder, k.scheme, k.pending_marker())));
+    }
+    // Issue #216: listed only once a custody-hybrid height is scheduled.
+    if let (Some(at), false) = (r.hybrid_height, hybrid.is_empty()) {
+        let when = if r.hybrid_active { format!("past the custody-hybrid height {at}") } else { format!("before the custody-hybrid height {at}") };
+        out.push(format!(
+            "pq custody hybrid: {} guardian/pause/custody key(s) are not the hybrid at height {} ({when}); new keys in these roles must be hybrid-ml-dsa-65-slh-dsa-128s — rotate these (`rand-node pq-legacy-keys`)",
+            hybrid.len(),
+            r.height
+        ));
+        out.extend(hybrid.iter().map(|k| format!("pq custody hybrid: {:?} key {} ({}){}", k.role, k.holder, k.scheme, k.pending_marker())));
+    }
+    out
+}
+
 pub async fn start_with(cfg: NodeConfig, rpc_options: RpcOptions, net_options: NetOptions) -> Result<NodeHandle> {
     // The public listener is its own socket (audit v6): the same address as the operator's
     // would make one of them unreachable, and a wildcard operator port beside it would put the
@@ -2720,7 +2770,7 @@ pub async fn start_with(cfg: NodeConfig, rpc_options: RpcOptions, net_options: N
             anyhow::bail!("--public-rpc {public} collides with --rpc {}: the public listener needs its own port", cfg.rpc_addr);
         }
     }
-    let key = Keypair::from_seed(cfg.seed).context("bad key seed")?;
+    let key = cfg.keypair().context("bad key seed")?;
     let (gs, executor) = load_genesis(&cfg.datadir)?;
     // Every verifier the node runs, on every path, through one digest-keyed cache
     // (docs/compute-optimization.md §3.3): admission fills it, apply reads it.
@@ -2810,8 +2860,15 @@ pub async fn start_with(cfg: NodeConfig, rpc_options: RpcOptions, net_options: N
     // that refused the key at startup would have nothing to vote with. `HotStuff::resume` keeps a
     // signer that is in no current set and observes until an epoch admits it; what the RPC
     // reports as *in the current set* is `active_validator`.
-    let signer = if cfg.validator { Some(Keypair::from_seed(cfg.seed)?) } else { None };
+    let signer = if cfg.validator { Some(cfg.keypair()?) } else { None };
     let mut hs = resume_consensus_from(&storage, &gs, signer, cfg.base_timeout, cfg.max_timeout, executor.clone(), stored)?;
+    // Level 3 (issue #214): once a level-3 height is set, the legacy keys still holding a
+    // validator, guardian, pause-key or custody-signer role are said here, every start. Nothing
+    // refuses them (that would halt the chain); they are what must rotate. Silent while the
+    // height is unscheduled — every chain today.
+    for line in pq_legacy_key_warnings(&hs.committed_ledger().pq_legacy_keys()) {
+        tracing::warn!("{line}");
+    }
     // The covered source (spec §3.2): on a chain that aggregates, proposals and candidates
     // carrying an `Aggregate` apply through the covered-carrying path, answered from the store.
     // Set once, before the loop's first proposal; a chain without the section never consults it.
@@ -2998,6 +3055,7 @@ pub async fn start_with(cfg: NodeConfig, rpc_options: RpcOptions, net_options: N
             ws_conns: ws_conns.clone(),
             viewing,
             scan_leaves: !rpc_options.disable_scan_leaves,
+            perps_engine_v2: gs.ledger.perps_engine_v2().copied(),
     };
     let public_rpc = match rpc_options.public_addr {
         Some(addr) => Some(rpc::serve(addr, rpc_state.for_public_listener()).await.with_context(|| format!("binding --public-rpc {addr}"))?),
@@ -3187,7 +3245,7 @@ pub async fn start_with(cfg: NodeConfig, rpc_options: RpcOptions, net_options: N
     if let Some(p) = cfg.gas_policy {
         mempool.set_gas_policy(p);
     }
-    let binding_signer = if cfg.validator { Some(Keypair::from_seed(cfg.seed)?) } else { None };
+    let binding_signer = if cfg.validator { Some(cfg.keypair()?) } else { None };
     let apply_inline = cfg.apply_inline;
     if apply_inline {
         tracing::info!("incoming proposals are applied on the consensus loop (--apply-proposals-inline)");
@@ -4527,6 +4585,9 @@ impl Node {
                 let epoch = self.hs.tip_ledger().epoch();
                 let _ = reply.send((epoch, views.iter().map(|v| self.hs.leader(*v)).collect()));
             }
+            NodeCommand::PqLegacyKeys { reply } => {
+                let _ = reply.send(self.hs.tip_ledger().pq_legacy_keys());
+            }
         }
         Ok(())
     }
@@ -4547,7 +4608,7 @@ impl Node {
     /// predicate `rand_status.faucet` reports) — refused here, naming the minter set, before
     /// anything is built, rather than by the pool after.
     async fn mint(&mut self, to: ShieldedAddress, amount: u64) -> std::result::Result<Hash, String> {
-        let key = Keypair::from_seed(self.cfg.seed).expect("seed validated at startup");
+        let key = self.cfg.keypair().expect("seed validated at startup");
         if let Some(why) = admission::faucet_refusal_at(&self.gs, self.hs.tip_ledger(), self.hs.is_validator(), &key.address()) {
             return Err(why);
         }
@@ -4566,6 +4627,11 @@ impl Node {
             ));
         }
         let height = self.hs.tip_ledger().height();
+        // Issue #217: an ML-KEM-1024 or hybrid address is sealable, but the chain admits its
+        // envelope only from the KEM activation — say so instead of pooling a refused mint.
+        // Judged at the next block's height, as the pool's admission judges the mint
+        // (`Ledger::validate_for_admission`).
+        faucet_kem_allowed(&self.hs.tip_ledger().pq_policy(), &to, height.saturating_add(1))?;
         let envelope_bytes = self.hs.tip_ledger().envelope_bytes();
         let domain = *self.hs.tip_ledger().binding_domain();
         let tx = faucet_mint_tx(&domain, self.gs.chain_id, envelope_bytes, &to, amount, height, &key, self.executor.as_ref())?;
@@ -4684,6 +4750,8 @@ impl Node {
                         &mut self.peers.entry(id.propagation_source).or_default().binding_bucket,
                         &self.binding_limiter,
                         |a| hs.knows_validator(a),
+                        &hs.tip_ledger().pq_policy(),
+                        hs.tip_ledger().height().saturating_add(1),
                         &b,
                         Instant::now(),
                         now_ms(),
@@ -5984,7 +6052,7 @@ impl Node {
         ccfg.domain = self.gs.signing_domain();
         ccfg.base_timeout = self.cfg.base_timeout;
         ccfg.max_timeout = self.cfg.max_timeout;
-        let signer = if self.hs.is_validator() { Some(Keypair::from_seed(self.cfg.seed)?) } else { None };
+        let signer = if self.hs.is_validator() { Some(self.cfg.keypair()?) } else { None };
         let safety = self.hs.safety_state();
         // The certified chain the replica being replaced holds (audit v5, CON-4): what extends
         // the new head is put back, the rest — at or under it, or off the synced branch — is
@@ -6063,6 +6131,23 @@ impl Node {
     }
 }
 
+/// Issue #217: whether the chain admits a mint to `to` in the block at `height` as far as its
+/// KEM scheme goes (`PqPolicy::kem_allowed`; the chain's `pq_policy::PQ_KEM_ACTIVATIONS` row).
+/// The faucet asks for the tip's next block. An address of no scheme passes here and is refused, as
+/// before, when it is sealed.
+pub fn faucet_kem_allowed(
+    policy: &randprotocol_core::pq_policy::PqPolicy,
+    to: &ShieldedAddress,
+    height: u64,
+) -> std::result::Result<(), String> {
+    match to.kem_scheme() {
+        Some(s) if !policy.kem_allowed(s, height) => Err(format!(
+            "a {s} address is not admitted on this chain before the KEM activation height (pq_policy::PQ_KEM_ACTIVATIONS)"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The faucet mint's transaction: a note for `to` sealed in the chain's own envelope format
 /// (`EnvelopeFormat::for_chain(envelope_bytes)`, spec 2026-09-26 §2.4), signed by `minter`.
 ///
@@ -6096,6 +6181,34 @@ pub fn faucet_mint_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #214: the startup warning says nothing while the level-3 height is unscheduled, and
+    /// once it is set names every legacy key, before the height and past it.
+    #[test]
+    fn the_level3_startup_warning_names_legacy_keys_once_scheduled() {
+        use randprotocol_core::pq_policy::{LegacyKeyReport, Level3Role, PqPolicy};
+        let legacy = || vec![(Level3Role::Validator, "v1".to_string(), Keypair::from_seed([1; 32]).unwrap().public_key().clone())];
+        assert!(pq_legacy_key_warnings(&LegacyKeyReport::new(&PqPolicy::unscheduled(), 9, &[], legacy())).is_empty());
+        let scheduled = PqPolicy::with_activation(Some(0)).with_level3(Some(10));
+        let before = pq_legacy_key_warnings(&LegacyKeyReport::new(&scheduled, 9, &[], legacy()));
+        assert_eq!(before.len(), 2);
+        assert!(before[0].contains("1 legacy key(s)") && before[0].contains("before the level-3 height 10"), "{before:?}");
+        assert_eq!(before[1], "pq level 3: legacy Validator key v1 (dilithium2)");
+        let past = pq_legacy_key_warnings(&LegacyKeyReport::new(&scheduled, 10, &[], legacy()));
+        assert!(past[0].contains("past the level-3 height 10"));
+        assert!(pq_legacy_key_warnings(&LegacyKeyReport::new(&scheduled, 10, &[], vec![])).is_empty(), "nothing left to rotate");
+        // Issue #216: a custody-hybrid height adds its own lines for custody keys that are level 3
+        // but not the hybrid; the legacy lines are unchanged.
+        let hybrid = scheduled.with_hybrid(Some(20));
+        let mut keys = legacy();
+        let ml65 = Keypair::from_seed_with(randprotocol_core::crypto::SigScheme::MlDsa65, [2; 32]).unwrap();
+        keys.push((Level3Role::Guardian, "guardian 0".to_string(), ml65.public_key().clone()));
+        let w = pq_legacy_key_warnings(&LegacyKeyReport::new(&hybrid, 20, &[], keys));
+        assert_eq!(w.len(), 4, "{w:?}");
+        assert_eq!(w[1], "pq level 3: legacy Validator key v1 (dilithium2)");
+        assert!(w[2].contains("1 guardian/pause/custody key(s) are not the hybrid") && w[2].contains("past the custody-hybrid height 20"), "{w:?}");
+        assert_eq!(w[3], "pq custody hybrid: Guardian key guardian 0 (ml-dsa-65)");
+    }
 
     /// Constraint set 9 (the MODQ chip) moved every verifier key and the proof encoding, so a
     /// set-9-or-later build verifies none of chain 18's, 19's or 20's proofs and must refuse their
@@ -8297,6 +8410,46 @@ mod tests {
         }));
         let err = got.expect("the finding: sealing to a length-valid bad key panics").expect_err("refused");
         assert!(err.contains("not a valid ML-KEM-768 encapsulation key"), "{err}");
+        // Issue #217: the same for an ML-KEM-1024 and a hybrid key — length-valid (tagged) bytes
+        // that fail the modulus check are an error, not a panic inside the KEM.
+        use randprotocol_core::kem::KemScheme;
+        for (s, what) in [(KemScheme::MlKem1024, "ML-KEM-1024"), (KemScheme::XWingMlKem1024, "ML-KEM-1024")] {
+            to.kem_ek = s.encode(&vec![0xff; s.raw_ek_len()]);
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                faucet_mint_tx(gs.ledger.binding_domain(), gs.ledger.chain_id(), gs.ledger.envelope_bytes(), &to, 1_000, gs.ledger.height(), &key(1), &ex)
+            }));
+            let err = got.unwrap_or_else(|_| panic!("{s}: sealing to a bad key panics")).expect_err("refused");
+            assert!(err.contains(&format!("not a valid {what} encapsulation key")), "{s}: {err}");
+            // A wrong length under a tag is refused too.
+            to.kem_ek.pop();
+            let err = faucet_mint_tx(gs.ledger.binding_domain(), gs.ledger.chain_id(), gs.ledger.envelope_bytes(), &to, 1_000, gs.ledger.height(), &key(1), &ex)
+                .expect_err("refused");
+            assert!(err.contains("bytes"), "{s}: {err}");
+        }
+    }
+
+    /// Issue #217: a faucet mint to a valid ML-KEM-1024 or hybrid address seals (the envelope is
+    /// its scheme's, as long as the memo envelope plus the longer ciphertext), and the node refuses
+    /// it before the KEM activation and passes it from it; ML-KEM-768 at every height.
+    #[test]
+    fn a_faucet_mint_to_a_tagged_kem_address_waits_for_the_kem_height() {
+        use randprotocol_core::kem::KemScheme;
+        use randprotocol_core::pq_policy::PqPolicy;
+        let ex = ZkExecutor::new(randprotocol_zkvm::machine::FriProfile::Test);
+        let gs = crate::storage::fixtures::genesis(1);
+        let vk = randprotocol_zkvm::notes::SpendKey([4; 8]).viewing_key();
+        for s in KemScheme::ALL {
+            let to = randprotocol_zkvm::pq_kem::address_of(&vk, s);
+            let unset = faucet_kem_allowed(&PqPolicy::unscheduled(), &to, 1_000);
+            assert_eq!(unset.is_ok(), !s.is_tagged(), "{s}: {unset:?}");
+            assert!(faucet_kem_allowed(&PqPolicy::unscheduled().with_kem_activation(Some(5)), &to, 5).is_ok());
+            let memo = Some(randprotocol_core::notes::MEMO_ENVELOPE_BYTES);
+            let tx = faucet_mint_tx(gs.ledger.binding_domain(), gs.ledger.chain_id(), memo, &to, 1_000, 1, &key(1), &ex).unwrap();
+            let randprotocol_core::Action::Mint { envelope, cm, .. } = &tx.action else { panic!("a mint") };
+            assert_eq!(envelope.len(), randprotocol_core::notes::MEMO_ENVELOPE_BYTES + s.envelope_overhead(), "{s}");
+            let keys = randprotocol_zkvm::pq_kem::ScanKeys::of(&vk);
+            assert_eq!(keys.open_as_receiver(envelope, *cm).map(|(_, n)| n.amount), Some(1_000), "{s}");
+        }
     }
 
     /// The 2026-09-27 reviews' coverage gap: nothing caught a panic inside proof verification,
@@ -8402,6 +8555,7 @@ mod tests {
             viewing_open: false,
             datadir: PathBuf::new(),
             seed: *key(1).seed(),
+            scheme: key(1).scheme(),
             listen: Vec::new(),
             bootstrap: Vec::new(),
             rpc_addr: "127.0.0.1:0".parse().unwrap(),

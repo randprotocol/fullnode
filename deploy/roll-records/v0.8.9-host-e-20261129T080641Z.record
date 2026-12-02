@@ -1,0 +1,34 @@
+# Roll record — v0.8.9-host-e, one host at a time (a node-only, same-chain roll; no genesis, no cut).
+#
+# Written by deploy/roll-fleet.sh as the roll ran (audit v14, PROC-751); not written by hand.
+# Every value on a host: line was read from that host by the gate at the time given. Names
+# only: the fleet's addresses are the operator's (the private configuration repository).
+
+release: v0.8.9-host-e
+tool: deploy/roll-fleet.sh (7c797926, deploy/ modified) calling deploy/update-droplet.sh per host
+binary: rand-node sha256 6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586; rand sha256 d02c74c5530810f86c1b76e2b8373df93adb634e0bf4819ddc46b143437c3f71
+authenticated: signed: SHA256SUMS sha256 06130a20f359509832507e5f702d2c0690532e077bce8b4a93f5a66ad2869570, /Users/dendisuhubdy/.rand-chain22/rel-v0.8.9/SHA256SUMS is signed by dendi@randprotocol (1 of the required 1)
+gate: height within 5 of the reference, at least 10 peers, service active, installed rand-node is the release's, reference past its height before the host was stopped; timeout 10800 s, poll 10 s
+order: A E
+skipped: none (--skip; not contacted)
+started: 2026-11-29T08:06:41Z
+host: A started=2026-11-29T08:06:43Z updated=2026-11-29T08:06:51Z rejoined=2026-11-29T08:06:54Z polls=1 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=613725 peers=25 ref=E ref-height=613727 ref-height-before=613717
+host: E started=2026-11-29T08:06:55Z updated=2026-11-29T08:07:44Z rejoined=2026-11-29T08:57:48Z polls=214 active=active rand-node-sha256=6d79d1dc5e976f0a50907e1fe7d1aea857496062f90276395721c2ae18e3c586 height=616185 peers=25 ref=A ref-height=616186 ref-height-before=613728
+result: complete — every host in the order rolled and rejoined
+rolled: 2 of 2
+not-rolled: none
+finished: 2026-11-29T08:57:48Z
+# Notes (added by hand after the roll):
+# - The v0.8.9 roll ran as three records: v0.8.9-20261129T054404Z (17 validators, then STOPPED at
+#   ARCHIVE = obs1, whose startup chain verification outlasted the 900 s gate; E not rolled),
+#   v0.8.9-guardian-hosts-20261129T064959Z (g1-g6) and this one (A already current and left alone
+#   as the reference, then E with a 10 800 s gate).
+# - obs1 was installed at 06:34:39Z and back in step at about 07:23Z; E took 51 min. Both archives
+#   re-verify the whole chain after a binary change (about 610 000 blocks); at v0.8.8 it took 4 min.
+#   The public RPC (host E) was unavailable from 08:07Z to 08:57Z.
+# - The guardian hosts ran as a second pass because roll-fleet.sh reads only NODE_ lines that are
+#   /ip4/ multiaddrs: bare-IP lines for them were dropped from the first pass without a message.
+# - The third-party site node (durian) was rolled by hand at 08:59Z: /opt/durian/bin-v089 (files
+#   checked against the signed SHA256SUMS), unit path bin-v088 -> bin-v089, old unit kept .bak-v088.
+# - archive2 (old account) was skipped by name: unreachable, not on chain 22.
+# - Fork: chain 22 block 900 000 (CHAIN_22_HARDENING_HEIGHT); at 08:57Z the tip was about 616 200.

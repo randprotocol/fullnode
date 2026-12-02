@@ -33,7 +33,7 @@ use randprotocol_core::notes::{word8_from_hex, EnvelopeFormat, Word8};
 use randprotocol_core::{Action, BindingDomain, Hash, Keypair, PublicKey, Signature, Transaction};
 use randprotocol_zkvm::address::seal_note_as;
 use randprotocol_zkvm::executor::ZkExecutor;
-use randprotocol_zkvm::machine::{FriProfile, Tier, TIERS};
+use randprotocol_zkvm::machine::{Backend, FriProfile, Tier, TIERS};
 use randprotocol_zkvm::notes::Note;
 use randprotocol_zkvm::viewing::TxKey;
 use serde::{Deserialize, Serialize};
@@ -145,9 +145,39 @@ pub struct PerpsState {
     /// when unset (chain 21) or from a node that predates the field. Set, a proof of any other
     /// shape is refused by every node, so `rand perp prove` proves at the canonical shape only.
     pub state_proof_keys: Vec<randprotocol_core::confidential::ProofShape>,
+    /// Engine v2 fork (`rand_getPerps.engine_v2`): the V2 image's hc, the fork height (a window
+    /// ending at or above it is verified against that hc) and its program height. `None` on a
+    /// chain without the fork, or from a node that predates the field.
+    pub engine_v2: Option<(Word8, u64, u8)>,
+    /// Engine v2 fork: the block that records the `Upgrade` (`rand_getPerps.upgraded_height`);
+    /// from it on a deposit must be `PerpDepositRefundable`. `None` before it, and without the fork.
+    pub upgraded_height: Option<u64>,
 }
 
 impl PerpsState {
+    /// The program commitment a state proof over a window ending at `to_height` is verified
+    /// against: the V2 image's from the fork height on, the genesis `engine_hc` before it.
+    pub fn hc_for(&self, to_height: u64) -> Word8 {
+        match self.engine_v2 {
+            Some((hc, fork_height, _)) if to_height >= fork_height => hc,
+            _ => self.engine_hc,
+        }
+    }
+
+    /// The engine program-height pin a window ending at `to_height` is checked against (CON-60):
+    /// the V2 image's from the fork height on, the genesis `engine_program_log_height` before it.
+    pub fn program_log_height_for(&self, to_height: u64) -> u8 {
+        match self.engine_v2 {
+            Some((_, fork_height, plh)) if to_height >= fork_height => plh,
+            _ => self.engine_program_log_height,
+        }
+    }
+
+    /// Whether the chain has fixed its engine-v2 upgrade: every deposit is then refundable.
+    pub fn upgraded(&self) -> bool {
+        self.upgraded_height.is_some()
+    }
+
     /// Decode `rand_getPerps`; a chain without the `perps` section (`{"enabled": false}`) is an
     /// error, since every perp action is refused there.
     pub fn from_json(v: &Value) -> Result<PerpsState> {
@@ -184,6 +214,21 @@ impl PerpsState {
                     })
                     .collect::<Result<_>>()?,
                 None => Vec::new(),
+            },
+            engine_v2: match &v["engine_v2"] {
+                Value::Null => None,
+                e => Some((
+                    word8_of(&e["hc"], "rand_getPerps.engine_v2.hc")?,
+                    u64_of(&e["fork_height"], "engine_v2.fork_height")?,
+                    match &e["program_log_height"] {
+                        Value::Null => 0,
+                        h => u8::try_from(u64_of(h, "engine_v2.program_log_height")?)?,
+                    },
+                )),
+            },
+            upgraded_height: match &v["upgraded_height"] {
+                Value::Null => None,
+                h => Some(u64_of(h, "upgraded_height")?),
             },
         })
     }
@@ -426,12 +471,65 @@ pub async fn submit_perp_deposit(
     chain_id: u64,
     wait: bool,
 ) -> Result<Submission> {
-    if amount == 0 {
-        bail!("a deposit of 0 credits nothing");
-    }
     let action = Action::PerpDeposit {
         trading_key: trading_key.clone(),
     };
+    submit_perp_deposit_action(
+        rpc, w, store, action, amount, collateral_asset, fee, profile, proving, chain_id, wait,
+    )
+    .await
+}
+
+/// Engine v2 fork: a deposit of `amount` into the account `trading_key` owns that names its own
+/// refund — the note the chain pays back to this wallet when the engine cannot seat the account
+/// (durian.market engine-v2 contract §4): [`PERP_FROM`], the collateral `asset`, `time` (a chain
+/// height in the bundle time window) and a fresh blinding, with the envelope sealed to this
+/// wallet — a withdrawal request's opening ([`withdraw_action`]). The form every deposit takes
+/// once `rand_getPerps` reports `upgraded_height`. Returns the action and the refund note.
+pub fn refundable_deposit_action(
+    w: &Wallet,
+    trading_key: &PublicKey,
+    amount: u64,
+    asset: u32,
+    time: u32,
+    format: EnvelopeFormat,
+) -> Result<(Action, Note)> {
+    if amount == 0 {
+        bail!("a deposit of 0 credits nothing");
+    }
+    let recipient = w.address.clone();
+    let note = Note::new(recipient.pk, PERP_FROM, amount, asset, time);
+    let envelope = seal_note_as(format, &w.vk, &recipient, &note, &TxKey::random(), "")
+        .map_err(|e| anyhow!("sealing the refund envelope: {e}"))?;
+    let action = Action::PerpDepositRefundable {
+        trading_key: trading_key.clone(),
+        recipient,
+        r: note.r,
+        time,
+        envelope,
+    };
+    Ok((action, note))
+}
+
+/// [`submit_perp_deposit`] with the deposit action given — a `PerpDeposit` or (engine v2 fork) a
+/// `PerpDepositRefundable` ([`refundable_deposit_action`]); the bundle is the same either way.
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_perp_deposit_action(
+    rpc: &RpcClient,
+    w: &Wallet,
+    store: &mut NoteStore,
+    action: Action,
+    amount: u64,
+    collateral_asset: u32,
+    fee: u64,
+    profile: FriProfile,
+    proving: &Proving,
+    chain_id: u64,
+    wait: bool,
+) -> Result<Submission> {
+    if amount == 0 {
+        bail!("a deposit of 0 credits nothing");
+    }
     if collateral_asset == 0 {
         return wallet::submit(
             rpc,
@@ -631,7 +729,7 @@ pub async fn prove_and_submit_state_proof(
     submit: bool,
     wait: bool,
 ) -> Result<(Hash, u8, usize)> {
-    prove_and_submit_state_proof_shaped(rpc, chain_id, image, job, tier, profile, submit, wait, Some(false)).await
+    prove_and_submit_state_proof_shaped(rpc, chain_id, image, job, tier, profile, submit, wait, Some(false), Backend::Cpu).await
 }
 
 /// CON-60: whether `rand perp prove` proves at the canonical state-proof shape — `canonical` when
@@ -662,7 +760,8 @@ pub fn pad_witness_canonical(witness: &mut Vec<u32>, max_tier: u8) -> Result<()>
 /// [`prove_and_submit_state_proof`], and at the chain's canonical state-proof shape when
 /// [`proves_canonical`]`(canonical, ..)` (CON-60, `docs/perps.md`): tier `max_tier` and the
 /// witness padded by [`pad_witness_canonical`], the shape every node keeps a key for. A `--tier`
-/// other than `max_tier` is refused then. `canonical` is `None` for the chain's default.
+/// other than `max_tier` is refused then. `canonical` is `None` for the chain's default. `backend`
+/// is where the proof is made (`--cuda`): the same proof, the same checks.
 #[allow(clippy::too_many_arguments)]
 pub async fn prove_and_submit_state_proof_shaped(
     rpc: &RpcClient,
@@ -674,7 +773,45 @@ pub async fn prove_and_submit_state_proof_shaped(
     submit: bool,
     wait: bool,
     canonical: Option<bool>,
+    backend: Backend,
 ) -> Result<(Hash, u8, usize)> {
+    let (tx, tier, bytes) = prove_state_proof(rpc, chain_id, image, job, tier, profile, canonical, false, backend).await?;
+    let hash = if submit { submit_perp_signed(rpc, chain_id, tx.action, wait).await? } else { tx.hash() };
+    Ok((hash, tier, bytes))
+}
+
+/// The proving half of `rand perp prove`: every check of [`prove_and_submit_state_proof_shaped`],
+/// then the proof, returned as the complete `PerpStateProof` transaction — nothing is submitted.
+///
+/// With `ahead` (`rand perp prove --out`) the job may start past the chain's `proved_height`: a
+/// window is a function of the chain's recorded blocks alone, so a backlog can be proved on
+/// several machines at once and submitted in order later ([`submit_state_proof_tx`]). Its
+/// `R_from` cannot be compared to a root the chain has not reached yet — the proof binds it, and
+/// the ledger refuses the transaction at inclusion if the chain got to another root — so that
+/// one check is made only when the job does start at the proved height. A job from below the
+/// proved height is refused as before, and so is every other mismatch: the recorded heights of
+/// the span, each block's digest, the image's `hc`, the shape, the tier and the proof's size.
+///
+/// A state proof binds no time, anchor or tip: its segment is the two heights, the two roots,
+/// the payouts digest, the fees and the block digests, and the transaction carries no bundle and
+/// no signature. One made ahead stays valid for as long as the chain's proved root is the root
+/// it starts from.
+///
+/// `backend` is where the STARK is made (`rand perp prove --cuda`: `Backend::Cuda`, the LDEs and
+/// Merkle commits on the GPU). Every check above and below is the same on every backend, and the
+/// proof is the same statement at the same shape ([`randprotocol_zkvm::executor::prove_perp_on`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn prove_state_proof(
+    rpc: &RpcClient,
+    chain_id: u64,
+    image: &Path,
+    job: &ProveJob,
+    tier: Option<u8>,
+    profile: FriProfile,
+    canonical: Option<bool>,
+    ahead: bool,
+    backend: Backend,
+) -> Result<(Transaction, u8, usize)> {
     let state = PerpsState::fetch(rpc).await?;
     let canonical = proves_canonical(canonical, &state);
     // CON-601: a chain pinning its state-proof keys admits their shapes only — the canonical ones.
@@ -687,14 +824,14 @@ pub async fn prove_and_submit_state_proof_shaped(
     job.check_for(state.sparse_windows)?;
     let executor = ZkExecutor::new(profile);
     let (segment, r_from, r_to) = job_segment(job, &executor);
-    if job.from_height != state.proved_height {
+    if job.from_height != state.proved_height && !(ahead && job.from_height > state.proved_height) {
         bail!(
             "the job starts at height {}; the chain's proved_height is {}",
             job.from_height,
             state.proved_height
         );
     }
-    if r_from != state.proved_root {
+    if job.from_height == state.proved_height && r_from != state.proved_root {
         bail!(
             "the job's R_from {} is not the chain's proved_root {}",
             randprotocol_core::notes::word8_to_hex(&r_from),
@@ -730,7 +867,8 @@ pub async fn prove_and_submit_state_proof_shaped(
         .with_context(|| format!("reading the engine image {}", image.display()))?;
     let program = randprotocol_zkvm::codec::program_from_bytes(&bytes)
         .map_err(|e| anyhow!("{} is not a program image: {e}", image.display()))?;
-    check_image_hc(&program, &state.engine_hc)?;
+    // Engine v2 fork: the image is held to the hc the chain verifies this window against.
+    check_image_hc(&program, &state.hc_for(job.to_height))?;
     let mut witness = job_witness(job);
     let tier = if canonical {
         if tier.is_some_and(|t| t != state.max_tier) {
@@ -771,16 +909,20 @@ pub async fn prove_and_submit_state_proof_shaped(
         .tier;
     let tier = pick_tier(tier, needed, state.max_tier)?;
     let started = Instant::now();
+    let profiling = crate::stage_profile::start();
     let (proof, _, proved_tier) =
-        randprotocol_zkvm::executor::prove_perp(profile, &program, &witness, &segment, Some(tier))
+        randprotocol_zkvm::executor::prove_perp_on(profile, &program, &witness, &segment, Some(tier), backend)
             .map_err(|e| anyhow!("proving the window: {e}"))?;
     let secs = started.elapsed().as_secs_f64();
     eprintln!(
-        "proved {}..={} at tier {proved_tier}: {} bytes in {secs:.1} s",
+        "proved {}..={} at tier {proved_tier} on {backend:?}: {} bytes in {secs:.1} s",
         job.from_height + 1,
         job.to_height,
         proof.len()
     );
+    if let Some(p) = profiling {
+        eprint!("{}", p.report());
+    }
     if proved_tier > state.max_tier {
         bail!(
             "the proof is tier {proved_tier}, over this chain's max_tier {}: nothing submitted",
@@ -803,17 +945,141 @@ pub async fn prove_and_submit_state_proof_shaped(
         fees: job.fees,
         proof,
     };
-    let hash = if submit {
-        submit_perp_signed(rpc, chain_id, action, wait).await?
-    } else {
-        Transaction {
-            chain_id,
-            bundle: None,
-            action,
-        }
-        .hash()
+    Ok((Transaction { chain_id, bundle: None, action }, proved_tier, proof_bytes))
+}
+
+/// Write `tx` — a state proof made ahead by [`prove_state_proof`] — to `path` as one line of hex,
+/// the bytes `rand_sendTransaction` takes. Refused when `path` exists: a proof is minutes of
+/// work and is never overwritten.
+pub fn write_state_proof_tx(path: &Path, tx: &Transaction) -> Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("creating {} (--out never overwrites a file)", path.display()))?;
+    file.write_all(hex::encode(tx.encode()).as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Read a file [`write_state_proof_tx`] wrote; anything but a bundle-less `PerpStateProof`
+/// transaction is refused.
+pub fn read_state_proof_tx(path: &Path) -> Result<Transaction> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes = hex::decode(text.trim()).map_err(|e| anyhow!("{} is not hex: {e}", path.display()))?;
+    let tx = Transaction::decode(&bytes).map_err(|e| anyhow!("{} does not decode as a transaction: {e}", path.display()))?;
+    if tx.bundle.is_some() || !matches!(tx.action, Action::PerpStateProof { .. }) {
+        bail!("{} is not a perp state proof", path.display());
+    }
+    Ok(tx)
+}
+
+/// `rand perp verify-proof`: verify a state proof `rand perp prove --out` wrote, here, the way a
+/// node verifies it — against the job it was proved from and under the chain's pinned keys —
+/// without submitting anything. A check of a proof made on another backend (`--cuda`) or another
+/// machine before it is sent; it needs only the job, the file, the key files and an RPC.
+///
+/// The transaction's heights, payouts, fees and new root must be the job's; the segment is the
+/// job's ([`job_segment`]: `R_from` from its `state_before`, each `D_h` from its blocks — the
+/// same words `rand perp prove` checked against `rand_getPerpInputs`). Then the ledger's own
+/// steps, through the node's executor ([`ZkExecutor`]): under the chain's engine program-height
+/// pin, the header's shape (`perp_proof_admissible`); under its `state_proof_keys`, the declared
+/// shape must be pinned, every pinned key file in `key_dir` must have its pinned SHA-256 and
+/// install (`install_perp_vk`), and the STARK is verified under the installed key only — no key
+/// is built, as on a node; then `verify_perp` and the engine's two output words (its version and
+/// the window's block count). Returns the shape the proof declares.
+pub async fn verify_state_proof_tx(
+    rpc: &RpcClient,
+    tx: &Transaction,
+    job: &ProveJob,
+    key_dir: &Path,
+    profile: FriProfile,
+) -> Result<randprotocol_core::confidential::ProofShape> {
+    let Action::PerpStateProof { from_height, to_height, new_root, payouts, fees, proof } = &tx.action else {
+        bail!("not a perp state proof");
     };
-    Ok((hash, proved_tier, proof_bytes))
+    if (*from_height, *to_height) != (job.from_height, job.to_height) {
+        bail!("the proof is for {from_height}..{to_height}; the job is {}..{}", job.from_height, job.to_height);
+    }
+    if payouts != &job.payouts || *fees != job.fees {
+        bail!("the proof's payouts or fees are not the job's");
+    }
+    let v = rpc.get_perps().await?;
+    let state = PerpsState::from_json(&v)?;
+    let pins: Vec<randprotocol_core::ledger::perps::StateProofKeyPin> = match v["state_proof_keys"].as_array() {
+        Some(a) => a
+            .iter()
+            .map(|k| serde_json::from_value(k.clone()).map_err(|e| anyhow!("rand_getPerps.state_proof_keys: {e}")))
+            .collect::<Result<_>>()?,
+        None => Vec::new(),
+    };
+    let executor = ZkExecutor::new(profile);
+    let (segment, _, r_to) = job_segment(job, &executor);
+    if &r_to != new_root {
+        bail!("the proof's new root is not the job's R_to");
+    }
+    let shape = executor.perp_proof_shape(proof).ok_or_else(|| anyhow!("the proof's header does not decode"))?;
+    // Engine v2 fork: a window is verified against the image pinned for its end, as a node does
+    // (`ledger::perps::engine_for_window`): V2's hc and program height from the fork height on.
+    let (engine_hc, engine_plh) = (state.hc_for(*to_height), state.program_log_height_for(*to_height));
+    executor.set_perp_config(state.max_tier, engine_plh);
+    if !executor.perp_proof_admissible(proof, &engine_hc, state.max_tier, &segment, engine_plh) {
+        bail!("refused before any key: the header ({shape:?}) or the segment digest is not what this chain admits");
+    }
+    if !pins.is_empty() {
+        if !pins.iter().any(|p| p.admits(&shape)) {
+            bail!("the proof declares {shape:?}, none of the chain's {} pinned state-proof key shapes", pins.len());
+        }
+        executor.set_perp_pinned_keys(&pins.iter().map(|p| (p.shape(), p.sha256)).collect::<Vec<_>>());
+        for pin in &pins {
+            let path = key_dir.join(randprotocol_zkvm::executor::perp_vk::file_name(profile, &pin.shape()));
+            let bytes = std::fs::read(&path).with_context(|| format!("reading the pinned key {} (--keys-dir)", path.display()))?;
+            let got = randprotocol_zkvm::executor::perp_vk::digest(&bytes);
+            if got != pin.sha256_hex() {
+                bail!("{} has sha256 {got}, not the {} the chain pins", path.display(), pin.sha256_hex());
+            }
+            executor.install_perp_vk(&bytes).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+        }
+    }
+    let started = Instant::now();
+    let outcome = executor
+        .verify_perp(&engine_hc, state.max_tier, &segment, proof)
+        .map_err(|e| anyhow!("the STARK does not verify: {e}"))?;
+    let n_blocks = job.blocks.len() as u64;
+    if outcome.outputs[0] != randprotocol_core::ledger::perps::PERP_VERSION || u64::from(outcome.outputs[1]) != n_blocks {
+        bail!("the engine's outputs {:?} are not version {} over {n_blocks} blocks", &outcome.outputs[..2], randprotocol_core::ledger::perps::PERP_VERSION);
+    }
+    eprintln!(
+        "verified in {:.2} s under {}",
+        started.elapsed().as_secs_f64(),
+        if pins.is_empty() { "a key built here (this chain pins none)".to_string() } else { format!("the pinned key for {shape:?}") }
+    );
+    Ok(shape)
+}
+
+/// `rand perp submit-proof`: submit a state proof made ahead, waiting for it to commit with
+/// `wait`. Refused, with nothing sent, when it is for another chain or when the chain's
+/// `proved_height` is not the proof's `from_height` — the ledger takes windows in order only, so
+/// the window before must commit first (and a window already proved is not sent again).
+pub async fn submit_state_proof_tx(rpc: &RpcClient, chain_id: u64, tx: Transaction, wait: bool) -> Result<Hash> {
+    let Action::PerpStateProof { from_height, to_height, .. } = &tx.action else {
+        bail!("not a perp state proof");
+    };
+    let (from, to) = (*from_height, *to_height);
+    if tx.chain_id != chain_id {
+        bail!("the proof is for chain {}; this node is on chain {chain_id}", tx.chain_id);
+    }
+    let proved = PerpsState::fetch(rpc).await?.proved_height;
+    if proved != from {
+        bail!(
+            "the proof covers {}..={to}; the chain's proved_height is {proved}: {}",
+            from.saturating_add(1),
+            if proved > from { "this window is already proved" } else { "an earlier window has not committed yet" }
+        );
+    }
+    submit_perp_signed(rpc, chain_id, tx.action, wait).await
 }
 
 /// The window rules of the chain for `job`, before anything is proved: on a dense chain at most
@@ -1042,7 +1308,28 @@ mod tests {
             engine_program_log_height: 0,
             pending_heights: pending,
             state_proof_keys: Vec::new(),
+            engine_v2: None,
+            upgraded_height: None,
         }
+    }
+
+    /// Engine v2 fork: `perp prove` (with or without `--out` / `--cuda`) and `perp verify-proof`
+    /// pick the image by the window's end, as a node does — V1's hc and program height below the
+    /// fork height, V2's from it — and a chain without the fork is held to its genesis pin.
+    #[test]
+    fn the_image_pin_is_chosen_by_the_windows_end() {
+        let mut state = sparse_state(0, vec![]);
+        state.engine_program_log_height = 13;
+        assert_eq!((state.hc_for(5_000_000), state.program_log_height_for(5_000_000)), ([9; 8], 13));
+        state.engine_v2 = Some(([7; 8], 1_000_000, 14));
+        assert_eq!((state.hc_for(999_999), state.program_log_height_for(999_999)), ([9; 8], 13));
+        assert_eq!((state.hc_for(1_000_000), state.program_log_height_for(1_000_000)), ([7; 8], 14));
+        // An image for the wrong side of the fork is refused before any proving.
+        let program = randprotocol_zkvm::isa::Program::new(0, vec![0x13; 4]);
+        let hc = image_hc(&program);
+        state.engine_v2 = Some((hc, 1_000_000, 14));
+        assert!(check_image_hc(&program, &state.hc_for(1_000_000)).is_ok());
+        assert!(check_image_hc(&program, &state.hc_for(999_999)).is_err());
     }
 
     /// CON-60 (round 5 ruling): `rand_getPerps.engine_program_log_height` decodes (absent, `null`
@@ -1432,6 +1719,94 @@ mod tests {
         .await
         .unwrap_err();
         assert!(format!("{e:#}").contains("perp-engine.image.bin"), "{e:#}");
+    }
+
+    /// `rand perp prove --out`: a job past the proved height is taken (its `R_from` is a root
+    /// the chain has not reached, so it is not compared), every other check still refuses, and a
+    /// job at the proved height is held to the proved root as ever.
+    #[tokio::test]
+    async fn a_job_ahead_of_the_proved_height_is_proved_only_when_asked() {
+        let job = job();
+        let image = Path::new("/nonexistent/perp-engine.image.bin");
+        let ahead = |url: String, ahead: bool| {
+            let job = job.clone();
+            async move {
+                let e = prove_state_proof(&RpcClient::new(url), 1, image, &job, None, FriProfile::Test, Some(false), ahead, Backend::Cpu)
+                    .await
+                    .unwrap_err();
+                format!("{e:#}")
+            }
+        };
+        // The chain is at 4 with some other root; the job starts at 5.
+        let (url, _) = node(&job, [0xdead; 8], 4, None).await;
+        assert!(ahead(url.clone(), false).await.contains("proved_height"));
+        let e = ahead(url, true).await;
+        assert!(e.contains("perp-engine.image.bin"), "every chain check passed, the image is next: {e}");
+        // The digests are still the chain's.
+        let (url, _) = node(&job, [0xdead; 8], 4, Some(7)).await;
+        assert!(ahead(url, true).await.contains("block 7"));
+        // At the proved height the root is compared; below it the window is already proved.
+        let (url, _) = node(&job, [0xdead; 8], 5, None).await;
+        assert!(ahead(url, true).await.contains("proved_root"));
+        let (url, sent) = node(&job, [0xdead; 8], 6, None).await;
+        assert!(ahead(url, true).await.contains("proved_height"));
+        assert!(!sent.load(Ordering::SeqCst), "nothing is ever submitted");
+    }
+
+    fn proof_tx(chain_id: u64) -> Transaction {
+        let action = Action::PerpStateProof {
+            from_height: 5,
+            to_height: 7,
+            new_root: [5; 8],
+            payouts: vec![PerpPayout { request: [1; 8], amount: 2 }],
+            fees: 3,
+            proof: vec![1, 2, 3],
+        };
+        Transaction { chain_id, bundle: None, action }
+    }
+
+    #[test]
+    fn a_proof_file_round_trips_and_is_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("rand-perp-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("proof.tx");
+        let tx = proof_tx(22);
+        write_state_proof_tx(&path, &tx).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\n", hex::encode(tx.encode())));
+        assert_eq!(read_state_proof_tx(&path).unwrap(), tx);
+        let e = write_state_proof_tx(&path, &tx).unwrap_err();
+        assert!(format!("{e:#}").contains("never overwrites"), "{e:#}");
+        // A truncated file, and a transaction that is no state proof.
+        let cut = dir.join("cut.tx");
+        std::fs::write(&cut, &hex::encode(tx.encode())[..40]).unwrap();
+        assert!(read_state_proof_tx(&cut).is_err());
+        let other = dir.join("other.tx");
+        let deposit = Transaction { chain_id: 22, bundle: None, action: Action::None };
+        std::fs::write(&other, hex::encode(deposit.encode())).unwrap();
+        let e = read_state_proof_tx(&other).unwrap_err();
+        assert!(e.to_string().contains("not a perp state proof"), "{e:#}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `rand perp submit-proof` sends only the window the chain is waiting for.
+    #[tokio::test]
+    async fn a_proof_made_ahead_is_submitted_only_at_its_from_height() {
+        let job = job();
+        let (url, sent) = node(&job, [0; 8], 4, None).await;
+        let e = submit_state_proof_tx(&RpcClient::new(url.clone()), 1, proof_tx(1), true).await.unwrap_err();
+        assert!(e.to_string().contains("an earlier window has not committed yet"), "{e:#}");
+        let e = submit_state_proof_tx(&RpcClient::new(url), 2, proof_tx(1), true).await.unwrap_err();
+        assert!(e.to_string().contains("for chain 1"), "{e:#}");
+        assert!(!sent.load(Ordering::SeqCst));
+        let (url, sent) = node(&job, [0; 8], 7, None).await;
+        let e = submit_state_proof_tx(&RpcClient::new(url), 1, proof_tx(1), true).await.unwrap_err();
+        assert!(e.to_string().contains("already proved"), "{e:#}");
+        assert!(!sent.load(Ordering::SeqCst));
+        // At the proof's from_height it goes to the node (which, here, refuses everything).
+        let (url, sent) = node(&job, [0; 8], 5, None).await;
+        assert!(submit_state_proof_tx(&RpcClient::new(url), 1, proof_tx(1), true).await.is_err());
+        assert!(sent.load(Ordering::SeqCst), "submitted");
     }
 
     #[test]
