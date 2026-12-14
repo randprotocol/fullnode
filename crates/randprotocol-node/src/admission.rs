@@ -1673,6 +1673,18 @@ mod tests {
             TxError::FaucetMinterShareExhausted { minter: Address([3; 32]), share: 100, minted: 100 },
             TxError::MinterNotBonded(Address([3; 32])),
             TxError::AuthPanicked,
+            // The second hardening fork's refusals (v0.8.11; monorepo #94, #100 item 6): each
+            // binds only from the chain's height and moves with state (the median, a ceiling vote,
+            // a pending rotation), so a cached verdict would censor the same bytes later.
+            TxError::Staking(randprotocol_core::ledger::StakingError::TopUpNeedsVote {
+                validator: Address([3; 32]),
+                stake_after: 2,
+                bound: 1,
+                ceiling: 0,
+            }),
+            TxError::Staking(randprotocol_core::ledger::StakingError::CeilingNotRaised { validator: Address([3; 32]), held: 2, got: 1 }),
+            TxError::Bridge(randprotocol_core::bridge::BridgeError::CancelNeedsQuorum),
+            TxError::Bridge(randprotocol_core::bridge::BridgeError::PqBadSignature { index: 0 }),
         ] {
             assert!(!is_permanent(&e), "{e} depends on state and must not be cached");
         }

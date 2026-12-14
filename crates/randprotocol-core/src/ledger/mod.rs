@@ -705,6 +705,15 @@ pub struct Ledger {
     /// persisted beside the counters, and wrapped into the state root (`rand-state-faucet-minters-1`)
     /// only while non-empty, so every root computed before the fork is byte-for-byte unchanged.
     faucet_minted_by: BTreeMap<Address, u64>,
+    /// The second hardening fork (v0.8.11, monorepo #94): per register row (or admitted key), the
+    /// bonded-stake ceiling the validator set has voted it (`Action::AdmitStake`) — a `Bond` may
+    /// take the row's stake above `staking::topup_vote_bound` only up to its ceiling. Written only
+    /// from the fork's height (the action is refused below it), so empty on every chain and at
+    /// every height before it; a ceiling only rises and is never removed. Consensus state while it
+    /// holds a row: inside the equality, persisted beside the admitted set, and wrapped into the
+    /// state root (`rand-state-stake-ceilings-1`) only while non-empty — `faucet_minted_by`'s rule,
+    /// so every root before the first vote is byte-for-byte unchanged.
+    stake_ceilings: BTreeMap<Address, u64>,
     /// The bond queue (`staking::QueuedStake`): bonded stake that is not voting weight yet, in
     /// the order it was bonded. Consensus state on a chain with a `staking` section — folded
     /// into the state root and persisted beside `META_SUPPLY` — and always empty without one.
@@ -861,6 +870,11 @@ pub struct Ledger {
     /// restored by `reload_ledger`, outside the state root and equality. `None` on every chain
     /// whose height is not set; chain 22's is block 900 000 (v0.8.9).
     hardening_from: Option<u64>,
+    /// The second hardening fork's activation height (`staking::HARDENING2_ACTIVATIONS`; v0.8.11,
+    /// monorepo #94, #97, #100 item 6): from this height on [`Ledger::hardening2`] is true.
+    /// `hardening_from`'s twin in every respect — set by `Genesis::build`, restored by
+    /// `reload_ledger`, outside the state root and equality. `None` on every chain today.
+    hardening2_from: Option<u64>,
     /// The perps engine-v2 fork (`perps::ENGINE_V2_ACTIVATIONS`, else a genesis
     /// `perps.engine_v2`; monorepo #103, #104, #105, #107, #110): its height, the V2 image's pin
     /// and the heartbeat values. `hardening_from`'s twin — set by `Genesis::build` once the
@@ -1010,6 +1024,9 @@ impl PartialEq for Ledger {
             // The per-minter counters (the hardening fork): consensus state from the fork's
             // height, empty on both sides before it and on every chain without it.
             && self.faucet_minted_by == o.faucet_minted_by
+            // The stake ceilings (the second hardening fork): consensus state from the fork's
+            // height, empty on both sides before it and on every chain without it.
+            && self.stake_ceilings == o.stake_ceilings
             // The bond queue likewise: consensus state under the section, empty without one.
             && self.bond_queue == o.bond_queue
             // The admitted set (audit v6, STAKE-2): consensus state under
@@ -1077,6 +1094,7 @@ impl Ledger {
             faucet_epoch: 0,
             faucet_minted_in_epoch: 0,
             faucet_minted_by: BTreeMap::new(),
+            stake_ceilings: BTreeMap::new(),
             bond_queue: Vec::new(),
             admitted: BTreeSet::new(),
             jailed: BTreeMap::new(),
@@ -1104,6 +1122,7 @@ impl Ledger {
             refuse_panicked_invokes: false,
             open_mint_from: None,
             hardening_from: None,
+            hardening2_from: None,
             perps_engine_v2: None,
             pq_policy: crate::pq_policy::PqPolicy::unscheduled(),
             custody_accounts: Vec::new(),
@@ -1160,6 +1179,7 @@ impl Ledger {
             faucet_epoch: 0,
             faucet_minted_in_epoch: 0,
             faucet_minted_by: BTreeMap::new(),
+            stake_ceilings: BTreeMap::new(),
             bond_queue: Vec::new(),
             admitted: BTreeSet::new(),
             jailed: BTreeMap::new(),
@@ -1187,6 +1207,7 @@ impl Ledger {
             refuse_panicked_invokes: false,
             open_mint_from: None,
             hardening_from: None,
+            hardening2_from: None,
             perps_engine_v2: None,
             pq_policy: crate::pq_policy::PqPolicy::unscheduled(),
             custody_accounts: Vec::new(),
@@ -1385,6 +1406,30 @@ impl Ledger {
             buf.extend_from_slice(&minted.to_be_bytes());
         }
         Hash::digest_domain(b"rand-faucet-minters-1", &buf)
+    }
+
+    /// The stake ceilings the validator set has voted (`Action::AdmitStake`; the second hardening
+    /// fork, monorepo #94): for the node's persistence, the replay audit and `rand_getValidators`.
+    pub fn stake_ceilings(&self) -> &BTreeMap<Address, u64> {
+        &self.stake_ceilings
+    }
+
+    /// Restore the ceilings a node persisted beside the state — `set_faucet_minted_by`'s twin:
+    /// hashed into the root while non-empty.
+    pub fn set_stake_ceilings(&mut self, ceilings: BTreeMap<Address, u64>) {
+        self.stake_ceilings = ceilings;
+    }
+
+    /// The ceilings as one hash: the length, then every `(address, ceiling)` row in address order —
+    /// [`Ledger::faucet_minted_by_root`]'s layout under its own tag.
+    pub fn stake_ceilings_root(&self) -> Hash {
+        let mut buf = Vec::with_capacity(8 + 40 * self.stake_ceilings.len());
+        buf.extend_from_slice(&(self.stake_ceilings.len() as u64).to_be_bytes());
+        for (a, ceiling) in &self.stake_ceilings {
+            buf.extend_from_slice(a.as_bytes());
+            buf.extend_from_slice(&ceiling.to_be_bytes());
+        }
+        Hash::digest_domain(b"rand-stake-ceilings-1", &buf)
     }
 
     /// How many register rows may sign a faucet `Mint` on the block being applied, as the
@@ -2132,6 +2177,18 @@ impl Ledger {
         self.hardening_from = height;
     }
 
+    /// The second hardening fork's activation height this ledger runs with
+    /// (`staking::HARDENING2_ACTIVATIONS`), `None` on a chain without one or with it unset.
+    pub fn hardening2_from(&self) -> Option<u64> {
+        self.hardening2_from
+    }
+
+    /// Set by `Genesis::build` from `staking::hardening2_activation` of the genesis hash, and by
+    /// `reload_ledger` on every restart.
+    pub fn set_hardening2_from(&mut self, height: Option<u64>) {
+        self.hardening2_from = height;
+    }
+
     /// The perps engine-v2 fork this ledger runs with (`perps::ENGINE_V2_ACTIVATIONS`, or the
     /// genesis section's), `None` on a chain without one or with its height unset.
     pub fn perps_engine_v2(&self) -> Option<&perps::EngineV2Fork> {
@@ -2218,6 +2275,13 @@ impl Ledger {
     /// `false` on every chain without an activation, where nothing the fork adds is read.
     pub fn hardening(&self) -> bool {
         self.hardening_from.is_some_and(|h| self.height >= h)
+    }
+
+    /// Whether the block being applied (`height`) is at or past the second hardening fork's
+    /// height (v0.8.11; the rules are listed at `staking::HARDENING2_ACTIVATIONS`). `false` on
+    /// every chain without an activation — every chain today — where nothing the fork adds is read.
+    pub fn hardening2(&self) -> bool {
+        self.hardening2_from.is_some_and(|h| self.height >= h)
     }
 
     /// Issue #168: genesis `program_state.reference_block_window`; 0 is off.
@@ -3372,6 +3436,7 @@ impl Ledger {
             | Action::Unbond { .. }
             | Action::Withdraw { .. }
             | Action::AdmitValidator { .. }
+            | Action::AdmitStake { .. }
             | Action::SlashEquivocation { .. }) => {
                 staking::validate(self, tx, a, executor)?;
             }
@@ -3408,7 +3473,8 @@ impl Ledger {
             | Action::RotatePauseKey { .. }
             | Action::RotatePqGuardiansV2 { .. }
             | Action::RotatePauseKeyV2 { .. }
-            | Action::CancelRotation { .. }) => {
+            | Action::CancelRotation { .. }
+            | Action::CancelRotationQuorum { .. }) => {
                 bridge_gov::validate(self, tx, a)?;
             }
             Action::Aggregate { .. } => {
@@ -3780,6 +3846,7 @@ impl Ledger {
             | Action::Unbond { .. }
             | Action::Withdraw { .. }
             | Action::AdmitValidator { .. }
+            | Action::AdmitStake { .. }
             | Action::SlashEquivocation { .. }) => {
                 // The proposer is passed in because a `Withdraw` pays it the bundle base out of
                 // the amount it withdraws — the one fee that does not come from a bundle.
@@ -3815,7 +3882,8 @@ impl Ledger {
             | Action::RotatePauseKey { .. }
             | Action::RotatePqGuardiansV2 { .. }
             | Action::RotatePauseKeyV2 { .. }
-            | Action::CancelRotation { .. }) => {
+            | Action::CancelRotation { .. }
+            | Action::CancelRotationQuorum { .. }) => {
                 bridge_gov::apply(self, tx, a)?;
             }
             Action::Aggregate { .. } => {
@@ -4415,6 +4483,15 @@ impl Ledger {
             buf.extend_from_slice(root.as_bytes());
             buf.extend_from_slice(self.faucet_minted_by_root().as_bytes());
             root = Hash::digest_domain(b"rand-state-faucet-minters-1", &buf);
+        }
+        // The second hardening fork's stake ceilings (monorepo #94), outermost: only while the map
+        // holds a row, which it never does before the fork's height — the rule above, for the
+        // reason above.
+        if !self.stake_ceilings.is_empty() {
+            let mut buf = Vec::with_capacity(64);
+            buf.extend_from_slice(root.as_bytes());
+            buf.extend_from_slice(self.stake_ceilings_root().as_bytes());
+            root = Hash::digest_domain(b"rand-state-stake-ceilings-1", &buf);
         }
         root
     }

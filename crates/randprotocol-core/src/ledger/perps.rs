@@ -1869,6 +1869,8 @@ impl<'a> PerpAction<'a> {
             | Action::RotatePqGuardiansV2 { .. }
             | Action::RotatePauseKeyV2 { .. }
             | Action::CancelRotation { .. }
+            | Action::AdmitStake { .. }
+            | Action::CancelRotationQuorum { .. }
             | Action::Invoke { .. } | Action::InvokeAt { .. }
             | Action::CreateMultisig { .. }
             | Action::MultisigDeposit { .. }

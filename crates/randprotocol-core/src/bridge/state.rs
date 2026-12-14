@@ -27,7 +27,7 @@ use crate::bridge::{
     digest, verify_decoded, Attestation, Body, GuardianKey, GuardianSet, GuardianSetUpgrade,
     Payload, Transfer, VerifyError, AssetId, CHAIN_RAND, GOVERNANCE_EMITTER, GUARDIAN_GRACE_SECS,
 };
-use crate::bridge::pq::{check_pq_structure, verify_pq_signatures, PqSignature};
+use crate::bridge::pq::{check_pq_structure, verify_pq_signatures, verify_pq_signatures_bound, PqSignature};
 use crate::crypto::{merkle_root, Hash, PublicKey};
 use crate::ledger::tokens::{MintAuthority, TokenError, TokenRegistry};
 
@@ -663,6 +663,12 @@ pub enum BridgeError {
     /// cancel message at the current rotation nonce.
     #[error("bad cancel signature: not the pause key's over M_cancel at this chain's rotation nonce")]
     BadCancelSignature,
+    /// The second hardening fork (v0.8.11, monorepo #100 item 6): a `CancelRotation` by the pause
+    /// key of a pending **pause-key** rotation — the rotation that replaces that very key. From the
+    /// fork's height it takes a PQ guardian quorum (`Action::CancelRotationQuorum`). Height-gated,
+    /// so never a permanent admission verdict.
+    #[error("a pending pause-key rotation is cancelled by a PQ guardian quorum (CancelRotationQuorum), not by the pause key alone")]
+    CancelNeedsQuorum,
 }
 
 /// A transfer attestation as the pool needs it: which asset, under which note
@@ -1025,6 +1031,23 @@ impl BridgeState {
         chain_id: u64,
         now: u64,
     ) -> Result<CheckedAttestation, BridgeError> {
+        self.check_attest_in(tokens, bytes, pq_signatures, chain_id, None, now)
+    }
+
+    /// [`BridgeState::check_attest`] with the co-signature's message chosen by the chain's rule
+    /// (monorepo #97): `bound_genesis` is `Some(genesis hash)` from the second hardening fork's
+    /// height on — the co-signatures must then be over the genesis-bound message
+    /// ([`crate::bridge::pq::pq_cosign_message_bound`]) and the chain-id-only one is refused —
+    /// and `None` before it, where this is `check_attest` byte for byte.
+    pub fn check_attest_in(
+        &self,
+        tokens: &TokenRegistry,
+        bytes: &[u8],
+        pq_signatures: &[PqSignature],
+        chain_id: u64,
+        bound_genesis: Option<&crate::Hash>,
+        now: u64,
+    ) -> Result<CheckedAttestation, BridgeError> {
         // The PQ quorum's structure, which needs neither the attestation nor
         // any key: rules 1-3 of the co-signature, in the vectors' order.
         check_pq_structure(pq_signatures, self.pq_guardians.len())?;
@@ -1164,7 +1187,10 @@ impl BridgeState {
         debug_assert_eq!(verified, mu);
         // Last of all: one Dilithium2 verification per co-signature, over the
         // same `mu` the ECDSA quorum signed, bound to this chain's id.
-        verify_pq_signatures(pq_signatures, &self.pq_guardians, chain_id, &mu)?;
+        match bound_genesis {
+            Some(genesis) => verify_pq_signatures_bound(pq_signatures, &self.pq_guardians, genesis, chain_id, &mu)?,
+            None => verify_pq_signatures(pq_signatures, &self.pq_guardians, chain_id, &mu)?,
+        }
         Ok(CheckedAttestation { digest: mu, now, plan })
     }
 

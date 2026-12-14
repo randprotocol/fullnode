@@ -1140,8 +1140,19 @@ genesis `bridge` section, beside `rules_v2` (which it requires), switches the fi
   From a chain's hardening height (`docs/staking.md`, "Hardening fork"; block 900 000 on chain 22, v0.8.9)
   a rotation is refused when it overlaps the *pending* rotation of the other kind (a new PQ set
   holding the pending pause key: `GuardianIsPauseKey`; a new pause key inside the pending PQ set:
-  `PauseKeyIsGuardian`). The pause key cancelling its own replacement (monorepo #100 item 6) is
-  left open: it needs a cancel a PQ quorum can sign, which does not exist yet.
+  `PauseKeyIsGuardian`).
+- **`Action::CancelRotationQuorum { kind, nonce, pq_signatures }`** (variant 50, v0.8.11,
+  bundle-less, fee-less, governance in the pool; only from a chain's **second hardening height**,
+  `docs/staking.md`, "Second hardening fork" — unset on chain 22 — and `UnsupportedAction` before
+  it) drops the pending rotation of either kind, signed by a **PQ guardian quorum** of the current
+  set under the rotation rules (`check_pq_structure`, then one verify per signature, as a rotation
+  is) over `M_cancel_q = b"rand-bridge-pq-cancel-rotation-1" ‖ chain_id u64 ‖ rotation_nonce u64 ‖
+  kind u8` (or `…-2` behind the genesis hash). Every field is fixed-width, so the message carries
+  no length prefix, like `M_cancel`. It spends the nonce. From the same height **a `CancelRotation`
+  of kind 1 (the pause key) is refused `CancelNeedsQuorum`** (monorepo #100 item 6): the pause key
+  can no longer cancel its own replacement; it may still cancel a pending PQ-set rotation alone.
+  `rand-node bridge-gov cancel-rotation-quorum message|sign|submit --kind pq|pause` is the signer
+  (same three steps as `rotate-pq`). `CancelNeedsQuorum` is not a permanent admission verdict.
 
 The group is committed to the genesis hash as `b"bridge_rotation"` ‖ (presence byte ‖ `delay_secs`
 u32 BE) ‖ (presence byte ‖ `needs_possession` u8), appended after every other tag; the rules and
@@ -1212,19 +1223,25 @@ register-bridged`/`token list-backing` check a file against the chain's form
 (`governance::GovState::bound_to`, `RpcClient::binding_domain` — decided by chain id, never by
 the node's `rand_getLimits.binding_domain` claim).
 
-**Open, deliberately not done here — the mint co-signature.** (The genesis-bound design below
-would need a new tag: `rand-bridge-pq-cosign-2` is now the custody hybrid's co-signature domain,
-issue #216, with the same `chain_id ‖ mu` layout as `-1`.) `rand-bridge-pq-cosign-1 ‖
-chain_id ‖ mu` (§4, `bridge/pq.rs`) still binds the chain id only, on every chain: the guardian
-daemons sign it, in another repository, and a half-measure (the ledger demanding a `…-2`
-co-signature the daemons do not make) would refuse every deposit. What it leaves: a same-id copy
-of a chain that also copies the guardian set (the re-cut case) accepts a deposit's co-signatures
-made for the original — bounded by the copy needing the same guardian keys, the same emitters
-and the ECDSA attestation itself, which names the source chain, the sequence and the recipient
-but never the Rand genesis. The change, when the bridge repository takes it: the daemon signs
-`rand-bridge-pq-cosign-3 ‖ genesis [32] ‖ chain_id ‖ mu` (then the hybrid's `-4`) on a `binding_domain: 1` chain, and
-`BridgeState::check_attest` verifies that message under the flag (`verify_pq_signatures` takes
-the domain); its vectors (`tests/fixtures/pq-cosignatures.json`) gain a `genesis` field.
+**The mint co-signature — genesis-bound from the second hardening height (v0.8.11, monorepo #97).**
+`rand-bridge-pq-cosign-1 ‖ chain_id ‖ mu` (§17, `bridge/pq.rs`) binds the chain id only: a same-id
+copy of a chain that also copies the guardian set would accept a co-signature made for the
+original. From a chain's second hardening height (`docs/staking.md`, "Second hardening fork";
+**unset on chain 22**) every `BridgeAttest`'s co-signatures — deposits and guardian-set rotations
+alike — are verified over
+
+```
+M3 = b"rand-bridge-pq-cosign-3" ‖ genesis [32] ‖ chain_id u64 BE ‖ mu [32]     (95 bytes)
+```
+
+(hybrid keys: `b"rand-bridge-pq-cosign-4"`, same layout; `bridge::pq::pq_cosign_message_bound`,
+`verify_pq_signatures_bound`, chosen in `BridgeState::check_attest_in`). Below the height only
+`M1` verifies; from it only `M3` — one form per height, so a block's validity never depends on
+which the relayer picked. `rand_getBridgeState` serves `genesis_hash` and
+`pq_cosign_genesis_bound_from` (the height, or `null`) so the guardian daemons (bridge repository,
+`spec/PQ-COSIGNATURE.md` §9) sign both forms around a scheduled switch and the relayer submits the
+one for the block it targets. Rollout: guardians and relayer first, then the node's height.
+Conformance: the bridge repo's `vectors/pq-cosignatures-genesis.json`.
 
 ### 21.2 Rolling-window mint caps
 

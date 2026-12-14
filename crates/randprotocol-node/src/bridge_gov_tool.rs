@@ -1,5 +1,5 @@
 //! Audit v6, BRG-14 (issue #89): the signer for the bridge's post-quantum rotations —
-//! `rand-node bridge-gov rotate-pq|rotate-pause|cancel-rotation`.
+//! `rand-node bridge-gov rotate-pq|rotate-pause|cancel-rotation|cancel-rotation-quorum`.
 //!
 //! The ledger has carried `RotatePqGuardians`/`RotatePauseKey` since chain 15, but no tool built
 //! or signed either message (`docs/bridge.md` §21.1 named two commands that do not exist). This is
@@ -18,7 +18,7 @@
 //! tested against a real ledger below rather than against a node.
 
 use anyhow::{anyhow, bail, Context, Result};
-use randprotocol_core::bridge::gov::{cancel_rotation_message_in, rotate_pause_message_in, rotate_pq_message_in};
+use randprotocol_core::bridge::gov::{cancel_rotation_message_in, cancel_rotation_quorum_message_in, rotate_pause_message_in, rotate_pq_message_in};
 use randprotocol_core::bridge::{PqSignature, RotationKind};
 use randprotocol_core::crypto::{Keypair, PublicKey, Signature};
 use randprotocol_core::types::BindingDomain;
@@ -118,6 +118,18 @@ pub fn assemble_rotation(
     })
 }
 
+/// The message a `CancelRotationQuorum` of `kind` signs at `nonce` (v0.8.11's second hardening
+/// fork, monorepo #100 item 6): a PQ guardian quorum's cancel of a pending rotation of either kind.
+pub fn cancel_quorum_message(domain: &BindingDomain, chain_id: u64, nonce: u64, kind: RotationKind) -> Vec<u8> {
+    cancel_rotation_quorum_message_in(domain, chain_id, nonce, kind)
+}
+
+/// A `CancelRotationQuorum` from the collected quorum lines (`index:signature`, index order).
+pub fn assemble_quorum_cancel(kind: RotationKind, nonce: u64, quorum: Vec<(u8, Vec<u8>)>) -> Action {
+    let pq_signatures: Vec<PqSignature> = quorum.into_iter().map(|(index, signature)| PqSignature { index, signature }).collect();
+    Action::CancelRotationQuorum { kind: kind as u8, nonce, pq_signatures }
+}
+
 /// A `CancelRotation` from one `0:signature` line (or a bare hex signature) of the pause key.
 pub fn assemble_cancel(kind: RotationKind, nonce: u64, signature_text: &str) -> Result<Action> {
     let text = signature_text.trim();
@@ -203,6 +215,42 @@ mod tests {
         let pause = Keypair::from_seed([0x7f; 32]).unwrap();
         let line = sign_line(&pause, 0, &cancel_message(l.binding_domain(), l.chain_id(), nonce, RotationKind::PauseKey), l.bridge().unwrap().pause_key.as_ref()).unwrap();
         assert_eq!(submit(&l, assemble_cancel(RotationKind::PauseKey, nonce, &line).unwrap()), Ok(()));
+    }
+
+    /// v0.8.11 (monorepo #100 item 6): from the second hardening height a pending pause-key
+    /// rotation is cancelled by a PQ guardian quorum — five `cancel-rotation-quorum sign` lines,
+    /// assembled by `submit` — and no longer by the pause key's own `cancel-rotation` line.
+    #[test]
+    fn the_signing_tool_cancels_a_pending_pause_key_rotation_by_quorum_from_the_hardening2_height() {
+        let mut l = ledger(RotationRules { delay_secs: Some(600), needs_possession: Some(true) });
+        let old = pq_keys();
+        let new_pause = Keypair::from_seed([0x99; 32]).unwrap();
+        let rotation = Rotation::Pause(new_pause.public_key().clone());
+        let message = rotation_message(l.binding_domain(), l.chain_id(), 0, &rotation);
+        let quorum: String = (0..5u8).map(|i| sign_line(&old[i as usize], i, &message, None).unwrap() + "\n").collect();
+        let possession = sign_line(&new_pause, 0, &message, Some(new_pause.public_key())).unwrap();
+        let action = assemble_rotation(rotation, 0, parse_signature_lines(&quorum).unwrap(), parse_signature_lines(&possession).unwrap(), &message).unwrap();
+        let p = *l.validators().keys().next().unwrap();
+        l.apply_tx(&Transaction { chain_id: l.chain_id(), bundle: None, action }, &p, &StubExecutor).unwrap();
+        let nonce = l.bridge().unwrap().rotation_nonce;
+        let pause = Keypair::from_seed([0x7f; 32]).unwrap();
+        let alone = assemble_cancel(
+            RotationKind::PauseKey,
+            nonce,
+            &sign_line(&pause, 0, &cancel_message(l.binding_domain(), l.chain_id(), nonce, RotationKind::PauseKey), None).unwrap(),
+        )
+        .unwrap();
+        let m = cancel_quorum_message(l.binding_domain(), l.chain_id(), nonce, RotationKind::PauseKey);
+        let current = l.bridge().unwrap().pq_guardians.clone();
+        let lines: String = [3u8, 0, 4, 1, 2].iter().map(|&i| sign_line(&old[i as usize], i, &m, Some(&current[i as usize])).unwrap() + "\n").collect();
+        let by_quorum = assemble_quorum_cancel(RotationKind::PauseKey, nonce, parse_signature_lines(&lines).unwrap());
+        // Below the height: the pause key alone, as before; the quorum's action does not exist yet.
+        assert_eq!(submit(&l, alone.clone()), Ok(()));
+        assert!(matches!(submit(&l, by_quorum.clone()), Err(randprotocol_core::TxError::UnsupportedAction(_))));
+        // From it: the other way round.
+        l.set_hardening2_from(Some(l.height()));
+        assert_eq!(submit(&l, alone), Err(randprotocol_core::TxError::Bridge(randprotocol_core::bridge::BridgeError::CancelNeedsQuorum)));
+        assert_eq!(submit(&l, by_quorum), Ok(()));
     }
 
     /// Issue #214: the tool signs with whatever scheme a key file holds. On a ledger at level 3

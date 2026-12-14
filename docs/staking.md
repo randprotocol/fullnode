@@ -271,10 +271,57 @@ From the height on (the block at it included):
 
 The three new refusals are never cached as permanent admission verdicts: each depends on the height.
 
-**Left open (monorepo #100 item 6).** The pause key can still cancel a pending rotation of the
-pause key itself. Nothing but the pause key signs a `CancelRotation`, so taking that away would
-leave a pending pause-key rotation that nobody could stop. It stays as it is until there is a
-cancel a PQ guardian quorum can sign.
+**Left open by v0.8.9, closed by the second hardening fork (monorepo #100 item 6).** The pause key
+can still cancel a pending rotation of the pause key itself below the second fork's height; from
+it a quorum-signed cancel exists and is the only cancel of such a rotation (below).
+
+### Second hardening fork (v0.8.11)
+
+A third height-activated rule set, built like the first: `staking::HARDENING2_ACTIVATIONS` in
+`ledger/staking.rs`, keyed by genesis hash, read through `Ledger::hardening2()`, set by
+`Genesis::build` and restored by `reload_ledger` (a rule of the build, outside the state root and
+ledger equality). Chain 22 is listed; **its height is unset** (`CHAIN_22_HARDENING2_HEIGHT =
+None`) until the owner picks one, so this build validates chain 22 exactly as v0.8.10 does. No
+genesis file or hash changes. Below the height, and on every chain without one, none of this is
+read; two new action tags (49 `AdmitStake`, 50 `CancelRotationQuorum`) are refused
+`UnsupportedAction` there.
+
+From the height on (the block at it included):
+
+1. **A top-up past twice the median needs the set's vote** (monorepo #94; only under
+   `admission_by_vote`). The bound is `TOPUP_BOUND_MEDIAN_MULTIPLE_BPS = 20 000` basis points —
+   2× — of the **lower median** of the voting set's weights (`staking::topup_vote_bound`; the set
+   `derive_next_set` gives for the current epoch; no bound while the set is empty). A `Bond` that
+   would take its register row's stake (bonded plus queued) above
+   `max(bound, ceiling)` is refused `TopUpNeedsVote`; a registration of an admitted key is held
+   to the same number. The set raises a row's ceiling with **`AdmitStake { validator, ceiling,
+   signatures }`** (tag 49): bundle-less and fee-less, voted exactly as `AdmitValidator` is (more
+   than two thirds of the voting set's weight, canonical voter order, each signature over
+   `admit_stake_message = H("rand-admit-stake-1" ‖ genesis ‖ address ‖ ceiling u64 BE)`). The
+   validator must be registered or admitted; a ceiling not above the one held is refused
+   `CeilingNotRaised`, so a vote cannot be replayed. Ceilings are consensus state: persisted under
+   `stake_ceilings` in the meta column and wrapped into the state root
+   (`rand-state-stake-ceilings-1`) only while they hold a row. `rand-node admit sign|submit
+   --ceiling <RAND>` signs and sends one.
+   *Why twice the median:* the median moves only when half the set's weight moves, so one key
+   cannot lift its own bound by bonding; the bound still lets an honest operator double its stake
+   without asking. On chain 22 (25 rows of 1 000 RAND) the bound is 2 000 RAND, and a row held to
+   it carries at most 2/26 ≈ 7.7 % of the weight, against the 33.33 % `max_weight_bps` cap a
+   self-minting key could otherwise reach in about a dozen epochs of faucet shares.
+2. **A pending pause-key rotation is cancelled by a PQ guardian quorum** (monorepo #100 item 6).
+   `CancelRotation` of kind `pause` by the pause key alone is refused `CancelNeedsQuorum`; the new
+   **`CancelRotationQuorum { kind, nonce, pq_signatures }`** (tag 50) cancels a pending rotation
+   of either kind under the rotation quorum rules (`docs/bridge.md`, rotations). The pause key may
+   still cancel a pending PQ-set rotation alone.
+3. **The mint co-signature binds the genesis hash** (monorepo #97). Every `BridgeAttest`'s PQ
+   co-signatures are verified over `M3 = "rand-bridge-pq-cosign-3" ‖ genesis [32] ‖ chain_id u64
+   ‖ mu [32]` (hybrid keys: `-4`); the chain-id-only `M1` is refused from the height and is the
+   only form accepted before it. `rand_getBridgeState` serves `genesis_hash` and
+   `pq_cosign_genesis_bound_from` so the guardians switch on their own (`docs/bridge.md`).
+
+The new refusals (`TopUpNeedsVote`, `CeilingNotRaised`, `CancelNeedsQuorum`, the new actions'
+`UnsupportedAction` and a co-signature in the wrong form) are never cached as permanent admission
+verdicts: each depends on the height or on state that moves.
 
 ### Admission by vote (audit v6, STAKE-2: `staking.admission_by_vote`)
 

@@ -301,9 +301,10 @@ fn claimed_nonce(action: &Action) -> Option<(Address, u64)> {
         Action::RotatePqGuardians { nonce, .. } | Action::RotatePauseKey { nonce, .. } => Some((Address([0; 32]), *nonce)),
         // Audit v6, BRG-14: the same `rotation_nonce`, which a possession-carrying rotation and a
         // cancel spend too.
-        Action::RotatePqGuardiansV2 { nonce, .. } | Action::RotatePauseKeyV2 { nonce, .. } | Action::CancelRotation { nonce, .. } => {
-            Some((Address([0; 32]), *nonce))
-        }
+        Action::RotatePqGuardiansV2 { nonce, .. }
+        | Action::RotatePauseKeyV2 { nonce, .. }
+        | Action::CancelRotation { nonce, .. }
+        | Action::CancelRotationQuorum { nonce, .. } => Some((Address([0; 32]), *nonce)),
         // Genesis vesting: the entry's nonce, which the beneficiary's three actions share, and
         // the revokers' own (`Entry::revoke_nonce`, audit v6 STAKE-4) — both keyed on the entry's
         // 32-byte id, kept apart from every address and from each other by `claim_key`'s role.
@@ -316,6 +317,10 @@ fn claimed_nonce(action: &Action) -> Option<(Address, u64)> {
         // sets, two transaction ids — are a block that dies on its own second candidate. There
         // is no nonce; the slot is the candidate's address under `claim_key`'s own role.
         Action::AdmitValidator { candidate, .. } => Some((candidate.address(), 0)),
+        // The second hardening fork: a ceiling vote claims its row — the ledger takes one ceiling
+        // per row at a time (a second, lower or equal, is `CeilingNotRaised`), so two pooled votes
+        // for one row are a block that dies on its second. Role 12, under the row's address.
+        Action::AdmitStake { validator, .. } => Some((*validator, 0)),
         // Audit v6, STAKE-1: evidence claims `(offender, view)` — one slash per offender per
         // jail at the ledger, so two pooled pairs for one view (a third header, another order)
         // are a block that dies on its second. Role 8 keeps it apart from the offender's own
@@ -378,6 +383,10 @@ fn is_governance(action: &Action) -> bool {
             | Action::RotatePqGuardiansV2 { .. }
             | Action::RotatePauseKeyV2 { .. }
             | Action::CancelRotation { .. }
+            // The second hardening fork's quorum cancel (role 4, the rotation nonce) and the
+            // set's ceiling vote (role 12, one per row, each a quorum of the voting set).
+            | Action::CancelRotationQuorum { .. }
+            | Action::AdmitStake { .. }
             | Action::SetRandPrice { .. }
             // The beacon's commit: fee-less, and what a validator needs in a block to get its
             // slots back. One pooled commit per validator and nonce (role 11), each admitted only
@@ -406,7 +415,10 @@ fn claim_key(action: &Action, claim: &(Address, u64)) -> (u8, Address, u64) {
         Action::PauseMints { .. } | Action::UnpauseMints { .. } => 2,
         Action::RegisterBridgedToken { .. } | Action::ListBacking { .. } => 3,
         Action::RotatePqGuardians { .. } | Action::RotatePauseKey { .. } => 4,
-        Action::RotatePqGuardiansV2 { .. } | Action::RotatePauseKeyV2 { .. } | Action::CancelRotation { .. } => 4,
+        Action::RotatePqGuardiansV2 { .. }
+        | Action::RotatePauseKeyV2 { .. }
+        | Action::CancelRotation { .. }
+        | Action::CancelRotationQuorum { .. } => 4,
         Action::ClaimVested { .. } | Action::BondVested { .. } | Action::UnbondVested { .. } => 5,
         // STAKE-4: a revoke's nonce is the revokers' counter, so its slot is its own — a pooled
         // claim never holds it.
@@ -416,6 +428,7 @@ fn claim_key(action: &Action, claim: &(Address, u64)) -> (u8, Address, u64) {
         Action::MultisigPay { .. } | Action::MultisigRotate { .. } => 9,
         Action::SetRandPrice { .. } => 10,
         Action::BeaconCommit { .. } => 11,
+        Action::AdmitStake { .. } => 12,
         _ => 0,
     };
     (role, claim.0, claim.1)
@@ -1811,6 +1824,7 @@ impl Mempool {
                     | Action::RotatePqGuardiansV2 { .. }
                     | Action::RotatePauseKeyV2 { .. }
                     | Action::CancelRotation { .. }
+                    | Action::CancelRotationQuorum { .. }
             ) {
                 // Bridge rules v2: the bridge's `rotation_nonce`, the same rule a counter over.
                 let bridge = ledger.bridge().ok_or(TxError::Bridge(BridgeError::Disabled))?;
@@ -1840,6 +1854,11 @@ impl Mempool {
                 // gate and nonce check, without the signature work. Once another update has
                 // spent the nonce it can never apply and leaves here.
                 randprotocol_core::ledger::rand_price::check_price_open(ledger, nonce)?;
+            } else if let Action::AdmitStake { ceiling, .. } = &tx.action {
+                // The second hardening fork: a ceiling vote stands while its row is registered or
+                // admitted and its ceiling is above the one held — the ledger's state checks,
+                // without the signature work. Never the validator lookup below (no nonce).
+                randprotocol_core::ledger::staking::check_stake_ceiling_open(ledger, &addr, *ceiling)?;
             } else if matches!(tx.action, Action::AdmitValidator { .. }) {
                 // Audit v6, STAKE-2: an admission stands while its candidate is neither
                 // registered nor admitted (and the set has room) — the ledger's own state

@@ -4770,3 +4770,135 @@ fn ledger_validity_applies_the_scheme_policy_at_the_block_height() {
         assert_eq!(l.validate(&legacy, &StubExecutor), Ok(()));
     });
 }
+
+// ── The second hardening fork (v0.8.11; monorepo #94): four replicas across the height ────────
+
+/// The height the second fork activates at in the simulation below.
+const HARDENING2_H: u64 = 5;
+/// Validator 0's top-up in every block: half a minimum stake. Four of them take it past twice the
+/// median (the other three rows hold `MIN_STAKE`) before the height.
+const TOP_UP: u64 = MIN_STAKE / 2;
+/// The ceiling the set votes validator 0 at the height.
+const VOTED_CEILING: u64 = 10 * MIN_STAKE;
+
+fn hardening2_fixture(l: &mut Ledger) {
+    l.set_hardening2_from(Some(HARDENING2_H));
+}
+
+/// What is offered to the block on top of `tip`: validator 0's top-up, then the set's vote
+/// raising its ceiling (validators 1–3, three of four).
+fn hardening2_candidates(keys: &[Keypair], tip: &Ledger) -> Vec<Transaction> {
+    use crate::types::Action as TxAction;
+    let n = tip.height() as u32 + 1;
+    let seed = 70_000 + 10 * n;
+    let mut b = crate::Bundle {
+        anchor: tip.root(),
+        nullifiers: crate::notes::pad4([[seed; 8], [seed + 1; 8]]),
+        commitments: crate::notes::pad4([[seed + 2; 8], [seed + 3; 8]]),
+        fee: crate::gas::BUNDLE_BASE,
+        burn_a: 0,
+        burn_r: TOP_UP,
+        burn_asset: 0,
+        time: tip.height() as u32,
+        envelopes: [env(), env(), env(), env()],
+        proof: vec![],
+        auth_commit: [0; 8],
+        auth_proof: Vec::new(),
+    };
+    let d = StubExecutor.bundle_digest(&b.digest_input());
+    b.proof = StubExecutor::make_bundle_proof(&tip.hc_bundle(), &d, &[0; 8]);
+    let top_up = StubExecutor::bound(Transaction::shielded(1, b, TxAction::Bond { validator: keys[0].address(), amount: TOP_UP, registration: None }));
+    let message = crate::types::actions::admit_stake_message(&tip.signing_domain().genesis, &keys[0].address(), VOTED_CEILING);
+    let mut signatures: Vec<(crate::crypto::PublicKey, crate::crypto::Signature)> =
+        keys[1..4].iter().map(|k| (k.public_key().clone(), k.sign(message.as_bytes()))).collect();
+    signatures.sort_by_key(|(key, _)| key.address());
+    let vote = Transaction { chain_id: 1, bundle: None, action: TxAction::AdmitStake { validator: keys[0].address(), ceiling: VOTED_CEILING, signatures } };
+    vec![top_up, vote]
+}
+
+/// Four validators cross the second hardening height, every block offered validator 0's
+/// half-stake top-up and then the set's vote raising its ceiling. Every replica commits the same
+/// chain; each replica's committed blocks replay from genesis to the header's state root, and
+/// the roots at H − 1, H and H + 1 are the same on all four. The fork is visible in the chain:
+/// below H every top-up is in (no bound) and the vote is not (no such action); at H the top-up —
+/// past twice the median — is left out by the proposer and the vote is in, so the ceilings enter
+/// the root; from H + 1 the top-ups resume under the voted ceiling and the replayed vote is left
+/// out. A replica without the fork follows the chain to H − 1 and refuses block H.
+#[test]
+fn four_validators_cross_the_second_hardening_height_and_agree_on_every_state_root() {
+    let cfg = crate::genesis::StakingConfig {
+        bond_activation_epochs: 1,
+        max_weight_bps: Some(3333),
+        admission_by_vote: Some(true),
+        ..Default::default()
+    };
+    with_staking(cfg, || {
+        with_ledger_patch(hardening2_fixture, || {
+            let mut sim = setup(4, 4);
+            let want = HARDENING2_H + 3;
+            for _ in 0..120 {
+                if sim.committed.iter().all(|c| c.len() as u64 >= want) {
+                    break;
+                }
+                let txs = match (0..sim.nodes.len()).find(|i| sim.pending_propose[*i].is_some()) {
+                    Some(i) => {
+                        let tip = sim.nodes[i].tip_ledger().clone();
+                        hardening2_candidates(&sim.keys, &tip)
+                    }
+                    None => Vec::new(),
+                };
+                sim.step(txs);
+            }
+            sim.assert_consistent();
+            assert!(sim.committed.iter().all(|c| c.len() as u64 >= want), "every replica committed past the height");
+
+            let has = |b: &Block, bond: bool| {
+                b.transactions.iter().any(|t| match &t.action {
+                    crate::types::Action::Bond { .. } => bond,
+                    crate::types::Action::AdmitStake { .. } => !bond,
+                    _ => false,
+                })
+            };
+            let mut roots: Vec<BTreeMap<u64, Hash>> = Vec::new();
+            for (i, chain) in sim.committed.iter().enumerate() {
+                let mut l = sim.gs.ledger.clone();
+                let mut by_height = BTreeMap::new();
+                for cb in chain {
+                    let h = cb.block.height();
+                    l.apply_block(&cb.block, &StubExecutor).unwrap_or_else(|e| panic!("replica {i}: block {h} does not replay: {e}"));
+                    assert_eq!(l.state_root(), cb.block.header.state_root, "replica {i}, block {h}");
+                    by_height.insert(h, l.state_root());
+                    assert_eq!(l.hardening2(), h >= HARDENING2_H, "block {h}");
+                    assert_eq!(has(&cb.block, true), h != HARDENING2_H, "block {h}: the top-up is in everywhere but at H");
+                    assert_eq!(has(&cb.block, false), h == HARDENING2_H, "block {h}: the vote is in at H only");
+                    assert_eq!(l.stake_ceilings().is_empty(), h < HARDENING2_H, "block {h}: ceilings from the height on");
+                }
+                assert_eq!(sim.nodes[i].committed_ledger().state_root(), l.state_root(), "replica {i}'s own committed state is the replay's");
+                roots.push(by_height);
+            }
+            for h in [HARDENING2_H - 1, HARDENING2_H, HARDENING2_H + 1] {
+                for (i, r) in roots.iter().enumerate() {
+                    assert_eq!(r[&h], roots[0][&h], "replica {i} at height {h}");
+                }
+            }
+
+            // A replica on a build without the fork: the same chain, up to and not including H,
+            // where the vote is an action it does not have.
+            let mut old = sim.gs.ledger.clone();
+            old.set_hardening2_from(None);
+            for cb in &sim.committed[0] {
+                let h = cb.block.height();
+                let applied = old.apply_block(&cb.block, &StubExecutor);
+                if h < HARDENING2_H {
+                    applied.unwrap_or_else(|e| panic!("below the height the old rules agree: block {h}: {e}"));
+                } else {
+                    assert!(
+                        matches!(applied, Err(crate::ledger::BlockError::InvalidTx { error: crate::ledger::TxError::UnsupportedAction(_), .. })),
+                        "block {h}: {applied:?}"
+                    );
+                    break;
+                }
+            }
+        })
+    });
+}

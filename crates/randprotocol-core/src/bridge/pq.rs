@@ -50,6 +50,15 @@ pub const PQ_COSIGN_DOMAIN: &[u8] = b"rand-bridge-pq-cosign-1";
 /// signs under; 23 bytes, the last differing from [`PQ_COSIGN_DOMAIN`].
 pub const PQ_COSIGN_DOMAIN_HYBRID: &[u8] = b"rand-bridge-pq-cosign-2";
 
+/// The genesis-bound co-signature's domain tag (v0.8.11's second hardening fork, monorepo #97):
+/// from the fork's height a co-signature is over [`pq_cosign_message_bound`], which carries the
+/// Rand chain's genesis hash between the tag and the chain id. 23 bytes, the last differing from
+/// `…-1` and `…-2`.
+pub const PQ_COSIGN_DOMAIN_BOUND: &[u8] = b"rand-bridge-pq-cosign-3";
+
+/// [`PQ_COSIGN_DOMAIN_BOUND`]'s twin for the custody hybrid (issue #216's `…-2`, genesis-bound).
+pub const PQ_COSIGN_DOMAIN_HYBRID_BOUND: &[u8] = b"rand-bridge-pq-cosign-4";
+
 /// A legacy Dilithium2 signature's exact length (rule 3; a tagged scheme's is
 /// `SigScheme::signature_len`).
 pub const PQ_SIGNATURE_LEN: usize = crate::crypto::SIGNATURE_LEN;
@@ -90,6 +99,40 @@ pub fn pq_cosign_message_for(scheme: SigScheme, chain_id: u64, mu: &[u8; 32]) ->
     }
 }
 
+/// The genesis-bound co-signature message (monorepo #97), what a mint's co-signatures are over
+/// from the second hardening fork's height on:
+///
+/// ```text
+/// M₃ = b"rand-bridge-pq-cosign-3" ‖ genesis [32] ‖ chain_id (u64 BE) ‖ mu [32]      (95 bytes)
+/// ```
+///
+/// `mu` names no Rand chain and `M` names only its id, so before this a co-signature for one
+/// chain verified on any other chain sharing the id and the guardian keys (a re-cut). The genesis
+/// hash closes that, as `binding_domain: 1` closed it for the governance messages.
+pub fn pq_cosign_message_bound(genesis: &crate::Hash, chain_id: u64, mu: &[u8; 32]) -> Vec<u8> {
+    cosign_message_bound(PQ_COSIGN_DOMAIN_BOUND, genesis, chain_id, mu)
+}
+
+/// [`pq_cosign_message_for`]'s genesis-bound twin: `…-4` for the custody hybrid, [`M₃`](pq_cosign_message_bound)
+/// for every other scheme.
+pub fn pq_cosign_message_bound_for(scheme: SigScheme, genesis: &crate::Hash, chain_id: u64, mu: &[u8; 32]) -> Vec<u8> {
+    match scheme {
+        SigScheme::HybridMlDsa65SlhDsa128s => cosign_message_bound(PQ_COSIGN_DOMAIN_HYBRID_BOUND, genesis, chain_id, mu),
+        SigScheme::Dilithium2 | SigScheme::MlDsa44 | SigScheme::MlDsa65 | SigScheme::MlDsa87 => {
+            pq_cosign_message_bound(genesis, chain_id, mu)
+        }
+    }
+}
+
+fn cosign_message_bound(domain: &[u8], genesis: &crate::Hash, chain_id: u64, mu: &[u8; 32]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(domain.len() + 32 + 8 + 32);
+    m.extend_from_slice(domain);
+    m.extend_from_slice(genesis.as_bytes());
+    m.extend_from_slice(&chain_id.to_be_bytes());
+    m.extend_from_slice(mu);
+    m
+}
+
 fn cosign_message(domain: &[u8], chain_id: u64, mu: &[u8; 32]) -> Vec<u8> {
     let mut m = Vec::with_capacity(domain.len() + 8 + 32);
     m.extend_from_slice(domain);
@@ -103,6 +146,12 @@ fn cosign_message(domain: &[u8], chain_id: u64, mu: &[u8; 32]) -> Vec<u8> {
 /// guardian). What the guardian daemon produces, and what tests and tools build quorums with.
 pub fn pq_cosign(key: &Keypair, index: u8, chain_id: u64, mu: &[u8; 32]) -> PqSignature {
     PqSignature { index, signature: key.sign(&pq_cosign_message_for(key.scheme(), chain_id, mu)).as_bytes().to_vec() }
+}
+
+/// [`pq_cosign`] over the genesis-bound message ([`pq_cosign_message_bound_for`]): what a guardian
+/// signs for a chain at or past its second hardening height (monorepo #97).
+pub fn pq_cosign_bound(key: &Keypair, index: u8, genesis: &crate::Hash, chain_id: u64, mu: &[u8; 32]) -> PqSignature {
+    PqSignature { index, signature: key.sign(&pq_cosign_message_bound_for(key.scheme(), genesis, chain_id, mu)).as_bytes().to_vec() }
 }
 
 /// Rules 1–3, in the vectors' order, with no signature work: the count against the quorum and
@@ -143,6 +192,27 @@ pub fn verify_pq_signatures(
     verify_pq_by(sigs, keys, |scheme| {
         if scheme.is_hybrid() {
             hybrid.get_or_init(|| pq_cosign_message_for(scheme, chain_id, mu)).as_slice()
+        } else {
+            legacy.as_slice()
+        }
+    })
+}
+
+/// Rule 4 under the genesis-bound messages (monorepo #97): [`verify_pq_signatures`] with
+/// [`pq_cosign_message_bound_for`] in place of [`pq_cosign_message_for`]. A signature over the
+/// chain-id-only message does not verify here.
+pub fn verify_pq_signatures_bound(
+    sigs: &[PqSignature],
+    keys: &[PublicKey],
+    genesis: &crate::Hash,
+    chain_id: u64,
+    mu: &[u8; 32],
+) -> Result<(), BridgeError> {
+    let legacy = pq_cosign_message_bound(genesis, chain_id, mu);
+    let hybrid = std::cell::OnceCell::new();
+    verify_pq_by(sigs, keys, |scheme| {
+        if scheme.is_hybrid() {
+            hybrid.get_or_init(|| pq_cosign_message_bound_for(scheme, genesis, chain_id, mu)).as_slice()
         } else {
             legacy.as_slice()
         }
@@ -261,6 +331,36 @@ pub(crate) mod tests {
         assert_eq!(&m[31..], &[0xab; 32]);
         assert_eq!(PQ_SIGNATURE_LEN, 2420);
         assert_eq!(PQ_PUBLIC_KEY_LEN, 1312);
+    }
+
+    /// The genesis-bound message (monorepo #97): 95 bytes — the `-3` tag, the genesis hash, the
+    /// chain id, `mu` — and the hybrid's `-4` twin; a co-signature over either message never
+    /// verifies as one over the other.
+    #[test]
+    fn the_bound_message_is_the_domain_the_genesis_the_chain_id_and_mu() {
+        let genesis = crate::Hash([0x22; 32]);
+        let m = pq_cosign_message_bound(&genesis, 0x0102_0304_0506_0708, &[0xab; 32]);
+        assert_eq!(m.len(), 95);
+        assert_eq!(&m[..23], b"rand-bridge-pq-cosign-3");
+        assert_eq!(&m[23..55], &[0x22; 32]);
+        assert_eq!(&m[55..63], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&m[63..], &[0xab; 32]);
+        let h = pq_cosign_message_bound_for(SigScheme::HybridMlDsa65SlhDsa128s, &genesis, 1, &[0; 32]);
+        assert_eq!(&h[..23], b"rand-bridge-pq-cosign-4");
+        assert_eq!(pq_cosign_message_bound_for(SigScheme::Dilithium2, &genesis, 1, &[0; 32]), pq_cosign_message_bound(&genesis, 1, &[0; 32]));
+        let keys: Vec<Keypair> = (0..6u8).map(|i| Keypair::from_seed([i; 32]).unwrap()).collect();
+        let pks: Vec<PublicKey> = keys.iter().map(|k| k.public_key().clone()).collect();
+        let mu = [7; 32];
+        let bound: Vec<PqSignature> = keys.iter().enumerate().take(5).map(|(i, k)| pq_cosign_bound(k, i as u8, &genesis, 9, &mu)).collect();
+        let legacy: Vec<PqSignature> = keys.iter().enumerate().take(5).map(|(i, k)| pq_cosign(k, i as u8, 9, &mu)).collect();
+        assert_eq!(verify_pq_signatures_bound(&bound, &pks, &genesis, 9, &mu), Ok(()));
+        assert_eq!(verify_pq_signatures(&legacy, &pks, 9, &mu), Ok(()));
+        assert_eq!(verify_pq_signatures_bound(&legacy, &pks, &genesis, 9, &mu), Err(BridgeError::PqBadSignature { index: 0 }));
+        assert_eq!(verify_pq_signatures(&bound, &pks, 9, &mu), Err(BridgeError::PqBadSignature { index: 0 }));
+        // Another genesis, or another chain id, is another message.
+        let other = crate::Hash([0x23; 32]);
+        assert_eq!(verify_pq_signatures_bound(&bound, &pks, &other, 9, &mu), Err(BridgeError::PqBadSignature { index: 0 }));
+        assert_eq!(verify_pq_signatures_bound(&bound, &pks, &genesis, 10, &mu), Err(BridgeError::PqBadSignature { index: 0 }));
     }
 
     /// The six test guardians: `seed_i = keccak256("rand-bridge-pq-test-guardian" ‖ u8(i))`, and

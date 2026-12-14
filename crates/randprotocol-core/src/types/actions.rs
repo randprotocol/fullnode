@@ -215,6 +215,20 @@ pub fn admit_validator_message(genesis: &Hash, candidate: &Address) -> Hash {
     Hash::digest_domain(b"rand-admit-validator-1", &m)
 }
 
+/// What a validator signs to raise the register row `validator`'s bonded-stake ceiling to
+/// `ceiling` (`Action::AdmitStake`, v0.8.11's second hardening fork, monorepo #94): the genesis
+/// hash, the validator's address and the ceiling (u64 big-endian), under their own tag. No nonce:
+/// a row's ceiling only rises (an `AdmitStake` at or below the one held is refused), so a vote
+/// counted once is refused if replayed, and a vote for a ceiling is a vote for that ceiling
+/// whenever it is counted — `admit_validator_message`'s reasoning.
+pub fn admit_stake_message(genesis: &Hash, validator: &Address, ceiling: u64) -> Hash {
+    let mut m = Vec::with_capacity(72);
+    m.extend_from_slice(genesis.as_bytes());
+    m.extend_from_slice(validator.as_bytes());
+    m.extend_from_slice(&ceiling.to_be_bytes());
+    Hash::digest_domain(b"rand-admit-stake-1", &m)
+}
+
 /// What a validator signs to set the chain's RAND/USD price (`Action::SetRandPrice` under the
 /// genesis `fees.usd_subsidy`, `docs/fees.md` §1.3): the genesis hash, the price in micro-dollars
 /// per RAND and the update's nonce, big-endian, under their own tag. The genesis hash binds the

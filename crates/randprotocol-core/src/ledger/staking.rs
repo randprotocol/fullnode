@@ -24,7 +24,7 @@ use crate::crypto::{Address, PublicKey, Signature};
 use crate::gas;
 use crate::notes::{ShieldedAddress, Word8, KEM_EK_BYTES};
 use crate::types::actions::{
-    admit_validator_message, registration_message_v2, Registration,
+    admit_stake_message, admit_validator_message, registration_message_v2, Registration,
     SignedHeader,
 };
 use crate::types::{Action, Transaction, ValidatorSet, UNITS_PER_RAND};
@@ -192,6 +192,95 @@ pub const HARDENING_ACTIVATIONS: [(u64, &str, Option<u64>); 1] =
 /// row and the row's height is set ([`HARDENING_ACTIVATIONS`]).
 pub fn hardening_activation(genesis_hex: &str) -> Option<u64> {
     HARDENING_ACTIVATIONS.iter().find(|(_, h, _)| *h == genesis_hex).and_then(|(_, _, height)| *height)
+}
+
+/// Chain 22's **second hardening** activation height (v0.8.11; monorepo #94, #97, #100 item 6):
+/// **not set**. `None` is "listed, not scheduled": this build validates chain 22 exactly as
+/// v0.8.10 does, block for block, until the owner chooses a height and sets it here.
+///
+/// Every host must run the build that sets it before the chain reaches it: a node on v0.8.10 at
+/// the height applies what its peers refuse. Before it both builds agree on every block, so the
+/// roll goes one host at a time. The bridge guardians must sign the genesis-bound co-signature
+/// (rule 3 below) before the height is set — see `docs/releases/v0.8.11.md`.
+///
+/// **This is the one place it is set**: the table below reads it.
+pub const CHAIN_22_HARDENING2_HEIGHT: Option<u64> = None;
+
+/// The second hardening fork, by genesis hash (hex): `(chain id, genesis hash, height)` —
+/// [`HARDENING_ACTIVATIONS`]' twin. From the height on — the block at it included —
+/// [`Ledger::hardening2`] is true and these rules bind (`docs/staking.md`, "Second hardening
+/// fork"):
+///
+/// 1. (monorepo #94) a `Bond` top-up that would take a register row's bonded stake above
+///    [`topup_vote_bound`] — [`TOPUP_BOUND_MEDIAN_MULTIPLE_BPS`] of the voting set's median
+///    weight — is refused ([`StakingError::TopUpNeedsVote`]) unless the validator set has voted
+///    the row a stake ceiling at least that high (`Action::AdmitStake`, judged by the same
+///    [`check_votes`] an `AdmitValidator` is). A top-up under the bound is today's;
+/// 2. (monorepo #100 item 6) a `CancelRotation` of a pending **pause-key** rotation signed by the
+///    pause key alone is refused; it takes a PQ guardian quorum (`Action::CancelRotationQuorum`,
+///    over `bridge::gov::cancel_rotation_quorum_message_in`). The pause key alone may still
+///    cancel a pending PQ-set rotation;
+/// 3. (monorepo #97) a `BridgeAttest`'s PQ co-signatures are verified over the genesis-bound
+///    message `bridge::pq::pq_cosign_message_bound` (`rand-bridge-pq-cosign-3`), and the
+///    chain-id-only `rand-bridge-pq-cosign-1` message is refused.
+///
+/// Like [`HARDENING_ACTIVATIONS`]: not consensus state, outside the state root and the ledger's
+/// equality, set by `Genesis::build` and restored by the node's `reload_ledger`. Below the
+/// height — and on every chain without a row or with an unset one — nothing here is read, and
+/// the two new actions are refused as `UnsupportedAction`, as an older node refuses their tags.
+pub const HARDENING2_ACTIVATIONS: [(u64, &str, Option<u64>); 1] =
+    [(22, "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0", CHAIN_22_HARDENING2_HEIGHT)];
+
+/// The second hardening activation height of the chain whose genesis hash is `genesis_hex`, if it
+/// has a row and the row's height is set ([`HARDENING2_ACTIVATIONS`]).
+pub fn hardening2_activation(genesis_hex: &str) -> Option<u64> {
+    HARDENING2_ACTIVATIONS.iter().find(|(_, h, _)| *h == genesis_hex).and_then(|(_, _, height)| *height)
+}
+
+/// The second hardening fork's top-up bound as a multiple of the voting set's median weight, in
+/// basis points of that median: **20 000, twice the median** (monorepo #94).
+///
+/// Why the median, and why twice it: the bound must not move with what one key does (a mean
+/// moves with the key that is climbing; the median moves only once half the set has moved), it
+/// must leave an honest operator room (chain 22's 25 rows hold 1 000 RAND each, so each may
+/// double its bond without asking), and it must keep one key far below a third: a row at the bound
+/// holds at most `2 / (n + 1)` of the weight (7.7 % of a 25-key set), and lifting the median
+/// itself takes more than half the set. Past it the set votes a ceiling (`Action::AdmitStake`).
+pub const TOPUP_BOUND_MEDIAN_MULTIPLE_BPS: u64 = 20_000;
+
+/// The bonded stake past which a `Bond` needs the validator set's vote from the second hardening
+/// fork's height on (monorepo #94): [`TOPUP_BOUND_MEDIAN_MULTIPLE_BPS`] of the median weight of
+/// the voting set ([`voting_set`] — the capped weights this ledger's own epoch is voted with),
+/// the lower median for an even count, floor. `None` — no bound — when the voting set is empty
+/// (every validator has unbonded below [`MIN_STAKE`]): there is no set to vote, and a top-up is
+/// how the register bonds back in.
+pub fn topup_vote_bound(ledger: &Ledger) -> Option<u64> {
+    let set = voting_set(ledger);
+    let mut w: Vec<u128> = set.iter().map(|v| v.stake).collect();
+    if w.is_empty() {
+        return None;
+    }
+    w.sort_unstable();
+    let median = w[(w.len() - 1) / 2];
+    let bound = median.saturating_mul(u128::from(TOPUP_BOUND_MEDIAN_MULTIPLE_BPS)) / u128::from(MAX_WEIGHT_BPS);
+    Some(u64::try_from(bound).unwrap_or(u64::MAX))
+}
+
+/// The second hardening fork's top-up rule (monorepo #94), on the stake a `Bond` would leave the
+/// row with (`stake_after`, a registration's amount or the row's stake plus a top-up): refused
+/// [`StakingError::TopUpNeedsVote`] past [`topup_vote_bound`] unless the row's voted ceiling
+/// (`Action::AdmitStake`) covers it. Only from the height, only under `staking.admission_by_vote`
+/// (without it the register itself is open, and a bound on one row would bind nothing).
+fn check_stake_bound(ledger: &Ledger, validator: &Address, stake_after: u64) -> Result<(), StakingError> {
+    if !ledger.hardening2() || !ledger.staking().is_some_and(|s| s.admission_by_vote()) {
+        return Ok(());
+    }
+    let Some(bound) = topup_vote_bound(ledger) else { return Ok(()) };
+    let ceiling = ledger.stake_ceilings().get(validator).copied().unwrap_or(0);
+    if stake_after > bound && stake_after > ceiling {
+        return Err(StakingError::TopUpNeedsVote { validator: *validator, stake_after, bound, ceiling });
+    }
+    Ok(())
 }
 
 /// The `staking` genesis section (audit v4, STAKE-2): a per-epoch budget for the testnet faucet
@@ -555,6 +644,16 @@ pub enum StakingError {
     /// the genesis: a header signed for another chain never verifies here.
     #[error("the {0} header's signature does not verify under its proposer key on this chain")]
     BadEvidenceSignature(&'static str),
+    /// The second hardening fork (monorepo #94): a `Bond` that would leave the row with
+    /// `stake_after`, above both the bound ([`topup_vote_bound`], twice the voting set's median
+    /// weight) and the ceiling the set has voted the row (`Action::AdmitStake`; 0 if none). State:
+    /// the median moves and a vote raises the ceiling, so never a permanent admission verdict.
+    #[error("a bond to {validator} would leave {stake_after} bonded, above the top-up bound {bound} and the voted ceiling {ceiling}: ask the validators for an AdmitStake")]
+    TopUpNeedsVote { validator: Address, stake_after: u64, bound: u64, ceiling: u64 },
+    /// An `AdmitStake` whose ceiling does not rise above the one the row holds — which is also
+    /// what a replayed vote is. State: another vote may have raised it first.
+    #[error("validator {validator} already holds a stake ceiling of {held}; an AdmitStake must raise it (got {got})")]
+    CeilingNotRaised { validator: Address, held: u64, got: u64 },
 }
 
 /// The validator set for an epoch, from the register as of the last block of the epoch before
@@ -1035,7 +1134,11 @@ pub(crate) fn check_bond(
             if let Some(until) = ledger.jailed_until(validator) {
                 return Err(StakingError::Jailed { validator: *validator, until });
             }
-            e.stake.checked_add(amount).ok_or(StakingError::Overflow)?;
+            let stake_after = e.stake.checked_add(amount).ok_or(StakingError::Overflow)?;
+            // The second hardening fork (monorepo #94): a top-up past the bound needs the set's
+            // vote. A set derivation, before nothing more expensive (a top-up carries no
+            // signature of its own; its bundle proof is admission's later step).
+            check_stake_bound(ledger, validator, stake_after)?;
         }
         (None, Some(r)) => {
             if r.public_key.address() != *validator {
@@ -1072,6 +1175,9 @@ pub(crate) fn check_bond(
             if amount < MIN_STAKE {
                 return Err(StakingError::BelowMinStake { amount, min: MIN_STAKE });
             }
+            // The second hardening fork (monorepo #94): the admission vote names a key, not an
+            // amount, so a registration is held to the same bound as a top-up.
+            check_stake_bound(ledger, validator, amount)?;
         }
     }
     Ok(())
@@ -1187,14 +1293,56 @@ fn check_admit(
     let address = candidate.address();
     check_admission_open(ledger, &address)?;
     let message = admit_validator_message(&ledger.signing_domain().genesis, &address);
-    check_votes(ledger, &message, signatures).map_err(|fault| {
-        TxError::from(match fault {
-            VoteFault::Count { got, max } => StakingError::AdmissionVoteCount { got, max },
-            VoteFault::Order => StakingError::AdmissionVoteOrder,
-            VoteFault::NotInSet(voter) => StakingError::AdmissionVoterNotInSet(voter),
-            VoteFault::NoQuorum { weight, total } => StakingError::AdmissionNoQuorum { weight, total },
-            VoteFault::BadSignature(voter) => StakingError::BadAdmissionVote(voter),
-        })
+    check_votes(ledger, &message, signatures).map_err(admission_fault)
+}
+
+/// What an `AdmitStake` gets below the second hardening fork's height (and on every chain without
+/// one): the gate, before a byte of it is read — what a node before v0.8.11 says to its unknown
+/// wire tag.
+const NO_ADMIT_STAKE: TxError = TxError::UnsupportedAction("admit_stake needs the second hardening fork's height (v0.8.11)");
+
+/// The state half of an `AdmitStake` (monorepo #94), with no signature work: the gates, a
+/// validator that is registered or admitted, and a ceiling above the one it holds. What the
+/// mempool asks at every tip, and the first thing [`check_admit_stake`] asks.
+pub fn check_stake_ceiling_open(ledger: &Ledger, validator: &Address, ceiling: u64) -> Result<(), TxError> {
+    if !ledger.hardening2() {
+        return Err(NO_ADMIT_STAKE);
+    }
+    if !ledger.staking().is_some_and(|s| s.admission_by_vote()) {
+        return Err(NO_ADMISSION);
+    }
+    if !ledger.validators().contains_key(validator) && !ledger.admitted().contains(validator) {
+        return Err(StakingError::UnknownValidator(*validator).into());
+    }
+    let held = ledger.stake_ceilings().get(validator).copied().unwrap_or(0);
+    if ceiling <= held {
+        return Err(StakingError::CeilingNotRaised { validator: *validator, held, got: ceiling }.into());
+    }
+    Ok(())
+}
+
+/// `AdmitStake`'s rules (monorepo #94), cheap before expensive: [`check_stake_ceiling_open`], then
+/// the vote exactly as an `AdmitValidator`'s is judged ([`check_votes`] over
+/// [`admit_stake_message`]), its faults reported by the admission's names.
+fn check_admit_stake(
+    ledger: &Ledger,
+    validator: &Address,
+    ceiling: u64,
+    signatures: &[(crate::crypto::PublicKey, Signature)],
+) -> Result<(), TxError> {
+    check_stake_ceiling_open(ledger, validator, ceiling)?;
+    let message = admit_stake_message(&ledger.signing_domain().genesis, validator, ceiling);
+    check_votes(ledger, &message, signatures).map_err(admission_fault)
+}
+
+/// A [`VoteFault`] as the admission's error.
+fn admission_fault(fault: VoteFault) -> TxError {
+    TxError::from(match fault {
+        VoteFault::Count { got, max } => StakingError::AdmissionVoteCount { got, max },
+        VoteFault::Order => StakingError::AdmissionVoteOrder,
+        VoteFault::NotInSet(voter) => StakingError::AdmissionVoterNotInSet(voter),
+        VoteFault::NoQuorum { weight, total } => StakingError::AdmissionNoQuorum { weight, total },
+        VoteFault::BadSignature(voter) => StakingError::BadAdmissionVote(voter),
     })
 }
 
@@ -1372,6 +1520,7 @@ pub(super) fn validate(
             }
         }
         Action::AdmitValidator { candidate, signatures } => check_admit(ledger, candidate, signatures)?,
+        Action::AdmitStake { validator, ceiling, signatures } => check_admit_stake(ledger, validator, *ceiling, signatures)?,
         Action::SlashEquivocation { first, second } => check_slash(ledger, first, second)?,
         _ => return Err(NOT_STAKING),
     }
@@ -1428,6 +1577,11 @@ pub(super) fn apply(
             // candidate's address joins the admitted set, where its registration will find it.
             check_admit(ledger, candidate, signatures)?;
             ledger.admitted.insert(candidate.address());
+        }
+        Action::AdmitStake { validator, ceiling, signatures } => {
+            // Re-checked against this very state, then the one write: the row's ceiling rises.
+            check_admit_stake(ledger, validator, *ceiling, signatures)?;
+            ledger.stake_ceilings.insert(*validator, *ceiling);
         }
         Action::SlashEquivocation { first, second } => {
             check_slash(ledger, first, second)?;
@@ -3494,5 +3648,367 @@ mod tests {
         let mut expect = off.state_root().as_bytes().to_vec();
         expect.extend_from_slice(on.admitted_root().as_bytes());
         assert_eq!(on.state_root(), crate::crypto::Hash::digest_domain(b"rand-state-admitted-1", &expect));
+    }
+
+    // ---- the second hardening fork (v0.8.11, monorepo #94): top-ups past the bound need a vote ----
+
+    /// An `AdmitStake` raising `validator`'s ceiling to `ceiling`, voted by `voters` over
+    /// `genesis`'s message, in canonical voter order.
+    fn admit_stake_tx(genesis: &crate::crypto::Hash, validator: &Address, ceiling: u64, voters: &[&Keypair]) -> Transaction {
+        let message = admit_stake_message(genesis, validator, ceiling);
+        let mut signatures: Vec<(crate::crypto::PublicKey, Signature)> =
+            voters.iter().map(|k| (k.public_key().clone(), k.sign(message.as_bytes()))).collect();
+        signatures.sort_by_key(|(key, _)| key.address());
+        signed_tx(Action::AdmitStake { validator: *validator, ceiling, signatures })
+    }
+
+    /// The bound itself: twice the voting set's lower median weight, floor; no bound over an empty
+    /// set; and the median does not move with what the largest row does.
+    #[test]
+    fn the_top_up_bound_is_twice_the_voting_sets_median_weight() {
+        let (_, l) = four_validators(true);
+        assert_eq!(TOPUP_BOUND_MEDIAN_MULTIPLE_BPS, 20_000);
+        assert_eq!(topup_vote_bound(&l), Some(2 * MIN_STAKE));
+        // Weights 1, 2, 3, 50 MIN: the lower median is 2 MIN, whatever the top row holds.
+        let rows = |top: u64| {
+            let w = [MIN_STAKE, 2 * MIN_STAKE, 3 * MIN_STAKE, top];
+            sectioned((1..=4u8).map(|i| entry(&key(i), w[i as usize - 1], payout(i))).collect(), StakingConfig::default())
+        };
+        assert_eq!(topup_vote_bound(&rows(50 * MIN_STAKE)), Some(4 * MIN_STAKE));
+        assert_eq!(topup_vote_bound(&rows(4 * MIN_STAKE)), Some(4 * MIN_STAKE));
+        // Every row below the minimum: no voting set, no bound.
+        let empty = sectioned(vec![entry(&key(1), MIN_STAKE - 1, payout(1))], StakingConfig::default());
+        assert_eq!(topup_vote_bound(&empty), None);
+    }
+
+    /// Rule 1 (monorepo #94). From the height, under `admission_by_vote`, a `Bond` that would take
+    /// a row past twice the median is refused `TopUpNeedsVote`; up to the bound it applies as
+    /// before; below the height, with no activation or without the flag the same bytes apply. The
+    /// set votes a ceiling with `AdmitStake` — `AdmitValidator`'s vote — after which the row may
+    /// bond up to it; a replayed or lower ceiling is refused, the vote is judged exactly as an
+    /// admission is, and a registration of an admitted key is held to the same bound.
+    #[test]
+    fn from_the_hardening2_height_a_top_up_past_twice_the_median_needs_the_sets_vote() {
+        let (vals, base) = four_validators(true);
+        let p = vals[0].address();
+        let v = &vals[1];
+        let bound = 2 * MIN_STAKE;
+        let over = bond_tx(&base, 10, v, MIN_STAKE + 1, None);
+        let up_to = bond_tx(&base, 10, v, MIN_STAKE, None);
+        let needs_vote = |ceiling: u64, stake_after: u64| StakingError::TopUpNeedsVote { validator: v.address(), stake_after, bound, ceiling };
+
+        // Today's rule: no activation, below the height, and at the height without the flag.
+        let mut below = base.clone();
+        below.set_hardening2_from(Some(base.height() + 1));
+        let (_, mut open) = four_validators(false);
+        open.set_hardening2_from(Some(0));
+        for (name, l) in [("no activation", &base), ("below the height", &below), ("no admission_by_vote", &open)] {
+            assert_eq!(l.validate(&over, &StubExecutor), Ok(()), "{name}");
+        }
+
+        let mut l = base.clone();
+        l.set_hardening2_from(Some(base.height()));
+        assert_eq!(l.validate(&up_to, &StubExecutor), Ok(()), "up to the bound: as before");
+        assert_eq!(staking_err(l.validate(&over, &StubExecutor).unwrap_err()), needs_vote(0, 2 * MIN_STAKE + 1));
+        let before = l.clone();
+        assert!(l.apply_tx(&over, &p, &StubExecutor).is_err());
+        assert_eq!(l, before, "a refused bond leaves the ledger untouched");
+
+        // The vote: below the height there is no such action.
+        let ceiling = 5 * MIN_STAKE;
+        let vote = admit_stake_tx(&this_chain(), &v.address(), ceiling, &[&vals[0], &vals[2], &vals[3]]);
+        assert!(matches!(below.validate(&vote, &StubExecutor), Err(TxError::UnsupportedAction(_))));
+        assert!(matches!(base.validate(&vote, &StubExecutor), Err(TxError::UnsupportedAction(_))));
+        // Judged as an admission is: a lone voter, a vote for another ceiling, another chain.
+        let lone = admit_stake_tx(&this_chain(), &v.address(), ceiling, &[&vals[0]]);
+        assert!(matches!(staking_err(l.validate(&lone, &StubExecutor).unwrap_err()), StakingError::AdmissionNoQuorum { .. }));
+        let mut moved = admit_stake_tx(&this_chain(), &v.address(), 6 * MIN_STAKE, &[&vals[0], &vals[2], &vals[3]]);
+        let Action::AdmitStake { ceiling: c, .. } = &mut moved.action else { unreachable!() };
+        *c = ceiling;
+        assert!(matches!(staking_err(l.validate(&moved, &StubExecutor).unwrap_err()), StakingError::BadAdmissionVote(_)));
+        let foreign = admit_stake_tx(&crate::crypto::Hash::digest(b"another chain"), &v.address(), ceiling, &[&vals[0], &vals[2], &vals[3]]);
+        assert!(matches!(staking_err(l.validate(&foreign, &StubExecutor).unwrap_err()), StakingError::BadAdmissionVote(_)));
+        // An admission vote's signatures are not a ceiling vote's.
+        let message = admit_validator_message(&this_chain(), &v.address());
+        let mut as_admission: Vec<(crate::crypto::PublicKey, Signature)> =
+            [&vals[0], &vals[2], &vals[3]].iter().map(|k| (k.public_key().clone(), k.sign(message.as_bytes()))).collect();
+        as_admission.sort_by_key(|(key, _)| key.address());
+        let reused = signed_tx(Action::AdmitStake { validator: v.address(), ceiling, signatures: as_admission });
+        assert!(matches!(staking_err(l.validate(&reused, &StubExecutor).unwrap_err()), StakingError::BadAdmissionVote(_)));
+        // A key that is neither registered nor admitted has no row to raise.
+        let stranger = admit_stake_tx(&this_chain(), &key(9).address(), ceiling, &[&vals[0], &vals[2], &vals[3]]);
+        assert_eq!(staking_err(l.validate(&stranger, &StubExecutor).unwrap_err()), StakingError::UnknownValidator(key(9).address()));
+
+        // The honest vote: in the ceilings, in the root.
+        assert_eq!(l.validate(&vote, &StubExecutor), Ok(()));
+        let root = l.state_root();
+        l.apply_tx(&vote, &p, &StubExecutor).unwrap();
+        assert_eq!(l.stake_ceilings().get(&v.address()), Some(&ceiling));
+        assert_ne!(l.state_root(), root, "the ceilings are in the state root");
+        assert_eq!(
+            staking_err(l.validate(&vote, &StubExecutor).unwrap_err()),
+            StakingError::CeilingNotRaised { validator: v.address(), held: ceiling, got: ceiling },
+            "a replay raises nothing"
+        );
+        let lower = admit_stake_tx(&this_chain(), &v.address(), 3 * MIN_STAKE, &[&vals[0], &vals[2], &vals[3]]);
+        assert!(matches!(staking_err(l.validate(&lower, &StubExecutor).unwrap_err()), StakingError::CeilingNotRaised { .. }));
+        // Up to the ceiling now, and not one unit past it.
+        l.apply_tx(&bond_tx(&l, 10, v, 4 * MIN_STAKE, None), &p, &StubExecutor).unwrap();
+        l.record_anchor(l.height());
+        assert_eq!(l.validators()[&v.address()].stake, ceiling);
+        assert_eq!(staking_err(l.validate(&bond_tx(&l, 20, v, 1, None), &StubExecutor).unwrap_err()), needs_vote(ceiling, ceiling + 1));
+        // Another row is held to the bound, unaffected by this row's ceiling.
+        assert!(matches!(
+            staking_err(l.validate(&bond_tx(&l, 30, &vals[2], MIN_STAKE + 1, None), &StubExecutor).unwrap_err()),
+            StakingError::TopUpNeedsVote { .. }
+        ));
+
+        // A registration: the admission names a key, not an amount, so the bound holds there too.
+        let newcomer = key(9);
+        let admit = admit_tx(&this_chain(), &newcomer, &[&vals[0], &vals[2], &vals[3]]);
+        l.apply_tx(&admit, &p, &StubExecutor).unwrap();
+        let register = |l: &Ledger, amount: u64| bond_tx(l, 40, &newcomer, amount, Some(registration(&newcomer, payout(9))));
+        assert!(matches!(staking_err(l.validate(&register(&l, 3 * MIN_STAKE), &StubExecutor).unwrap_err()), StakingError::TopUpNeedsVote { .. }));
+        assert_eq!(l.validate(&register(&l, MIN_STAKE), &StubExecutor), Ok(()));
+        // An admitted key may be voted a ceiling before it registers.
+        let pre = admit_stake_tx(&this_chain(), &newcomer.address(), 3 * MIN_STAKE, &[&vals[0], &vals[2], &vals[3]]);
+        l.apply_tx(&pre, &p, &StubExecutor).unwrap();
+        assert_eq!(l.validate(&register(&l, 3 * MIN_STAKE), &StubExecutor), Ok(()));
+    }
+
+    /// The fork boundary, through block application (rule 1): the same over-bound top-up is a
+    /// valid block at H − 1 and refused by index at H; a top-up up to the bound is valid on both
+    /// sides.
+    #[test]
+    fn across_the_hardening2_height_the_same_over_bound_top_up_applies_at_h_minus_1_and_is_refused_at_h() {
+        use crate::ledger::hardening_tests::apply_as_block;
+        use crate::ledger::BlockError;
+        let (vals, mut l) = four_validators(true);
+        let h = l.height() + 2;
+        l.set_hardening2_from(Some(h));
+        let over = bond_tx(&l, 10, &vals[1], MIN_STAKE + 1, None);
+        let up_to = bond_tx(&l, 10, &vals[1], MIN_STAKE, None);
+        let mut below = l.clone();
+        assert_eq!(apply_as_block(&mut below, vec![over.clone()], &vals[0], h - 1), Ok(()));
+        assert_eq!(below.validators()[&vals[1].address()].stake, 2 * MIN_STAKE + 1);
+        let mut at = l.clone();
+        assert_eq!(
+            apply_as_block(&mut at, vec![over], &vals[0], h),
+            Err(BlockError::InvalidTx {
+                index: 0,
+                error: TxError::Staking(StakingError::TopUpNeedsVote {
+                    validator: vals[1].address(),
+                    stake_after: 2 * MIN_STAKE + 1,
+                    bound: 2 * MIN_STAKE,
+                    ceiling: 0
+                })
+            })
+        );
+        assert_eq!(at, l, "a refused block leaves the ledger untouched");
+        for height in [h - 1, h, h + 1] {
+            assert_eq!(apply_as_block(&mut l.clone(), vec![up_to.clone()], &vals[0], height), Ok(()), "{height}");
+        }
+    }
+
+    /// The walk monorepo #94 describes, on chain 22's parameters (25 rows of 1 000 RAND, a faucet
+    /// budget of 10 000 RAND an epoch shared per minter — the v0.8.9 fork's rule — a 3 333 bps
+    /// weight cap, a 25 % entry budget and a two-epoch activation delay): one validator mints its
+    /// whole share every epoch and bonds all it can. Without the second fork it reaches the weight
+    /// cap; with it, its bonded stake stops at the bound — twice the median — so its capped weight
+    /// never passes `2 / 26` of the set's, and only a vote takes it further. An honest top-up under
+    /// the bound applies all along.
+    #[test]
+    fn a_self_mint_then_top_up_walk_never_lifts_one_validator_past_the_bound_without_a_vote() {
+        use crate::ledger::FAUCET_MAX_UNITS;
+        const EPOCHS: u64 = 45;
+        let vals: Vec<Keypair> = (1..=25u8).map(key).collect();
+        let cfg = StakingConfig {
+            faucet_budget_per_epoch: 25 * 4 * FAUCET_MAX_UNITS,
+            bond_activation_epochs: 2,
+            max_weight_bps: Some(3333),
+            admission_by_vote: Some(true),
+            max_stake_entry_bps_per_epoch: Some(2500),
+            ..Default::default()
+        };
+        let walk = |fork: bool| {
+            let mut l = sectioned(vals.iter().enumerate().map(|(i, k)| entry(k, MIN_STAKE, payout(i as u8 + 1))).collect(), cfg.clone());
+            l.set_signing_domain(crate::types::SigningDomain::v1(this_chain()));
+            l.set_faucet(true);
+            l.set_hardening_from(Some(0));
+            if fork {
+                l.set_hardening2_from(Some(0));
+            }
+            let (attacker, honest) = (&vals[24], &vals[3]);
+            let p = vals[0].address();
+            let (mut held, mut max_share_bps, mut refusals) = (0u64, 0u128, 0u32);
+            for e in 1..=EPOCHS {
+                let start = e * 10 + 1;
+                l.set_height(start);
+                // The whole share, in faucet-sized mints, to the attacker's own note.
+                let share = l.faucet_minter_share().unwrap();
+                assert_eq!(share, 4 * FAUCET_MAX_UNITS);
+                for i in 0..4u32 {
+                    let r = [(e as u32) * 8 + i; 8];
+                    let mint = Transaction::mint(CHAIN, [5; 8], start as u32, r, env(), FAUCET_MAX_UNITS, attacker, &StubExecutor);
+                    l.apply_tx(&mint, &p, &StubExecutor).unwrap();
+                }
+                held += share;
+                l.record_anchor(l.height());
+                let n = 1_000 + e as u32 * 20;
+                let stake = l.validators()[&attacker.address()].stake;
+                match l.apply_tx(&bond_tx(&l, n, attacker, held, None), &p, &StubExecutor) {
+                    Ok(_) => held = 0,
+                    Err(TxError::Staking(StakingError::TopUpNeedsVote { bound, .. })) => {
+                        assert!(fork, "only the fork refuses a top-up");
+                        refusals += 1;
+                        // Bond what the bound leaves room for, keep the rest.
+                        let room = bound.saturating_sub(stake);
+                        if room > 0 {
+                            l.apply_tx(&bond_tx(&l, n + 4, attacker, room, None), &p, &StubExecutor).unwrap();
+                            held -= room;
+                        }
+                        assert_eq!(l.validators()[&attacker.address()].stake, bound);
+                    }
+                    Err(other) => panic!("epoch {e}: {other:?}"),
+                }
+                // Every few epochs an honest operator tops up under the bound: never refused.
+                if fork && e % 9 == 0 && l.validators()[&honest.address()].stake + MIN_STAKE / 4 <= topup_vote_bound(&l).unwrap() {
+                    l.record_anchor(l.height());
+                    assert_eq!(l.apply_tx(&bond_tx(&l, n + 8, honest, MIN_STAKE / 4, None), &p, &StubExecutor).map(|_| ()), Ok(()));
+                }
+                l.record_anchor(l.height());
+                close_epoch(&mut l, e * 10 + 9, &p);
+                let set = l.derive_next_set(e + 1);
+                let w = weight(&set, attacker).unwrap_or(0);
+                max_share_bps = max_share_bps.max(w * 10_000 / set.total_stake());
+                if fork {
+                    assert!(l.validators()[&attacker.address()].stake <= topup_vote_bound(&l).unwrap(), "epoch {e}: bonded past the bound");
+                    assert!(w * 26 <= 2 * set.total_stake(), "epoch {e}: {w} of {}", set.total_stake());
+                }
+            }
+            (l, max_share_bps, refusals)
+        };
+        let (_, unbounded, _) = walk(false);
+        assert!(unbounded >= 3300, "without the fork the walk reaches the weight cap: {unbounded} bps");
+        let (mut l, bounded, refusals) = walk(true);
+        assert!(bounded <= 770, "with it one key holds at most 2/26 of the weight: {bounded} bps");
+        assert!(refusals >= 30, "the bound refused the walk every epoch past it: {refusals}");
+        // Only a vote of the set lifts it, and only to the ceiling voted.
+        let attacker = &vals[24];
+        let ceiling = 3 * MIN_STAKE;
+        let voters: Vec<&Keypair> = vals[..20].iter().collect();
+        let vote = admit_stake_tx(&this_chain(), &attacker.address(), ceiling, &voters);
+        l.apply_tx(&vote, &vals[0].address(), &StubExecutor).unwrap();
+        l.record_anchor(l.height());
+        let stake = l.validators()[&attacker.address()].stake;
+        l.apply_tx(&bond_tx(&l, 9_000, attacker, ceiling - stake, None), &vals[0].address(), &StubExecutor).unwrap();
+        l.record_anchor(l.height());
+        assert!(matches!(
+            l.validate(&bond_tx(&l, 9_010, attacker, 1, None), &StubExecutor),
+            Err(TxError::Staking(StakingError::TopUpNeedsVote { .. }))
+        ));
+    }
+
+    /// The second hardening fork below its height (v0.8.11): a fixed-seed random walk of mints,
+    /// top-ups — many past the bound — unbonds and `AdmitStake` votes on chain 22's shape (the
+    /// v0.8.9 fork active, `admission_by_vote` on). A ledger with the fork scheduled far ahead
+    /// admits and refuses every candidate exactly as one without it, and computes the same root and
+    /// the same ledger block by block: before the height this build is v0.8.10, byte for byte.
+    #[test]
+    fn below_the_hardening2_height_a_ledger_with_the_fork_scheduled_hashes_like_one_without_it() {
+        use crate::ledger::hardening_tests::{block_of, Rng};
+        use crate::ledger::FAUCET_MAX_UNITS;
+        const EPOCH: u64 = 10;
+        let keys: Vec<Keypair> = (1..=4).map(key).collect();
+        let cfg = StakingConfig {
+            faucet_budget_per_epoch: 8 * FAUCET_MAX_UNITS,
+            bond_activation_epochs: 1,
+            max_weight_bps: Some(3333),
+            admission_by_vote: Some(true),
+            max_stake_entry_bps_per_epoch: Some(2500),
+            ..Default::default()
+        };
+        let entries = keys.iter().enumerate().map(|(i, k)| entry(k, 3 * MIN_STAKE, payout(i as u8 + 1))).collect();
+        let mut plain = sectioned(entries, cfg);
+        plain.set_signing_domain(crate::types::SigningDomain::v1(this_chain()));
+        plain.set_faucet(true);
+        plain.set_hardening_from(Some(0));
+        let mut scheduled = plain.clone();
+        scheduled.set_hardening2_from(Some(u64::MAX));
+        let proposer = &keys[0];
+        let mut rng = Rng(0x5eed_2026_1215);
+        let mut height = plain.height();
+        let mut seed = 1_000u32;
+        let (mut applied, mut over_bound, mut rollovers) = ([0usize; 4], 0usize, 0usize);
+        for _ in 0..150 {
+            if rng.below(8) == 0 {
+                height += EPOCH - height % EPOCH;
+                rollovers += 1;
+            } else {
+                height += 1;
+            }
+            let mut scratch = plain.clone();
+            scratch.set_height(height);
+            let mut scratch_scheduled = scheduled.clone();
+            scratch_scheduled.set_height(height);
+            let mut txs = Vec::new();
+            for _ in 0..rng.below(4) {
+                let k = &keys[rng.below(4) as usize];
+                let kind = rng.below(4) as usize;
+                seed += 10;
+                let tx = match kind {
+                    0 => Transaction::mint(CHAIN, [seed; 8], plain.height() as u32, [seed + 1; 8], env(), 1 + rng.below(FAUCET_MAX_UNITS), k, &StubExecutor),
+                    1 => bond_tx(&plain, seed, k, 1 + rng.below(4 * MIN_STAKE), None),
+                    2 => unbond_tx(k, 1 + rng.below(MIN_STAKE), scratch.validators()[&k.address()].nonce),
+                    _ => admit_stake_tx(&this_chain(), &k.address(), 10 * MIN_STAKE, &[&keys[0], &keys[1], &keys[2]]),
+                };
+                if let Action::Bond { validator, amount, .. } = &tx.action {
+                    if topup_vote_bound(&scratch).is_some_and(|b| scratch.validators()[validator].stake + amount > b) {
+                        over_bound += 1;
+                    }
+                }
+                assert_eq!(scratch.validate(&tx, &StubExecutor), scratch_scheduled.validate(&tx, &StubExecutor), "block {height}");
+                if scratch.apply_tx(&tx, &proposer.address(), &StubExecutor).is_ok() {
+                    scratch_scheduled.apply_tx(&tx, &proposer.address(), &StubExecutor).unwrap();
+                    applied[kind] += 1;
+                    txs.push(tx);
+                }
+            }
+            let block = block_of(&plain, txs, proposer, height);
+            plain.apply_block(&block, &StubExecutor).unwrap_or_else(|e| panic!("block {height} on the plain ledger: {e}"));
+            scheduled.apply_block(&block, &StubExecutor).unwrap_or_else(|e| panic!("block {height} on the scheduled ledger: {e}"));
+            assert_eq!(plain.state_root(), scheduled.state_root(), "block {height}");
+            assert_eq!(plain.state_root(), block.header.state_root, "block {height}");
+            assert_eq!(plain, scheduled, "block {height}");
+            assert!(!scheduled.hardening2() && scheduled.stake_ceilings().is_empty(), "block {height}");
+        }
+        assert!(applied[..3].iter().all(|n| *n >= 10) && applied[3] == 0, "mints, bonds, unbonds applied, no AdmitStake: {applied:?}");
+        assert!(over_bound >= 10 && rollovers >= 5, "{over_bound} top-ups past the bound, {rollovers} rollovers");
+    }
+
+    /// The second hardening table (v0.8.11): chain 22 is listed and its height is **unset** — this
+    /// build is v0.8.10 on chain 22 until the owner sets it — no other genesis is listed, and a
+    /// ledger with a height is under the fork from that height on.
+    #[test]
+    fn the_hardening2_table_lists_chain_22_unscheduled() {
+        const CHAIN_22: &str = "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0";
+        assert_eq!(CHAIN_22_HARDENING2_HEIGHT, None);
+        assert_eq!(HARDENING2_ACTIVATIONS, [(22, CHAIN_22, CHAIN_22_HARDENING2_HEIGHT)]);
+        assert_eq!(hardening2_activation(CHAIN_22), None);
+        assert_eq!(hardening2_activation("ca76c2766ed6090ac6ba5dad86b724dd5d2b80c0edfaed287cd8b129e663ca9a"), None, "chain 21");
+        assert_eq!(hardening_activation(CHAIN_22), Some(900_000), "the first hardening fork is where v0.8.9 put it");
+        let mut l = sectioned(vec![entry(&key(1), MIN_STAKE, payout(1))], StakingConfig::default());
+        assert_eq!(l.hardening2_from(), None);
+        l.set_height(u64::MAX);
+        assert!(!l.hardening2());
+        l.set_hardening2_from(Some(50));
+        for (height, on) in [(0, false), (49, false), (50, true), (51, true)] {
+            l.set_height(height);
+            assert_eq!(l.hardening2(), on, "{height}");
+        }
+        let mut other = l.clone();
+        other.set_hardening2_from(None);
+        assert_eq!(l, other, "the height is a rule of the build, not state");
+        assert_eq!(l.state_root(), other.state_root());
     }
 }

@@ -46,7 +46,7 @@ use super::tokens::{
 };
 use super::{Ledger, TxError};
 use crate::bridge::gov::{
-    cancel_rotation_message_in, list_message_in, pause_message_in, register_message_in, rotate_pause_message_in,
+    cancel_rotation_message_in, cancel_rotation_quorum_message_in, list_message_in, pause_message_in, register_message_in, rotate_pause_message_in,
     rotate_pq_message_in, unpause_message_in,
 };
 use crate::bridge::{PendingPauseRotation, PendingPqRotation, RotationKind};
@@ -385,6 +385,13 @@ pub(super) fn validate(ledger: &Ledger, tx: &Transaction, action: &Action) -> Re
                 return Err(TxError::Bridge(BridgeError::RotationRulesDisabled));
             }
             let kind = RotationKind::from_byte(*kind).ok_or(TxError::Bridge(BridgeError::BadRotationKind(*kind)))?;
+            // The second hardening fork (monorepo #100 item 6): the pause key alone no longer
+            // cancels the rotation that replaces it — that takes the quorum that authorised it
+            // (`CancelRotationQuorum`). It still cancels a PQ-set rotation alone: the stop against
+            // a hostile guardian quorum. A rule on the kind byte, before the state lookups.
+            if ledger.hardening2() && kind == RotationKind::PauseKey {
+                return Err(TxError::Bridge(BridgeError::CancelNeedsQuorum));
+            }
             if *nonce != bridge.rotation_nonce {
                 return Err(TxError::Bridge(BridgeError::BadRotationNonce { expected: bridge.rotation_nonce, got: *nonce }));
             }
@@ -397,9 +404,39 @@ pub(super) fn validate(ledger: &Ledger, tx: &Transaction, action: &Action) -> Re
             }
             Ok(())
         }
+        // The second hardening fork (monorepo #100 item 6): a PQ guardian quorum of the current set
+        // drops a pending rotation of either kind — the only way to drop a pending pause-key
+        // rotation from the height on. The gate (the height, then the genesis group), the kind
+        // byte and the quorum's structure, then the nonce and the pending lookup, then the
+        // quorum's verifies, judged by the co-signature's rules like every governance quorum.
+        Action::CancelRotationQuorum { kind, nonce, pq_signatures } => {
+            if !ledger.hardening2() {
+                return Err(NO_QUORUM_CANCEL);
+            }
+            let bridge = bridge()?;
+            if bridge.rotation_rules.is_none() {
+                return Err(TxError::Bridge(BridgeError::RotationRulesDisabled));
+            }
+            let kind = RotationKind::from_byte(*kind).ok_or(TxError::Bridge(BridgeError::BadRotationKind(*kind)))?;
+            check_pq_structure(pq_signatures, bridge.pq_guardians.len()).map_err(TxError::Bridge)?;
+            if *nonce != bridge.rotation_nonce {
+                return Err(TxError::Bridge(BridgeError::BadRotationNonce { expected: bridge.rotation_nonce, got: *nonce }));
+            }
+            if check_nothing_pending(bridge, kind).is_ok() {
+                return Err(TxError::Bridge(BridgeError::NoPendingRotation));
+            }
+            let message = cancel_rotation_quorum_message_in(ledger.binding_domain(), tx.chain_id, *nonce, kind);
+            verify_pq_message(pq_signatures, &bridge.pq_guardians, &message).map_err(TxError::Bridge)
+        }
         _ => Err(NOT_BRIDGE_GOV),
     }
 }
+
+/// What a `CancelRotationQuorum` gets below the second hardening fork's height (and on every chain
+/// without one): the gate, before a byte of it is read — what a node before v0.8.11 says to its
+/// unknown wire tag.
+const NO_QUORUM_CANCEL: TxError =
+    TxError::UnsupportedAction("cancel_rotation_quorum needs the second hardening fork's height (v0.8.11)");
 
 /// Spends one `list_nonce`: the last write of both listing actions.
 fn bump_list_nonce(ledger: &mut Ledger) -> Result<(), TxError> {
@@ -452,7 +489,7 @@ pub(super) fn apply(ledger: &mut Ledger, _tx: &Transaction, action: &Action) -> 
         Action::RotatePauseKey { new_pause_key, .. } | Action::RotatePauseKeyV2 { new_pause_key, .. } => {
             apply_pause_rotation(ledger, new_pause_key)
         }
-        Action::CancelRotation { kind, .. } => {
+        Action::CancelRotation { kind, .. } | Action::CancelRotationQuorum { kind, .. } => {
             let bridge = ledger.bridge_mut().ok_or(TxError::Bridge(BridgeError::Disabled))?;
             if bridge.rotation_rules.is_none() {
                 return Err(TxError::Bridge(BridgeError::RotationRulesDisabled));
@@ -1536,5 +1573,175 @@ mod tests {
             crate::pq_policy::check_new_keys(&l.pq_policy(), &top_up, 5, &l),
             Err(PqPolicyError::BelowLevel3 { role: Level3Role::Validator, .. })
         ));
+    }
+
+    // ── The second hardening fork (v0.8.11; monorepo #100 item 6) ───────────────────────────
+
+    fn quorum_cancel_tx(l: &Ledger, kind: u8, nonce: u64, signers: &[Keypair], indices: &[u8]) -> Transaction {
+        let k = crate::bridge::RotationKind::from_byte(kind).unwrap_or(crate::bridge::RotationKind::PqGuardians);
+        let m = crate::bridge::gov::cancel_rotation_quorum_message(l.chain_id(), nonce, k);
+        Transaction { chain_id: l.chain_id(), bundle: None, action: Action::CancelRotationQuorum { kind, nonce, pq_signatures: quorum_of(signers, indices, &m) } }
+    }
+
+    /// A delayed bridge with a pause-key rotation (to a fresh key) pending at nonce 1.
+    fn pending_pause_rotation() -> Ledger {
+        let mut l = ledger_rot(Some(3_600), false);
+        l.set_timestamp_ms(1_000_000);
+        let new_pause = Keypair::from_seed([0x99; 32]).unwrap();
+        assert_eq!(rotate_pause(&mut l, new_pause.public_key().clone(), &pq_keys()), Ok(()));
+        assert!(l.bridge().unwrap().pending_pause.is_some());
+        l
+    }
+
+    /// The quorum cancel message: its own 32-byte tag, then `M_cancel`'s layout; its genesis-bound
+    /// form puts the genesis hash after the `-2` tag; neither is any other governance message.
+    #[test]
+    fn the_quorum_cancel_message_has_its_own_tag_and_the_cancel_layout() {
+        use crate::types::BindingDomain;
+        use crate::bridge::gov::{cancel_rotation_message, cancel_rotation_quorum_message, cancel_rotation_quorum_message_in};
+        use crate::bridge::RotationKind;
+        let m = cancel_rotation_quorum_message(0x0102_0304_0506_0708, 9, RotationKind::PauseKey);
+        assert_eq!(&m[..32], b"rand-bridge-pq-cancel-rotation-1");
+        assert_eq!(&m[32..40], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&m[40..48], &9u64.to_be_bytes());
+        assert_eq!(m[48], 1);
+        assert_eq!(m.len(), 49);
+        let by_pause_key = cancel_rotation_message(0x0102_0304_0506_0708, 9, RotationKind::PauseKey);
+        assert_eq!(m[32..], by_pause_key[29..], "the same tail");
+        assert_ne!(m, by_pause_key, "never the same bytes");
+        let g = crate::Hash([0x22; 32]);
+        let bound = cancel_rotation_quorum_message_in(&BindingDomain::Genesis(g), 0x0102_0304_0506_0708, 9, RotationKind::PauseKey);
+        assert_eq!(&bound[..32], b"rand-bridge-pq-cancel-rotation-2");
+        assert_eq!(&bound[32..64], &[0x22; 32]);
+        assert_eq!(&bound[64..], &m[32..]);
+        assert_eq!(cancel_rotation_quorum_message_in(&BindingDomain::ChainId, 0x0102_0304_0506_0708, 9, RotationKind::PauseKey), m);
+    }
+
+    /// Rule 2, the pause key's half. Below the height (and with no activation) the pause key
+    /// cancels a pending rotation of its own key as before. From the height that cancel is refused
+    /// `CancelNeedsQuorum` — before the nonce, the pending lookup and the verify — while the pause
+    /// key still cancels a pending PQ-set rotation alone.
+    #[test]
+    fn from_the_hardening2_height_the_pause_key_alone_cannot_cancel_its_own_replacement() {
+        let base = pending_pause_rotation();
+        let pause = Keypair::from_seed([0x7f; 32]).unwrap();
+        let own = cancel_tx(&base, 1, 1, &pause);
+        assert_eq!(base.validate(&own, &StubExecutor), Ok(()), "no activation: as before");
+        let mut below = base.clone();
+        below.set_hardening2_from(Some(base.height() + 1));
+        assert_eq!(below.validate(&own, &StubExecutor), Ok(()), "below the height: as before");
+        let mut on = base.clone();
+        on.set_hardening2_from(Some(base.height()));
+        assert!(on.hardening2());
+        assert_eq!(on.validate(&own, &StubExecutor), bridge_err(BridgeError::CancelNeedsQuorum));
+        // Refused on the kind, before the nonce or the signature are read.
+        assert_eq!(on.validate(&cancel_tx(&on, 1, 0, &pq_keys()[0]), &StubExecutor), bridge_err(BridgeError::CancelNeedsQuorum));
+        let before = on.clone();
+        assert_eq!(on.apply_tx(&own, &proposer().address(), &StubExecutor).map(|_| ()), bridge_err(BridgeError::CancelNeedsQuorum));
+        assert_eq!(on, before, "a refused cancel leaves the ledger untouched");
+        // The pause key still stops a PQ-set rotation alone.
+        let mut l = ledger_rot(Some(3_600), false);
+        l.set_timestamp_ms(1_000_000);
+        l.set_hardening2_from(Some(0));
+        assert_eq!(rotate_pq(&mut l, pks(&fresh_pq_set(6)), &pq_keys()), Ok(()));
+        let stop = cancel_tx(&l, 0, 1, &pause);
+        assert_eq!(l.validate(&stop, &StubExecutor), Ok(()));
+        l.apply_tx(&stop, &proposer().address(), &StubExecutor).unwrap();
+        assert_eq!((l.bridge().unwrap().pending_pq.clone(), l.bridge().unwrap().rotation_nonce), (None, 2));
+    }
+
+    /// Rule 2, the quorum's half. `CancelRotationQuorum` is refused `UnsupportedAction` below the
+    /// height (an older node refuses its tag). From the height a quorum of the current PQ set over
+    /// `M_cancel_q` drops the pending pause-key rotation and spends the nonce; a short quorum, a
+    /// quorum over the pause key's message, the pause key itself, a stale nonce, a bad kind and
+    /// nothing pending are each refused by name. The quorum may drop a pending PQ-set rotation too.
+    #[test]
+    fn from_the_hardening2_height_a_pq_quorum_cancels_a_pending_pause_key_rotation() {
+        let base = pending_pause_rotation();
+        let old = pq_keys();
+        let p = proposer().address();
+        let cancel = quorum_cancel_tx(&base, 1, 1, &old, &[0, 1, 2, 3, 4]);
+        assert!(matches!(base.validate(&cancel, &StubExecutor), Err(TxError::UnsupportedAction(_))), "no activation");
+        let mut below = base.clone();
+        below.set_hardening2_from(Some(base.height() + 1));
+        assert!(matches!(below.validate(&cancel, &StubExecutor), Err(TxError::UnsupportedAction(_))), "below the height");
+        let mut l = base.clone();
+        l.set_hardening2_from(Some(base.height()));
+        assert!(matches!(
+            l.validate(&quorum_cancel_tx(&l, 1, 1, &old, &[0, 1, 2, 3]), &StubExecutor),
+            Err(TxError::Bridge(BridgeError::PqNoQuorum { have: 4, need: 5, n: 6 }))
+        ));
+        assert_eq!(l.validate(&quorum_cancel_tx(&l, 2, 1, &old, &[0, 1, 2, 3, 4]), &StubExecutor), bridge_err(BridgeError::BadRotationKind(2)));
+        assert_eq!(
+            l.validate(&quorum_cancel_tx(&l, 1, 0, &old, &[0, 1, 2, 3, 4]), &StubExecutor),
+            bridge_err(BridgeError::BadRotationNonce { expected: 1, got: 0 })
+        );
+        assert_eq!(l.validate(&quorum_cancel_tx(&l, 0, 1, &old, &[0, 1, 2, 3, 4]), &StubExecutor), bridge_err(BridgeError::NoPendingRotation));
+        // A quorum over the pause key's own message, or by keys that are not the set, verifies nothing.
+        let m_cancel = crate::bridge::gov::cancel_rotation_message(l.chain_id(), 1, crate::bridge::RotationKind::PauseKey);
+        let wrong_message = Transaction {
+            chain_id: l.chain_id(),
+            bundle: None,
+            action: Action::CancelRotationQuorum { kind: 1, nonce: 1, pq_signatures: quorum_of(&old, &[0, 1, 2, 3, 4], &m_cancel) },
+        };
+        assert_eq!(l.validate(&wrong_message, &StubExecutor), bridge_err(BridgeError::PqBadSignature { index: 0 }));
+        let strangers = fresh_pq_set(6);
+        assert_eq!(l.validate(&quorum_cancel_tx(&l, 1, 1, &strangers, &[0, 1, 2, 3, 4]), &StubExecutor), bridge_err(BridgeError::PqBadSignature { index: 0 }));
+        // The honest quorum.
+        assert_eq!(l.validate(&cancel, &StubExecutor), Ok(()));
+        let root = l.state_root();
+        l.apply_tx(&cancel, &p, &StubExecutor).unwrap();
+        let b = l.bridge().unwrap();
+        assert_eq!((b.pending_pause.clone(), b.rotation_nonce), (None, 2));
+        assert_ne!(l.state_root(), root);
+        assert_eq!(l.validate(&cancel, &StubExecutor), bridge_err(BridgeError::BadRotationNonce { expected: 2, got: 1 }), "a replay is stale");
+        // Nothing takes effect at the old time.
+        l.set_timestamp_ms(4_600_000);
+        l.close_block(2, &p, 0, 0, &StubExecutor);
+        assert_eq!(l.bridge().unwrap().pause_key.as_ref(), Some(Keypair::from_seed([0x7f; 32]).unwrap().public_key()));
+        // And a pending PQ-set rotation, the same way.
+        let mut l = ledger_rot(Some(3_600), false);
+        l.set_timestamp_ms(1_000_000);
+        l.set_hardening2_from(Some(0));
+        assert_eq!(rotate_pq(&mut l, pks(&fresh_pq_set(6)), &old), Ok(()));
+        let cancel_pq = quorum_cancel_tx(&l, 0, 1, &old, &[1, 2, 3, 4, 5]);
+        assert_eq!(l.validate(&cancel_pq, &StubExecutor), Ok(()));
+        l.apply_tx(&cancel_pq, &p, &StubExecutor).unwrap();
+        assert_eq!(l.bridge().unwrap().pending_pq, None);
+        // Without the rotation group the quorum cancel is refused like the pause key's.
+        let mut bare = ledger_v2();
+        bare.set_hardening2_from(Some(0));
+        assert_eq!(bare.validate(&quorum_cancel_tx(&bare, 1, 0, &old, &[0, 1, 2, 3, 4]), &StubExecutor), bridge_err(BridgeError::RotationRulesDisabled));
+    }
+
+    /// The fork boundary, through block application (rule 2): the pause key's cancel of its own
+    /// pending replacement is a valid block at H − 1 and refused by index at H; the quorum's cancel
+    /// is refused at H − 1 and a valid block at H.
+    #[test]
+    fn across_the_hardening2_height_the_pause_key_cancel_applies_at_h_minus_1_and_the_quorum_cancel_at_h() {
+        use crate::ledger::hardening_tests::apply_as_block;
+        use crate::ledger::BlockError;
+        let mut l = pending_pause_rotation();
+        let h = l.height() + 2;
+        l.set_hardening2_from(Some(h));
+        let pause = Keypair::from_seed([0x7f; 32]).unwrap();
+        let own = cancel_tx(&l, 1, 1, &pause);
+        let quorum = quorum_cancel_tx(&l, 1, 1, &pq_keys(), &[0, 1, 2, 3, 4]);
+        let mut below = l.clone();
+        assert_eq!(apply_as_block(&mut below, vec![own.clone()], &proposer(), h - 1), Ok(()));
+        assert_eq!(below.bridge().unwrap().pending_pause, None);
+        let mut at = l.clone();
+        assert_eq!(
+            apply_as_block(&mut at, vec![own], &proposer(), h),
+            Err(BlockError::InvalidTx { index: 0, error: TxError::Bridge(BridgeError::CancelNeedsQuorum) })
+        );
+        assert_eq!(at, l, "a refused block leaves the ledger untouched");
+        assert!(matches!(
+            apply_as_block(&mut l.clone(), vec![quorum.clone()], &proposer(), h - 1),
+            Err(BlockError::InvalidTx { index: 0, error: TxError::UnsupportedAction(_) })
+        ));
+        let mut at = l.clone();
+        assert_eq!(apply_as_block(&mut at, vec![quorum], &proposer(), h), Ok(()));
+        assert_eq!(at.bridge().unwrap().pending_pause, None);
     }
 }

@@ -6,6 +6,35 @@ invariants, and known traps.
 
 ## Project memory (state as of 2026-11-08)
 
+### v0.8.11 (unreleased): the second hardening fork, chain 22 height UNSET (monorepo #94, #97, #100 item 6; 2026-12-15, branch `feat/v0811-hardening`; bridge PR randprotocol/bridge#23)
+
+Three rules behind one height, built exactly like v0.8.9's: `staking::HARDENING2_ACTIVATIONS`
+(by genesis hash) → `Ledger::hardening2_from` (set by `Genesis::build`, restored by
+`reload_ledger`, outside the root and equality) → `Ledger::hardening2()`.
+**`CHAIN_22_HARDENING2_HEIGHT = None`**: this build is v0.8.10 on chain 22 until the owner sets
+it. Rules in `docs/staking.md` ("Second hardening fork") and on the table's doc comment.
+
+- Rule 1 (#94): under `admission_by_vote`, a `Bond` (top-up or registration) past
+  `max(topup_vote_bound, stake_ceilings[v])` is `TopUpNeedsVote`; `topup_vote_bound` = 2× the
+  lower median of `derive_next_set(epoch())`'s weights (`TOPUP_BOUND_MEDIAN_MULTIPLE_BPS =
+  20_000`). `AdmitStake` (tag 49) reuses `check_votes`; ceilings are monotone (`CeilingNotRaised`
+  stops a replay — `AdmitValidator` carries no nonce, which is why a ceiling vote is its own
+  message `rand-admit-stake-1`). The only new consensus state is `Ledger::stake_ceilings`,
+  `META_STAKE_CEILINGS`, wrapped into the root as `rand-state-stake-ceilings-1` **only while
+  non-empty** (outermost, after the faucet minters). Do not make it unconditional.
+- Rule 2 (#100 item 6): `CancelRotation` kind 1 by the pause key → `CancelNeedsQuorum`;
+  `CancelRotationQuorum` (tag 50) shares `CancelRotation`'s apply arm; quorum checked as a
+  rotation's. Fixed-width message, no length prefixes.
+- Rule 3 (#97): `BridgeState::check_attest_in(.., bound_genesis: Option<&Hash>, ..)` — the ledger
+  passes `Some(genesis)` from the height, and then only `M3` (`-3`/hybrid `-4`) verifies. One
+  form per height on the node; the guardians sign both around the switch (bridge#23,
+  `GENESIS_BOUND_GRACE = 50_000`).
+- Tests: `from_the_hardening2_height_*`, `across_the_hardening2_height_*`,
+  `below_the_hardening2_height_a_ledger_with_the_fork_scheduled_hashes_like_one_without_it`,
+  `a_self_mint_then_top_up_walk_never_lifts_one_validator_past_the_bound_without_a_vote`,
+  `four_validators_cross_the_second_hardening_height_and_agree_on_every_state_root`,
+  `the_stake_ceilings_are_persisted_restored_and_audited`.
+
 ### v0.8.10: the perps engine-v2 fork, chain 22 block 1 000 000 (monorepo #103 #104 #105 #107 #110; PR #210, release branch `release/v0.8.10`; not tagged, signed or rolled as of this writing)
 
 The hardening fork's pattern again: `ledger::perps::ENGINE_V2_ACTIVATIONS` (by genesis hash) →

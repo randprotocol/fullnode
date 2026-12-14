@@ -676,6 +676,8 @@ pub fn check_new_keys(policy: &PqPolicy, tx: &Transaction, height: u64, state: &
         | Action::SetAuthority { .. }
         | Action::PauseMints { .. }
         | Action::CancelRotation { .. }
+        | Action::AdmitStake { .. }
+        | Action::CancelRotationQuorum { .. }
         | Action::ClaimVested { .. }
         | Action::UnbondVested { .. }
         | Action::RevokeVesting { .. }
@@ -940,7 +942,10 @@ fn walk<E>(
         Action::RevokeVesting { signatures, .. } => signatures.iter().try_for_each(|s| sig(Account, &s.signature)),
         Action::AdmitValidator { candidate, signatures } => key(Validator, candidate)
             .and(signatures.iter().try_for_each(|(k, s)| key(Validator, k).and(sig(Validator, s)))),
-        Action::SetRandPrice { votes, .. } => votes.iter().try_for_each(|(k, s)| key(Validator, k).and(sig(Validator, s))),
+        Action::SetRandPrice { votes, .. } | Action::AdmitStake { signatures: votes, .. } => {
+            votes.iter().try_for_each(|(k, s)| key(Validator, k).and(sig(Validator, s)))
+        }
+        Action::CancelRotationQuorum { pq_signatures, .. } => quorum(pq_signatures),
         Action::SlashEquivocation { first, second } => [first, second]
             .iter()
             .try_for_each(|h| key(Validator, &h.header.proposer).and(sig(Validator, &h.signature))),

@@ -171,6 +171,8 @@ pub fn action_kind(action: &randprotocol_core::Action) -> &'static str {
         A::BeaconReveal { .. } => "beacon_reveal",
         A::BeaconCommit { .. } => "beacon_commit",
         A::PerpDepositRefundable { .. } => "perp_deposit_refundable",
+        A::AdmitStake { .. } => "admit_stake",
+        A::CancelRotationQuorum { .. } => "cancel_rotation_quorum",
     }
 }
 

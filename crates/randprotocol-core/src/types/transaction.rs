@@ -608,6 +608,27 @@ pub enum Action {
     /// `PerpDeposit`; its fields are inside the binding, so no copier can redirect the refund.
     /// Appended last: bincode is positional.
     PerpDepositRefundable { trading_key: PublicKey, recipient: ShieldedAddress, r: Word8, time: u32, envelope: Envelope },
+    /// v0.8.11's second hardening fork (49; monorepo #94; genesis `staking.admission_by_vote`):
+    /// the validator set votes the register row `validator` a bonded-stake **ceiling** — a `Bond`
+    /// top-up may then take the row up to `ceiling` even above the bound
+    /// (`staking::topup_vote_bound`) past which a top-up otherwise needs this vote. The vote
+    /// is [`Action::AdmitValidator`]'s exactly — one `(validator key, signature)` per voter in
+    /// strictly ascending voter order, more than two thirds of the voting set's weight
+    /// (`staking::check_votes`) — over [`crate::types::actions::admit_stake_message`]`(genesis
+    /// hash, validator, ceiling)`. A row's ceiling only rises: a vote for a ceiling at or below
+    /// the one the row holds is refused, so an old vote replays as nothing. Bundle-less and
+    /// fee-less. Refused `UnsupportedAction` below the fork's height and on a chain without the
+    /// flag. Appended last: bincode is positional.
+    AdmitStake { validator: Address, ceiling: u64, signatures: Vec<(PublicKey, Signature)> },
+    /// v0.8.11's second hardening fork (50; monorepo #100 item 6; genesis `bridge.rotation`): drop
+    /// the pending rotation of `kind` (0 = the PQ set, 1 = the pause key) under a **PQ guardian
+    /// quorum** of the current set over
+    /// [`crate::bridge::gov::cancel_rotation_quorum_message_in`], `nonce` the bridge's
+    /// `rotation_nonce`, which the cancel spends — the quorum that authorises a rotation, judged
+    /// by the co-signature's rules. From the fork's height a pending pause-key rotation is
+    /// cancelled only this way (the pause key alone may no longer cancel its own replacement).
+    /// Bundle-less and fee-less. Refused `UnsupportedAction` below the height. Appended last.
+    CancelRotationQuorum { kind: u8, nonce: u64, pq_signatures: Vec<crate::bridge::PqSignature> },
 }
 
 /// The fields of an [`Action::Invoke`] or an [`Action::InvokeAt`], borrowed: what every rule
@@ -671,6 +692,8 @@ impl Action {
             Action::RotatePqGuardiansV2 { .. } => Some("rotate_pq_guardians_v2"),
             Action::RotatePauseKeyV2 { .. } => Some("rotate_pause_key_v2"),
             Action::CancelRotation { .. } => Some("cancel_rotation"),
+            Action::AdmitStake { .. } => Some("admit_stake"),
+            Action::CancelRotationQuorum { .. } => Some("cancel_rotation_quorum"),
             Action::PerpOrder { .. } => Some("perp_order"),
             Action::PerpCancel { .. } => Some("perp_cancel"),
             Action::PerpWithdraw { .. } => Some("perp_withdraw"),
@@ -946,6 +969,13 @@ impl Action {
             Action::AdmitValidator { candidate, signatures } => {
                 Action::AdmitValidator { candidate: candidate.clone(), signatures: signatures.clone() }
             }
+            // The second hardening fork's ceiling vote and quorum cancel: no proof, every byte kept.
+            Action::AdmitStake { validator, ceiling, signatures } => {
+                Action::AdmitStake { validator: *validator, ceiling: *ceiling, signatures: signatures.clone() }
+            }
+            Action::CancelRotationQuorum { kind, nonce, pq_signatures } => {
+                Action::CancelRotationQuorum { kind: *kind, nonce: *nonce, pq_signatures: pq_signatures.clone() }
+            }
             // STAKE-1's evidence: two signed headers, no proof; the signatures are the action.
             Action::SlashEquivocation { first, second } => {
                 Action::SlashEquivocation { first: first.clone(), second: second.clone() }
@@ -1024,6 +1054,8 @@ impl Action {
             | Action::RotatePqGuardiansV2 { .. }
             | Action::RotatePauseKeyV2 { .. }
             | Action::CancelRotation { .. }
+            | Action::AdmitStake { .. }
+            | Action::CancelRotationQuorum { .. }
             | Action::Invoke { .. }
             | Action::InvokeAt { .. }
             | Action::PerpDeposit { .. }
@@ -1157,6 +1189,8 @@ impl Transaction {
             | Action::RotatePqGuardiansV2 { .. }
             | Action::RotatePauseKeyV2 { .. }
             | Action::CancelRotation { .. }
+            | Action::AdmitStake { .. }
+            | Action::CancelRotationQuorum { .. }
             | Action::Invoke { .. }
             | Action::InvokeAt { .. }
             | Action::PerpDeposit { .. }
@@ -2163,7 +2197,7 @@ mod tests {
     /// The number of `Action` variants, and each one's position — an exhaustive match with no
     /// wildcard, so a new variant fails to compile here until [`sample`] has a row for it (and
     /// [`Action::blanked`] has an arm).
-    const VARIANTS: usize = 49;
+    const VARIANTS: usize = 51;
     fn variant_index(a: &Action) -> usize {
         match a {
             Action::None => 0,
@@ -2215,6 +2249,8 @@ mod tests {
             Action::BeaconReveal { .. } => 46,
             Action::BeaconCommit { .. } => 47,
             Action::PerpDepositRefundable { .. } => 48,
+            Action::AdmitStake { .. } => 49,
+            Action::CancelRotationQuorum { .. } => 50,
         }
     }
 
@@ -2549,6 +2585,12 @@ mod tests {
                 r: [6; 8],
                 time: 7,
                 envelope: Envelope { kem_ct: vec![1; 4], to_receiver: vec![2; 4], to_sender: vec![3; 4], body: vec![4; 4] },
+            },
+            49 => Action::AdmitStake { validator: pk().address(), ceiling: 2_000, signatures: vec![(pk(), sig())] },
+            50 => Action::CancelRotationQuorum {
+                kind: 1,
+                nonce: 4,
+                pq_signatures: vec![crate::bridge::PqSignature { index: 0, signature: vec![9; 2420] }],
             },
             _ => panic!("no variant {i}"),
         }

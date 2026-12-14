@@ -518,6 +518,35 @@ mod tests {
         }
     }
 
+    /// v0.8.11: the second hardening fork (`staking::HARDENING2_ACTIVATIONS`; monorepo #94, #97,
+    /// #100 item 6) lists chain 22's genesis hash and leaves its height **unset**: the ledger the
+    /// committed `deploy/genesis-chain22.json` builds — file and hash unchanged — has no
+    /// `hardening2_from`, every earlier fork where it was, and no other committed genesis is listed.
+    #[test]
+    fn the_second_hardening_fork_lists_chain_22_unscheduled_and_no_other_chain() {
+        use randprotocol_core::ledger::staking::{hardening2_activation, CHAIN_22_HARDENING2_HEIGHT, HARDENING2_ACTIVATIONS};
+        for (chain, hash, _) in HARDENING2_ACTIVATIONS {
+            assert_eq!(listed(hash).map(|(c, _)| c), Some(chain), "the activation names chain {chain}'s listed genesis");
+        }
+        let deploy = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy");
+        let file = randprotocol_core::genesis::Genesis::from_json(&std::fs::read_to_string(format!("{deploy}/genesis-chain22.json")).unwrap()).unwrap();
+        let executor = crate::node::executor_for_profile(&file.fri_profile).unwrap();
+        let gs = file.build(executor.as_ref()).unwrap();
+        assert_eq!(gs.hash().to_hex(), "29d67542941f2eb6f2c1bb68c759926f5d814c9e2c7a934292806a2d98b7e9c0", "chain 22's genesis is unchanged");
+        assert_eq!(CHAIN_22_HARDENING2_HEIGHT, None, "set only when the owner chooses the height");
+        assert_eq!(gs.ledger.hardening2_from(), CHAIN_22_HARDENING2_HEIGHT);
+        assert_eq!(gs.ledger.hardening_from(), Some(900_000));
+        assert_eq!(gs.ledger.open_mint_from(), Some(140_000));
+        let mut far = gs.ledger.clone();
+        far.set_height(u64::MAX);
+        assert!(!far.hardening2());
+        for (chain, hash) in committed_genesis_files() {
+            if chain != 22 {
+                assert_eq!(hardening2_activation(&hash), None, "chain {chain}");
+            }
+        }
+    }
+
     /// v0.8.10: the ledger the committed `deploy/genesis-chain22.json` builds — file and hash
     /// unchanged — carries the engine-v2 fork at exactly block 1 000 000 (the contract's entry:
     /// V2 hc, program height 14 = the chain's pin, 62 bps / 10 heights), the hardening fork at
