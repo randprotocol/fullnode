@@ -392,8 +392,23 @@ fn parse_candidate(spec: &str) -> Result<PublicKey> {
 
 /// One validator's vote to admit `candidate` on the chain of `genesis`, as the line `admit sign`
 /// prints and `admit submit --signature` reads: `<voter public key hex>:<signature hex>`.
+#[cfg(test)]
 fn admit_vote_line(voter: &Keypair, genesis: &randprotocol_core::Hash, candidate: &PublicKey) -> String {
-    let signature = voter.sign(admit_validator_message(genesis, &candidate.address()).as_bytes());
+    admit_vote_line_for(voter, genesis, candidate, None)
+}
+
+/// The message an `admit` vote signs: the admission of `candidate`, or — with `ceiling` (v0.8.11,
+/// monorepo #94) — the `AdmitStake` raising its stake ceiling to `ceiling` units.
+fn admit_message(genesis: &randprotocol_core::Hash, candidate: &PublicKey, ceiling: Option<u64>) -> randprotocol_core::Hash {
+    match ceiling {
+        None => admit_validator_message(genesis, &candidate.address()),
+        Some(c) => randprotocol_core::types::actions::admit_stake_message(genesis, &candidate.address(), c),
+    }
+}
+
+/// [`admit_vote_line`], or with `ceiling` a vote for the `AdmitStake` of that ceiling.
+fn admit_vote_line_for(voter: &Keypair, genesis: &randprotocol_core::Hash, candidate: &PublicKey, ceiling: Option<u64>) -> String {
+    let signature = voter.sign(admit_message(genesis, candidate, ceiling).as_bytes());
     format!("{}:{}", voter.public_key().to_hex(), hex::encode(signature.as_bytes()))
 }
 
@@ -401,8 +416,14 @@ fn admit_vote_line(voter: &Keypair, genesis: &randprotocol_core::Hash, candidate
 /// against this chain's admission message before anything is sent — a vote signed for another
 /// genesis or another candidate is named here rather than refused by the node — a voter listed
 /// once, and the votes in the ascending voter order the ledger requires.
+#[cfg(test)]
 fn admit_action(genesis: &randprotocol_core::Hash, candidate: &PublicKey, lines: &[String]) -> Result<randprotocol_core::Action> {
-    let message = admit_validator_message(genesis, &candidate.address());
+    admit_action_for(genesis, candidate, lines, None)
+}
+
+/// [`admit_action`], or with `ceiling` the `AdmitStake` raising `candidate`'s stake ceiling.
+fn admit_action_for(genesis: &randprotocol_core::Hash, candidate: &PublicKey, lines: &[String], ceiling: Option<u64>) -> Result<randprotocol_core::Action> {
+    let message = admit_message(genesis, candidate, ceiling);
     let mut signatures = Vec::with_capacity(lines.len());
     for line in lines {
         let (key, sig) = line.trim().split_once(':').context("a --signature is `<voter public key hex>:<signature hex>`, as `admit sign` prints it")?;
@@ -411,7 +432,7 @@ fn admit_action(genesis: &randprotocol_core::Hash, candidate: &PublicKey, lines:
             .map_err(|e| anyhow::anyhow!("the vote by {}: {e}", key.address()))?;
         anyhow::ensure!(
             key.verify(message.as_bytes(), &sig),
-            "the vote by {} is not a signature over this chain's admission of {} (another genesis hash, or another candidate?)",
+            "the vote by {} is not a signature over this chain's admission of {} (another genesis hash, another candidate or another --ceiling?)",
             key.address(),
             candidate.address()
         );
@@ -421,7 +442,10 @@ fn admit_action(genesis: &randprotocol_core::Hash, candidate: &PublicKey, lines:
     if let Some(w) = signatures.windows(2).find(|w| w[0].0.address() == w[1].0.address()) {
         anyhow::bail!("validator {} votes twice; list each vote once", w[0].0.address());
     }
-    Ok(randprotocol_core::Action::AdmitValidator { candidate: candidate.clone(), signatures })
+    Ok(match ceiling {
+        None => randprotocol_core::Action::AdmitValidator { candidate: candidate.clone(), signatures },
+        Some(ceiling) => randprotocol_core::Action::AdmitStake { validator: candidate.address(), ceiling, signatures },
+    })
 }
 
 /// A RAND/USD price in dollars (`0.15`, `2`, `0.000001`) as micro-dollars per RAND — at most six
@@ -1493,6 +1517,46 @@ enum BridgeGovCmd {
         #[command(subcommand)]
         step: CancelStep,
     },
+    /// Drop a pending rotation of either kind by a PQ guardian quorum (`CancelRotationQuorum`,
+    /// v0.8.11): from the chain's second hardening height the only cancel of a pending pause-key
+    /// rotation. Same three steps as `rotate-pq`: `message`, one `sign` per guardian, `submit`.
+    CancelRotationQuorum {
+        #[command(subcommand)]
+        step: QuorumCancelStep,
+    },
+}
+
+#[derive(Subcommand)]
+enum QuorumCancelStep {
+    /// Print the hex cancel message for the chain's current `rotation_nonce`.
+    Message {
+        #[arg(long, value_parser = ["pq", "pause"])]
+        kind: String,
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+    },
+    /// Sign it with one current PQ guardian's key file and print `index:signature`.
+    Sign {
+        #[arg(long, value_parser = ["pq", "pause"])]
+        kind: String,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        index: u8,
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+    },
+    /// Assemble and send the cancel from the collected lines (`@file` or the text itself).
+    Submit {
+        #[arg(long, value_parser = ["pq", "pause"])]
+        kind: String,
+        #[arg(long)]
+        quorum: String,
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc: String,
+        #[arg(long)]
+        no_wait: bool,
+    },
 }
 
 /// The new keys a rotation brings in: each a hex public key of any scheme, or `@path` to a file
@@ -1631,6 +1695,31 @@ async fn bridge_gov(cmd: BridgeGovCmd) -> Result<()> {
     let (pause, step) = match cmd {
         BridgeGovCmd::RotatePq { step } => (false, step),
         BridgeGovCmd::RotatePause { step } => (true, step),
+        BridgeGovCmd::CancelRotationQuorum { step } => {
+            let kind_of = |k: &str| if k == "pause" { RotationKind::PauseKey } else { RotationKind::PqGuardians };
+            match step {
+                QuorumCancelStep::Message { kind, rpc } => {
+                    let v = gov_view(&RpcClient::new(rpc)).await?;
+                    eprintln!("chain {} rotation_nonce {}", v.chain_id, v.nonce);
+                    println!("{}", hex::encode(tool::cancel_quorum_message(&v.domain, v.chain_id, v.nonce, kind_of(&kind))));
+                }
+                QuorumCancelStep::Sign { kind, key, index, rpc } => {
+                    let v = gov_view(&RpcClient::new(rpc)).await?;
+                    let m = tool::cancel_quorum_message(&v.domain, v.chain_id, v.nonce, kind_of(&kind));
+                    let expected = v.pq_guardians.get(index as usize).with_context(|| format!("there is no PQ guardian at index {index}"))?;
+                    println!("{}", tool::sign_line(&load_keypair(&key)?, index, &m, Some(expected))?);
+                }
+                QuorumCancelStep::Submit { kind, quorum, rpc, no_wait } => {
+                    let client = RpcClient::new(rpc.clone());
+                    let v = gov_view(&client).await?;
+                    let lines = tool::parse_signature_lines(&text_arg(&quorum)?)?;
+                    let action = tool::assemble_quorum_cancel(kind_of(&kind), v.nonce, lines);
+                    let args = StakingArgs { key: PathBuf::new(), rpc, no_wait };
+                    submit_staking(&args, v.chain_id, action, "quorum rotation cancel").await?;
+                }
+            }
+            return Ok(());
+        }
         BridgeGovCmd::CancelRotation { step } => {
             let kind_of = |k: &str| if k == "pause" { RotationKind::PauseKey } else { RotationKind::PqGuardians };
             match step {
@@ -1709,6 +1798,11 @@ enum AdmitCmd {
         /// serves it as `rand_getGenesisHash`). A vote is good on exactly this chain.
         #[arg(long)]
         genesis_hash: String,
+        /// Vote instead to raise the candidate's stake ceiling to this many RAND (`AdmitStake`,
+        /// v0.8.11): from the second hardening height a top-up past twice the voting set's
+        /// median weight needs one.
+        #[arg(long)]
+        ceiling: Option<String>,
     },
     /// Assemble validators' votes into one `AdmitValidator` and submit it. Each vote is checked
     /// here against the node's genesis hash first; the chain then needs the voters to hold more
@@ -1720,6 +1814,10 @@ enum AdmitCmd {
         /// One vote, as `admit sign` printed it; repeat for each voter.
         #[arg(long = "signature", required = true, value_name = "KEY:SIGNATURE")]
         signatures: Vec<String>,
+        /// Submit an `AdmitStake` to this ceiling in RAND instead (the votes `admit sign
+        /// --ceiling` printed for the same amount).
+        #[arg(long)]
+        ceiling: Option<String>,
         #[arg(long, default_value = "http://127.0.0.1:8545")]
         rpc: String,
         /// Return once the node accepts the transaction instead of waiting for it to commit.
@@ -3773,23 +3871,36 @@ async fn main() -> Result<()> {
             submit_staking(&staking, chain_id, action, &format!("withdraw of {} RAND", format_amount(amount))).await?;
         }
         Cmd::Admit { cmd } => match cmd {
-            AdmitCmd::Sign { candidate, key, genesis_hash } => {
+            AdmitCmd::Sign { candidate, key, genesis_hash, ceiling } => {
                 let candidate = parse_candidate(&candidate)?;
                 let kp = load_keypair(&key)?;
                 let genesis = randprotocol_core::Hash::from_hex(&genesis_hash)
                     .map_err(|e| anyhow::anyhow!("--genesis-hash: {e}"))?;
-                eprintln!("validator {} votes to admit {} on the chain of genesis {genesis}", kp.address(), candidate.address());
-                println!("{}", admit_vote_line(&kp, &genesis, &candidate));
+                let ceiling = ceiling.map(|c| parse_amount(&c).with_context(|| format!("--ceiling {c} is not an amount in RAND"))).transpose()?;
+                match ceiling {
+                    None => eprintln!("validator {} votes to admit {} on the chain of genesis {genesis}", kp.address(), candidate.address()),
+                    Some(c) => eprintln!(
+                        "validator {} votes to raise {}'s stake ceiling to {} RAND on the chain of genesis {genesis}",
+                        kp.address(),
+                        candidate.address(),
+                        format_amount(c)
+                    ),
+                }
+                println!("{}", admit_vote_line_for(&kp, &genesis, &candidate, ceiling));
             }
-            AdmitCmd::Submit { candidate, signatures, rpc, no_wait } => {
+            AdmitCmd::Submit { candidate, signatures, rpc, no_wait, ceiling } => {
                 let candidate = parse_candidate(&candidate)?;
+                let ceiling = ceiling.map(|c| parse_amount(&c).with_context(|| format!("--ceiling {c} is not an amount in RAND"))).transpose()?;
                 let client = RpcClient::new(rpc);
                 let chain_id = client.chain_id().await?;
                 let genesis = client.genesis_hash().await?;
-                let action = admit_action(&genesis, &candidate, &signatures)?;
+                let action = admit_action_for(&genesis, &candidate, &signatures, ceiling)?;
                 let tx = randprotocol_core::Transaction { chain_id, bundle: None, action };
                 let hash = client.send_transaction(&tx).await?;
-                let what = format!("admission of {} by {} vote(s)", candidate.address(), signatures.len());
+                let what = match ceiling {
+                    None => format!("admission of {} by {} vote(s)", candidate.address(), signatures.len()),
+                    Some(c) => format!("stake ceiling {} RAND for {} by {} vote(s)", format_amount(c), candidate.address(), signatures.len()),
+                };
                 if no_wait {
                     println!("submitted {what} {hash}");
                 } else {
@@ -5324,6 +5435,26 @@ mod tests {
         let e = admit_action(&genesis, candidate.public_key(), &[lines[0].clone(), lines[0].clone()]).unwrap_err().to_string();
         assert!(e.contains("votes twice"), "{e}");
         assert!(admit_action(&genesis, candidate.public_key(), &["nocolon".to_string()]).is_err());
+
+        // v0.8.11: `--ceiling` votes and submits an `AdmitStake` instead; an admission vote is
+        // not a ceiling vote, nor a vote for another ceiling.
+        let ceiling = 5_000 * randprotocol_core::UNITS_PER_RAND;
+        let lines: Vec<String> = [3u8, 1, 2].iter().map(|n| admit_vote_line_for(&key(*n), &genesis, candidate.public_key(), Some(ceiling))).collect();
+        let randprotocol_core::Action::AdmitStake { validator, ceiling: got, signatures } =
+            admit_action_for(&genesis, candidate.public_key(), &lines, Some(ceiling)).unwrap()
+        else {
+            panic!("a ceiling vote")
+        };
+        assert_eq!((validator, got, signatures.len()), (candidate.address(), ceiling, 3));
+        let message = randprotocol_core::types::actions::admit_stake_message(&genesis, &candidate.address(), ceiling);
+        assert!(signatures.iter().all(|(k, s)| k.verify(message.as_bytes(), s)));
+        assert!(admit_action_for(&genesis, candidate.public_key(), &lines, Some(ceiling + 1)).is_err());
+        assert!(admit_action_for(&genesis, candidate.public_key(), &lines, None).is_err());
+        let cli = Cli::try_parse_from([
+            "rand-node", "admit", "sign", "--candidate", "ab", "--key", "k.json", "--genesis-hash", "00", "--ceiling", "5000",
+        ])
+        .unwrap();
+        assert!(matches!(cli.cmd, Cmd::Admit { cmd: AdmitCmd::Sign { ceiling: Some(_), .. } }));
     }
 
     /// The `price` commands (`fees.usd_subsidy`): `sign` prints one vote line over `(genesis,

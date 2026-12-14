@@ -1393,10 +1393,18 @@ Params: `[]`. Result on a chain without a `bridge` section: `{ "enabled": false 
                                          // sequence a transfer may carry, from the genesis replay floor;
                                          // null on a chain without one (chain 15 and earlier)
   "assets": [ …the rows of `rand_getAssets`… ],
-  "fees": null                           // v0.6.8: { "mint_bps": 10, "burn_bps": 10, "recipient": "rand1…" }
+  "fees": null,                          // v0.6.8: { "mint_bps": 10, "burn_bps": 10, "recipient": "rand1…" }
                                          // — the genesis `bridge.fees`; null on a chain without it (14–19)
+  "genesis_hash": "29d6…",               // v0.8.11: this chain's genesis hash, 64 hex — what M3 binds
+  "pq_cosign_genesis_bound_from": null   // v0.8.11: the height from which every BridgeAttest's PQ
+                                         // co-signatures must be over M3 (genesis-bound), or null
+                                         // while none is scheduled (chain 22 today)
 }
 ```
+`genesis_hash` and `pq_cosign_genesis_bound_from` (v0.8.11, `docs/bridge.md`, "The mint
+co-signature"): below the height a co-signature verifies only over `M1 = "rand-bridge-pq-cosign-1"
+‖ chain_id ‖ mu`, from it only over `M3 = "rand-bridge-pq-cosign-3" ‖ genesis ‖ chain_id ‖ mu`.
+The guardian daemons read both fields to switch on their own.
 `fees` (v0.6.8, `docs/bridge.md` §25): the share of every deposit (`mint_bps`) and every burn
 (`burn_bps`), in basis points, that the chain mints as a zUSD note to `recipient`, rounded down to
 a whole release unit of the backing. A wallet reads it to value its own deposit (the gross less
@@ -2243,6 +2251,20 @@ inputs, fetches the anchor and the witnesses, proves the bundle, seals all four 
 the proof's published digest against the one it computed before it submits anything.
 
 ## Changelog
+
+### Unreleased (v0.8.11) — chain 22's second hardening fork, height not yet set (monorepo #94, #97, #100 item 6)
+
+- `rand_getBridgeState` gains `genesis_hash` (64 hex) and `pq_cosign_genesis_bound_from` (a
+  height, or `null`; `null` on chain 22 in this build). Additive.
+- New transactions, accepted only from the second hardening height (`UnsupportedAction` before
+  it): `AdmitStake` (action tag 49; `rand_getTransaction` renders `{ "kind": "admit_stake",
+  "validator", "ceiling" (decimal string, RAND units), "voters" }`) and `CancelRotationQuorum`
+  (tag 50; `{ "kind": "cancel_rotation_quorum", "rotation_kind": "pq_guardians" | "pause_key",
+  "nonce", "pq_signers" }`).
+- New refusals from the height, all non-permanent: `TopUpNeedsVote` (a `Bond` past
+  `max(2 × median weight, voted ceiling)` under `admission_by_vote`), `CeilingNotRaised`,
+  `CancelNeedsQuorum` (the pause key alone cancelling a pending pause-key rotation), and a
+  `BridgeAttest` whose co-signatures are over `M1` is refused `PqBadSignature`.
 
 ### v0.8.10 — chain 22's perps engine-v2 fork at block 1 000 000 (monorepo #103, #104, #105, #107, #110)
 

@@ -92,7 +92,16 @@ pub(super) fn validate(
             // checks the payload before recovering a signature — and verifies the Dilithium2
             // co-signatures, over this chain's id, last of all.
             let checked = bridge
-                .check_attest(tokens, attestation, pq_signatures, ledger.chain_id(), ledger.now_secs())
+                // The second hardening fork (monorepo #97): from its height the co-signatures are
+                // over the genesis-bound message, and only that one.
+                .check_attest_in(
+                    tokens,
+                    attestation,
+                    pq_signatures,
+                    ledger.chain_id(),
+                    ledger.hardening2().then_some(&ledger.signing_domain().genesis),
+                    ledger.now_secs(),
+                )
                 .map_err(TxError::Bridge)?;
             if let AttestPlan::Transfer(t) = checked.plan() {
                 // Redundant by construction with the pre-screen above — both read the same asset
@@ -2163,6 +2172,84 @@ mod tests {
         *pq_signatures = foreign;
         let tx = StubExecutor::bound(tx);
         assert_eq!(l.validate(&tx, &StubExecutor), Err(TxError::Bridge(BridgeError::PqBadSignature { index: 0 })));
+    }
+
+    /// The second hardening fork (v0.8.11, monorepo #97): `attest_tx`'s transaction for
+    /// `attestation` with its five co-signatures over the genesis-bound message of `genesis`.
+    fn attest_tx_bound(l: &Ledger, attestation: Vec<u8>, seed: u32, genesis: &crate::Hash) -> Transaction {
+        let mu = digest(Attestation::body_bytes(&attestation).unwrap());
+        let keys = pq_keys();
+        let bound: Vec<PqSignature> = (0..5u8).map(|i| crate::bridge::pq::pq_cosign_bound(&keys[i as usize], i, genesis, 7, &mu)).collect();
+        let mut tx = attest_tx(l, attestation, recipient(), seed);
+        let Action::BridgeAttest { pq_signatures, .. } = &mut tx.action else { panic!("an attest") };
+        *pq_signatures = bound;
+        StubExecutor::bound(tx)
+    }
+
+    fn with_genesis(l: &mut Ledger, genesis: crate::Hash) {
+        l.set_signing_domain(crate::types::SigningDomain { version: l.signing_domain().version, genesis });
+    }
+
+    /// Rule 3 (monorepo #97). With no activation, and below the height, a mint's co-signatures
+    /// verify over the chain-id-only `-1` message exactly as before and a genesis-bound quorum is
+    /// refused. From the height only the genesis-bound `-3` message verifies: the old quorum is
+    /// refused `PqBadSignature`, as is a quorum bound to another genesis, and the bound one
+    /// deposits.
+    #[test]
+    fn from_the_hardening2_height_a_mint_co_signature_must_bind_the_genesis_hash() {
+        let (mut l, secrets) = ledger();
+        let genesis = crate::Hash([0x22; 32]);
+        with_genesis(&mut l, genesis);
+        let a = attest(&secrets, transfer(1_000, 0, recipient().recipient_hash(), 0));
+        let legacy = attest_tx(&l, a.clone(), recipient(), 20);
+        let bound = attest_tx_bound(&l, a.clone(), 20, &genesis);
+        let foreign = attest_tx_bound(&l, a, 20, &crate::Hash([0x23; 32]));
+        let bad = Err(TxError::Bridge(BridgeError::PqBadSignature { index: 0 }));
+        let mut below = l.clone();
+        below.set_hardening2_from(Some(l.height() + 1));
+        for (name, ledger) in [("no activation", &l), ("below the height", &below)] {
+            assert_eq!(ledger.validate(&legacy, &StubExecutor), Ok(()), "{name}");
+            assert_eq!(ledger.validate(&bound, &StubExecutor), bad, "{name}");
+        }
+        let mut on = l.clone();
+        on.set_hardening2_from(Some(l.height()));
+        assert!(on.hardening2());
+        assert_eq!(on.validate(&legacy, &StubExecutor), bad, "the -1 message is refused from the height");
+        assert_eq!(on.validate(&foreign, &StubExecutor), bad, "another genesis's quorum");
+        assert_eq!(on.validate(&bound, &StubExecutor), Ok(()));
+        let before = on.clone();
+        assert_eq!(on.apply_tx(&legacy, &proposer().address(), &StubExecutor).map(|_| ()), bad);
+        assert_eq!(on, before, "a refused attest leaves the ledger untouched");
+        on.apply_tx(&bound, &proposer().address(), &StubExecutor).unwrap();
+        assert_eq!(on.tokens().unwrap().get(1).unwrap().total_supply, 1_000, "the bound quorum deposits");
+    }
+
+    /// The fork boundary through block application (rule 3): the same deposit with the `-1`
+    /// co-signatures is a valid block at H − 1 and refused by index at H; with the genesis-bound
+    /// ones it is refused at H − 1 and a valid block at H.
+    #[test]
+    fn across_the_hardening2_height_the_mint_co_signature_switches_to_the_genesis_bound_message() {
+        use crate::ledger::hardening_tests::apply_as_block;
+        use crate::ledger::BlockError;
+        let (mut l, secrets) = ledger();
+        let genesis = crate::Hash([0x22; 32]);
+        with_genesis(&mut l, genesis);
+        let h = l.height() + 2;
+        l.set_hardening2_from(Some(h));
+        let a = attest(&secrets, transfer(1_000, 0, recipient().recipient_hash(), 0));
+        let legacy = attest_tx(&l, a.clone(), recipient(), 20);
+        let bound = attest_tx_bound(&l, a, 20, &genesis);
+        let refused = |tx: Transaction, height: u64| {
+            let mut at = l.clone();
+            let got = apply_as_block(&mut at, vec![tx], &proposer(), height);
+            assert_eq!(at, l, "a refused block leaves the ledger untouched");
+            got
+        };
+        let bad = Err(BlockError::InvalidTx { index: 0, error: TxError::Bridge(BridgeError::PqBadSignature { index: 0 }) });
+        assert_eq!(apply_as_block(&mut l.clone(), vec![legacy.clone()], &proposer(), h - 1), Ok(()));
+        assert_eq!(refused(legacy, h), bad);
+        assert_eq!(refused(bound.clone(), h - 1), bad);
+        assert_eq!(apply_as_block(&mut l.clone(), vec![bound], &proposer(), h), Ok(()));
     }
 
     // ---- bridge hardening B1 through the ledger: the pause, the unpause and the daily cap ------

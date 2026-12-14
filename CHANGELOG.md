@@ -10,6 +10,26 @@ stopped at v0.4 until 2026-09-30, when the entries v0.5 to v0.6.7 were written f
 `git tag` and the GitHub release list (audit v6, DOC-6). There is no tag v0.5.2, v0.5.3 or v0.6.5.
 "Assets" says what the GitHub release carries, as read on 2026-09-30.
 
+## Unreleased (v0.8.11) — chain 22, second hardening fork, **height not set** (same genesis)
+
+Draft release notes: [`docs/releases/v0.8.11.md`](docs/releases/v0.8.11.md).
+
+- **Chain 22: the second hardening fork, height-activated, unscheduled** (monorepo #94, #97, #100
+  item 6; [`docs/staking.md`](docs/staking.md#second-hardening-fork-v0811)).
+  `CHAIN_22_HARDENING2_HEIGHT = None`: until the owner sets it this build validates chain 22 as
+  v0.8.10 does. From the height: (1) under `admission_by_vote` a `Bond` past
+  `max(2 × the voting set's lower-median weight, the row's voted ceiling)` is refused
+  `TopUpNeedsVote`, and the new `AdmitStake` (tag 49), voted like `AdmitValidator`, raises a
+  ceiling (`TOPUP_BOUND_MEDIAN_MULTIPLE_BPS = 20 000`; ceilings in the root as
+  `rand-state-stake-ceilings-1` only while non-empty, meta key `stake_ceilings`); (2) the pause key
+  alone can no longer cancel a pending pause-key rotation (`CancelNeedsQuorum`) — the new
+  `CancelRotationQuorum` (tag 50, `rand-bridge-pq-cancel-rotation-1`/`-2`) is signed by a PQ
+  guardian quorum; (3) every `BridgeAttest`'s PQ co-signatures must be over the genesis-bound
+  `rand-bridge-pq-cosign-3` (hybrid `-4`) message, the chain-id-only `-1` only before the height.
+  `rand_getBridgeState` gains `genesis_hash` and `pq_cosign_genesis_bound_from`. CLI:
+  `rand-node admit sign|submit --ceiling`, `rand-node bridge-gov cancel-rotation-quorum`. Needs
+  the bridge daemons of randprotocol/bridge#23 rolled first.
+
 ## v0.8.10 — 2026-11-29 (chain 22, **fork at block 1 000 000**: the perps engine v2; same genesis, rolled host by host before the height)
 
 The release notes — the fork, the drain-then-upgrade sequence, the operator steps and the

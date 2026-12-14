@@ -422,6 +422,10 @@ pub fn fee_floor(action: &Action) -> u64 {
         // the two rotations above, and unspammable the same way (a quorum or the pause key over
         // the current `rotation_nonce`, which each spends).
         Action::RotatePqGuardiansV2 { .. } | Action::RotatePauseKeyV2 { .. } | Action::CancelRotation { .. } => 0,
+        // v0.8.11's second hardening fork: the set's ceiling vote (`AdmitValidator`'s reason: a
+        // quorum of the voting set, and a ceiling only rises) and the PQ quorum's cancel (the
+        // rotations' reason: a quorum over the current `rotation_nonce`, which it spends).
+        Action::AdmitStake { .. } | Action::CancelRotationQuorum { .. } => 0,
     }
 }
 

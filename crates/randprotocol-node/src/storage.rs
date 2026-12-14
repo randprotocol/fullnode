@@ -249,6 +249,13 @@ const META_JAILED: &str = "jailed";
 /// only while non-empty, absent reads as empty — which is every database before the fork —
 /// restored by `load_ledger`, audited by replay.
 const META_FAUCET_MINTERS: &str = "faucet_minters";
+/// `bincode(BTreeMap<Address, u64>)`: the stake ceilings the validator set has voted (the second
+/// hardening fork, v0.8.11, monorepo #94, `Ledger::stake_ceilings`). Consensus state from the fork's
+/// height (the `rand-state-stake-ceilings-1` wrapper, inside `Ledger`'s equality):
+/// `META_FAUCET_MINTERS`' twin in every respect — the same sites, written only while non-empty,
+/// absent reads as empty (every database before the first `AdmitStake`), restored by
+/// `load_ledger`, audited by replay.
+const META_STAKE_CEILINGS: &str = "stake_ceilings";
 /// `bincode(u64)`: Σ of the registration fees burned under `tokens.burn_registration_fee` as of
 /// the head (audit v5, TOK-2, `Ledger::registration_fees_burned`). `META_SUPPLY`'s twin in every
 /// respect — derived, outside the root and `Ledger`'s equality, written at the same three sites,
@@ -1393,6 +1400,7 @@ impl Storage {
         self.put_admitted(&mut batch, gs.ledger.admitted())?;
         self.put_jailed(&mut batch, gs.ledger.jailed())?;
         self.put_faucet_minted_by(&mut batch, gs.ledger.faucet_minted_by())?;
+        self.put_stake_ceilings(&mut batch, gs.ledger.stake_ceilings())?;
         batch.put_cf(self.cf(CF_META), META_REGISTRATION_FEES_BURNED, bincode::serialize(&gs.ledger.registration_fees_burned())?);
         batch.put_cf(self.cf(CF_META), META_BASE_FEES_BURNED, bincode::serialize(&gs.ledger.base_fees_burned())?);
         // Only under a `gas` section: a ledger without one (or one `load_ledger` built before
@@ -1968,6 +1976,21 @@ impl Storage {
             batch.delete_cf(self.cf(CF_META), META_FAUCET_MINTERS);
         } else {
             batch.put_cf(self.cf(CF_META), META_FAUCET_MINTERS, bincode::serialize(minted)?);
+        }
+        Ok(())
+    }
+
+    /// The stake ceilings as of the head (the second hardening fork, monorepo #94) —
+    /// `faucet_minted_by()`'s twin: empty on a database without the key.
+    pub fn stake_ceilings(&self) -> Result<BTreeMap<Address, u64>> {
+        Ok(self.get_meta_raw(META_STAKE_CEILINGS)?.map(|b| bincode::deserialize(&b)).transpose()?.unwrap_or_default())
+    }
+
+    fn put_stake_ceilings(&self, batch: &mut WriteBatch, ceilings: &BTreeMap<Address, u64>) -> Result<()> {
+        if ceilings.is_empty() {
+            batch.delete_cf(self.cf(CF_META), META_STAKE_CEILINGS);
+        } else {
+            batch.put_cf(self.cf(CF_META), META_STAKE_CEILINGS, bincode::serialize(ceilings)?);
         }
         Ok(())
     }
@@ -3576,6 +3599,7 @@ impl Storage {
         ledger.set_admitted(self.admitted()?);
         ledger.set_jailed(self.jailed()?);
         ledger.set_faucet_minted_by(self.faucet_minted_by()?);
+        ledger.set_stake_ceilings(self.stake_ceilings()?);
         ledger.set_registration_fees_burned(self.registration_fees_burned()?);
         ledger.set_base_fees_burned(self.base_fees_burned()?);
         if let Some(p) = self.gas_prices()? {
@@ -3982,6 +4006,7 @@ impl Storage {
         self.put_admitted(&mut batch, ledger_after.admitted())?;
         self.put_jailed(&mut batch, ledger_after.jailed())?;
         self.put_faucet_minted_by(&mut batch, ledger_after.faucet_minted_by())?;
+        self.put_stake_ceilings(&mut batch, ledger_after.stake_ceilings())?;
         batch.put_cf(self.cf(CF_META), META_REGISTRATION_FEES_BURNED, bincode::serialize(&ledger_after.registration_fees_burned())?);
         batch.put_cf(self.cf(CF_META), META_BASE_FEES_BURNED, bincode::serialize(&ledger_after.base_fees_burned())?);
         // Only under a `gas` section: a ledger without one (or one `load_ledger` built before
@@ -4634,6 +4659,14 @@ impl Storage {
                     ledger.faucet_minted_by()
                 ))
             }
+            // The stake ceilings likewise (the second hardening fork, monorepo #94).
+            Ok(stored) if stored.stake_ceilings() != ledger.stake_ceilings() => {
+                check.problem = Some(format!(
+                    "stored stake ceilings {:?} do not match the replayed chain's {:?}",
+                    stored.stake_ceilings(),
+                    ledger.stake_ceilings()
+                ))
+            }
             // The jail likewise (audit v6, STAKE-1): inside the equality, hashed under
             // `staking.slashing`, named so the repair knows the key.
             Ok(stored) if stored.jailed() != ledger.jailed() => {
@@ -4962,6 +4995,7 @@ impl Storage {
         self.put_admitted(&mut batch, ledger.admitted())?;
         self.put_jailed(&mut batch, ledger.jailed())?;
         self.put_faucet_minted_by(&mut batch, ledger.faucet_minted_by())?;
+        self.put_stake_ceilings(&mut batch, ledger.stake_ceilings())?;
         batch.put_cf(self.cf(CF_META), META_REGISTRATION_FEES_BURNED, bincode::serialize(&ledger.registration_fees_burned())?);
         batch.put_cf(self.cf(CF_META), META_BASE_FEES_BURNED, bincode::serialize(&ledger.base_fees_burned())?);
         // Only under a `gas` section: a ledger without one (or one `load_ledger` built before
@@ -10044,6 +10078,59 @@ mod tests {
         s.truncate_to(&gs, 2, &check.ledger).unwrap();
         assert_eq!(s.faucet_minted_by().unwrap(), want);
         assert_eq!(s.verify_chain(&gs, VerifyMode::Quick, &StubExecutor).unwrap().problem, None);
+    }
+
+    /// The second hardening fork (v0.8.11, monorepo #94): the stake ceilings an `AdmitStake` writes
+    /// are consensus state — in the root while they hold a row — so they are committed with the
+    /// state, restored by `load_ledger` and `reload_ledger` (which also restores the fork's height
+    /// from genesis), audited by `verify_chain`'s replay and rewritten by the repair. Before the
+    /// first vote no row is written.
+    #[test]
+    fn the_stake_ceilings_are_persisted_restored_and_audited() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::open(dir.path()).unwrap();
+        let mut gs = admission_genesis(&[&key(1)]);
+        gs.ledger.set_hardening2_from(Some(1));
+        s.init_genesis(&gs).unwrap();
+        assert!(s.stake_ceilings().unwrap().is_empty());
+        assert!(s.get_meta_raw(META_STAKE_CEILINGS).unwrap().is_none(), "an empty map writes no row");
+
+        // Block 1, at the height: the one validator (a quorum of its own set) votes itself a ceiling.
+        let mut ledger = gs.ledger.clone();
+        let ceiling = 5 * randprotocol_core::ledger::staking::MIN_STAKE;
+        let message = randprotocol_core::types::actions::admit_stake_message(&ledger.signing_domain().genesis, &key(1).address(), ceiling);
+        let vote = Transaction {
+            chain_id: ledger.chain_id(),
+            bundle: None,
+            action: Action::AdmitStake {
+                validator: key(1).address(),
+                ceiling,
+                signatures: vec![(key(1).public_key().clone(), key(1).sign(message.as_bytes()))],
+            },
+        };
+        let b1 = make_block(&gs.block, &mut ledger, vec![vote], &key(1));
+        s.commit(std::slice::from_ref(&b1), &ledger, &[], &StubExecutor).unwrap();
+        let want: BTreeMap<Address, u64> = [(key(1).address(), ceiling)].into_iter().collect();
+        assert_eq!(ledger.stake_ceilings(), &want);
+        assert_eq!(s.stake_ceilings().unwrap(), want, "committed with the state");
+
+        assert_eq!(s.load_ledger(&StubExecutor).unwrap().stake_ceilings(), &want);
+        let reloaded = crate::node::reload_ledger(&s, &gs, &StubExecutor).unwrap();
+        assert_eq!(reloaded.hardening2_from(), Some(1), "the height is restored from genesis");
+        assert_eq!(reloaded.state_root(), ledger.state_root());
+        assert_eq!(reloaded, ledger);
+        assert_eq!(s.verify_chain(&gs, VerifyMode::Quick, &StubExecutor).unwrap().problem, None);
+
+        // A lost row is named by the audit and rewritten from the replay.
+        s.db.delete_cf(s.cf(CF_META), META_STAKE_CEILINGS).unwrap();
+        let check = s.verify_chain(&gs, VerifyMode::Quick, &StubExecutor).unwrap();
+        let problem = check.problem.expect("a lost row is a problem");
+        assert!(problem.contains("stake ceilings"), "{problem}");
+        s.truncate_to(&gs, 1, &check.ledger).unwrap();
+        assert_eq!(s.stake_ceilings().unwrap(), want);
+        assert_eq!(s.verify_chain(&gs, VerifyMode::Quick, &StubExecutor).unwrap().problem, None);
+        s.truncate_to(&gs, 0, &gs.ledger).unwrap();
+        assert!(s.get_meta_raw(META_STAKE_CEILINGS).unwrap().is_none());
     }
 
     /// The hardening fork above the height, by a fixed-seed random walk (monorepo #94): eighteen

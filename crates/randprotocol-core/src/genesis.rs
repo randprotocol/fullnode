@@ -2009,6 +2009,8 @@ impl Genesis {
         // And the hardening fork's height (monorepo #93, #94, #98, #100), the same way: this
         // build's table by genesis hash, `None` while the chain's height is not chosen.
         ledger.set_hardening_from(crate::ledger::staking::hardening_activation(&block.hash().to_hex()));
+        // And the second hardening fork's (v0.8.11; monorepo #94, #97, #100 item 6), the same way.
+        ledger.set_hardening2_from(crate::ledger::staking::hardening2_activation(&block.hash().to_hex()));
         // And the perps engine-v2 fork: this build's table by genesis hash first (a running
         // chain's), else the section's own `engine_v2` (a chain cut with the fork, which its hash
         // already binds). Only under the section — the fork is the exchange's.

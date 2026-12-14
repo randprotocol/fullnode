@@ -247,6 +247,7 @@ async fn serve_genesis_seeded_with(
         admission: randprotocol_node::admission::AdmissionBudget::new(randprotocol_node::admission::AdmissionBudget::DEFAULT_MAX),
         scan_leaves: true,
         perps_engine_v2: gs.ledger.perps_engine_v2().copied(),
+        hardening2_from: gs.ledger.hardening2_from(),
     };
     let ws_conns = state.ws_conns.clone();
     let status = state.status.clone();

@@ -700,6 +700,11 @@ pub struct RpcState {
     /// The perps engine-v2 fork this chain runs (`perps::ENGINE_V2_ACTIVATIONS` or the genesis
     /// section's), for `rand_getPerps.engine_v2`; `None` on every chain without one.
     pub perps_engine_v2: Option<randprotocol_core::ledger::perps::EngineV2Fork>,
+    /// The second hardening fork's height on this chain (`staking::HARDENING2_ACTIVATIONS`;
+    /// v0.8.11), `None` while unscheduled: what `rand_getBridgeState.pq_cosign_genesis_bound_from`
+    /// serves, so a guardian knows from which height a mint's co-signature is over the
+    /// genesis-bound message (monorepo #97).
+    pub hardening2_from: Option<u64>,
 }
 
 impl RpcState {
@@ -2968,6 +2973,21 @@ fn tx_json_with(
             "commitment": hex::encode(commitment),
             "nonce": nonce,
         }),
+        // The second hardening fork (v0.8.11): the set's ceiling vote — `AdmitValidator`'s
+        // rendering, the ceiling as a decimal string like every amount — and the PQ quorum's
+        // cancel, `CancelRotation`'s with the quorum's signer indices.
+        Action::AdmitStake { validator, ceiling, signatures } => json!({
+            "kind": "admit_stake",
+            "validator": validator.to_base58(),
+            "ceiling": ceiling.to_string(),
+            "voters": signatures.iter().map(|(key, _)| key.address().to_base58()).collect::<Vec<_>>(),
+        }),
+        Action::CancelRotationQuorum { kind, nonce, pq_signatures } => json!({
+            "kind": "cancel_rotation_quorum",
+            "rotation_kind": match kind { 0 => "pq_guardians", 1 => "pause_key", _ => "unknown" },
+            "nonce": nonce,
+            "pq_signers": pq_signatures.iter().map(|s| s.index).collect::<Vec<_>>(),
+        }),
     };
     json!({
         "hash": t.hash().to_hex(),
@@ -4092,6 +4112,13 @@ async fn dispatch(st: &RpcState, req: &Request) -> Result<Value, RpcError> {
                 // Dilithium2 quorum every `BridgeAttest` carries. A relayer reads it to verify
                 // and order the co-signatures it collects; a payload-2 rotation never moves it.
                 "pq_guardians": bridge.pq_guardians.iter().map(|k| k.to_hex()).collect::<Vec<_>>(),
+                // Monorepo #97 (v0.8.11's second hardening fork): this chain's genesis hash, and the
+                // height from which a `BridgeAttest`'s co-signatures must be over the genesis-bound
+                // message `rand-bridge-pq-cosign-3` ‖ genesis ‖ chain id ‖ mu — before it, over the
+                // `-1` message, and only that one. `null` while the fork is unscheduled. A guardian
+                // reads both to sign the format the block its signature lands in will verify.
+                "genesis_hash": st.storage.genesis_hash().map_err(RpcError::internal)?.to_hex(),
+                "pq_cosign_genesis_bound_from": st.hardening2_from,
                 // B1: the brake. `pause_nonce` is what the next `M_pause`/`M_unpause` must carry,
                 // `list_nonce` (B4) what the next `M_list`/`M_register` must; a signer reads them
                 // here before it signs, and the wallet refuses a file signed for another.
@@ -4902,6 +4929,7 @@ pub(crate) mod tests {
             admission: crate::admission::AdmissionBudget::new(crate::admission::AdmissionBudget::DEFAULT_MAX),
             scan_leaves: true,
             perps_engine_v2: gs.ledger.perps_engine_v2().copied(),
+            hardening2_from: gs.ledger.hardening2_from(),
         }
     }
 
@@ -7898,6 +7926,45 @@ pub(crate) mod tests {
         assert_eq!(v["pause_key"], key(0x99).public_key().to_hex(), "the rotated key");
         let t = ok(&st, "rand_getTransaction", json!([rotate.hash().to_hex()])).await;
         assert_eq!(t["tx"]["action"]["kind"], "rotate_pause_key");
+    }
+
+    /// v0.8.11 (monorepo #97): `rand_getBridgeState` serves the genesis hash the bound
+    /// co-signature `M3` names and the height it is required from — `null` while none is
+    /// scheduled, the ledger's height once it is — and `rand_getTransaction` renders the fork's
+    /// two new actions.
+    #[tokio::test]
+    async fn bridge_state_reports_the_genesis_hash_and_the_bound_cosignature_height() {
+        let (gs, _) = fixtures::bridged_genesis_v2(1);
+        let (_d, mut st) = state_for(&gs);
+        let v = ok(&st, "rand_getBridgeState", json!([])).await;
+        assert_eq!(v["genesis_hash"], gs.hash().to_hex());
+        assert_eq!(v["pq_cosign_genesis_bound_from"], serde_json::Value::Null);
+        st.hardening2_from = Some(1_234);
+        let v = ok(&st, "rand_getBridgeState", json!([])).await;
+        assert_eq!(v["pq_cosign_genesis_bound_from"], 1_234);
+
+        let cancel = randprotocol_core::Transaction {
+            chain_id: 1,
+            bundle: None,
+            action: Action::CancelRotationQuorum {
+                kind: 1,
+                nonce: 3,
+                pq_signatures: vec![randprotocol_core::bridge::PqSignature { index: 2, signature: vec![0; 4] }],
+            },
+        };
+        assert_eq!(
+            tx_json(&cancel, None, &StubExecutor)["action"],
+            json!({ "kind": "cancel_rotation_quorum", "rotation_kind": "pause_key", "nonce": 3, "pq_signers": [2] })
+        );
+        let admit = randprotocol_core::Transaction {
+            chain_id: 1,
+            bundle: None,
+            action: Action::AdmitStake { validator: key(1).address(), ceiling: 5_000, signatures: vec![(key(2).public_key().clone(), key(2).sign(b"m"))] },
+        };
+        assert_eq!(
+            tx_json(&admit, None, &StubExecutor)["action"],
+            json!({ "kind": "admit_stake", "validator": key(1).address().to_base58(), "ceiling": "5000", "voters": [key(2).address().to_base58()] })
+        );
     }
 
     /// Audit v6, BRG-19. Under bridge rules v2 the ledger judges a deposit against rolling

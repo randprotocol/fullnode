@@ -290,6 +290,8 @@ pub fn reload_ledger_from(
     // And the hardening fork's height (`staking::HARDENING_ACTIVATIONS`, the same table shape):
     // a node that came back without it would apply, from that height, what its peers refuse.
     ledger.set_hardening_from(gs.ledger.hardening_from());
+    // And the second hardening fork's (v0.8.11, `staking::HARDENING2_ACTIVATIONS`): the same.
+    ledger.set_hardening2_from(gs.ledger.hardening2_from());
     // And the perps engine-v2 fork (`perps::ENGINE_V2_ACTIVATIONS`, else the genesis section's):
     // a node that came back without it would, from the fork height, take the withdrawals its
     // peers refuse, verify V2 windows against the V1 image and never record the `Upgrade` — a
@@ -3056,6 +3058,7 @@ pub async fn start_with(cfg: NodeConfig, rpc_options: RpcOptions, net_options: N
             viewing,
             scan_leaves: !rpc_options.disable_scan_leaves,
             perps_engine_v2: gs.ledger.perps_engine_v2().copied(),
+            hardening2_from: gs.ledger.hardening2_from(),
     };
     let public_rpc = match rpc_options.public_addr {
         Some(addr) => Some(rpc::serve(addr, rpc_state.for_public_listener()).await.with_context(|| format!("binding --public-rpc {addr}"))?),

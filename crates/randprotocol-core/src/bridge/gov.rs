@@ -160,8 +160,9 @@ pub fn rotate_pause_message(chain_id: u64, rotation_nonce: u64, new_pause_key: &
 // Still fixed big-endian layouts a hardware signer can rebuild by hand: the v1 message with the
 // tag's last digit `2` and the 32-byte genesis hash between the tag and the chain id. Each `_in`
 // function is its v1 twin under [`BindingDomain::ChainId`], byte for byte. The mint co-signature
-// (`pq::pq_cosign_message`) is NOT among them: the guardian daemons sign it (another repository)
-// — `docs/bridge.md` records it as the open half.
+// (`pq::pq_cosign_message`) is NOT among them: the guardian daemons sign it (another repository).
+// v0.8.11's second hardening fork closes that half: from its height a co-signature is over
+// `pq::pq_cosign_message_bound` (`rand-bridge-pq-cosign-3`, the genesis hash after the tag).
 
 use crate::types::BindingDomain;
 
@@ -294,6 +295,47 @@ pub fn cancel_rotation_message_in(
     kind: crate::bridge::RotationKind,
 ) -> Vec<u8> {
     rebind(domain, CANCEL_ROTATION_DOMAIN, CANCEL_ROTATION_DOMAIN_V2, cancel_rotation_message(chain_id, rotation_nonce, kind))
+}
+
+// ── v0.8.11's second hardening fork (monorepo #100 item 6): the quorum's cancel ─────────────
+//
+// ```text
+// M_cancel_q  = b"rand-bridge-pq-cancel-rotation-1" ‖ chain_id u64 ‖ nonce u64 ‖ kind u8
+// M'_cancel_q = b"rand-bridge-pq-cancel-rotation-2" ‖ genesis [32] ‖ chain_id u64 ‖ nonce u64 ‖ kind u8
+// ```
+//
+// signed by a **PQ guardian quorum** of the current set (the quorum that authorises a rotation,
+// judged by the co-signature's rules) to drop the pending rotation of `kind` at the bridge's
+// `rotation_nonce`. Fixed-width: every field after the tag has one length, so no length prefix is
+// needed (`KeyLayout`'s rule is about variable-length keys). A distinct tag from `M_cancel`: a
+// pause-key cancel signature is never a quorum cancel signature, whoever holds the key.
+
+/// `M_cancel_q`'s domain tag: 32 ASCII bytes, no terminator.
+pub const CANCEL_ROTATION_QUORUM_DOMAIN: &[u8] = b"rand-bridge-pq-cancel-rotation-1";
+/// `M_cancel_q`'s genesis-bound domain tag.
+pub const CANCEL_ROTATION_QUORUM_DOMAIN_V2: &[u8] = b"rand-bridge-pq-cancel-rotation-2";
+
+/// `M_cancel_q`: what a PQ guardian quorum signs to drop the pending rotation of `kind` at
+/// `rotation_nonce` (`Action::CancelRotationQuorum`).
+pub fn cancel_rotation_quorum_message(chain_id: u64, rotation_nonce: u64, kind: crate::bridge::RotationKind) -> Vec<u8> {
+    let mut m = head(CANCEL_ROTATION_QUORUM_DOMAIN, chain_id, rotation_nonce);
+    m.push(kind as u8);
+    m
+}
+
+/// [`cancel_rotation_quorum_message`] on a chain of `domain`.
+pub fn cancel_rotation_quorum_message_in(
+    domain: &BindingDomain,
+    chain_id: u64,
+    rotation_nonce: u64,
+    kind: crate::bridge::RotationKind,
+) -> Vec<u8> {
+    rebind(
+        domain,
+        CANCEL_ROTATION_QUORUM_DOMAIN,
+        CANCEL_ROTATION_QUORUM_DOMAIN_V2,
+        cancel_rotation_quorum_message(chain_id, rotation_nonce, kind),
+    )
 }
 
 #[cfg(test)]
